@@ -150,6 +150,7 @@ export {
 export { engineConfigFrom } from './identity/engine-config.ts'
 export {
   createNativeEngine,
+  type MemberInvitation,
   type NativeEngineOptions,
   type NativeIdentityEngine,
 } from './identity/native.ts'

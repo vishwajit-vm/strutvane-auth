@@ -14,6 +14,7 @@ import commands, {
   migrationStamp,
   toMigrationFile,
 } from '../src/commands.ts'
+import type { AuthMail } from '../src/engine/ports/mailer.ts'
 import {
   createAppIdentity,
   IdentitySetupError,
@@ -23,6 +24,7 @@ import {
 } from '../src/identity/app-identity.ts'
 import { AUTH_MIGRATIONS } from '../src/migrations.ts'
 import { createAuthProvider } from '../src/provider.ts'
+import { AuthMailerToken } from '../src/tokens.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 
 const dirs: string[] = []
@@ -424,8 +426,9 @@ describe('admin API and commands without a persistent store', () => {
 })
 
 describe('tenant member endpoints (native engine)', () => {
-  test('owners add, change and remove members; others cannot; the last owner stays', async () => {
+  test('owners invite, change and remove members; others cannot; the last owner stays', async () => {
     const root = await project({})
+    const mails: AuthMail[] = []
     const app = createApp({
       config: {
         app: { root, url: 'http://localhost:3000' },
@@ -442,6 +445,7 @@ describe('tenant member endpoints (native engine)', () => {
       },
       providers: [createAuthProvider()],
     })
+    app.container.value(AuthMailerToken, { send: async (m) => void mails.push(m) })
     await app.boot()
     const hooks = app.make(HooksToken)
     const send = async (method: string, path: string, cookie?: string, body?: unknown) =>
@@ -476,30 +480,66 @@ describe('tenant member endpoints (native engine)', () => {
     const ownerCookie = cookie(created.response)
     const { tenantId } = (await created.response.json()) as { tenantId: string }
     const path = `/tenants/${tenantId}/members`
+    const invited = await send('POST', path, ownerCookie, {
+      email: 'other@acme.test',
+      role: 'viewer',
+    })
+    expect(invited.response.status).toBe(202)
+    // An address without an account gets the very same answer (only the echoed address differs),
+    // and no answer carries a name.
+    const ghost = await send('POST', path, ownerCookie, {
+      email: 'ghost@acme.test',
+      role: 'viewer',
+    })
+    const shape = async (r: Response, email: string) =>
+      `${r.status} ${r.headers.get('content-type')} ${(await r.text()).replace(email, '<email>').replace(/\d{13}/, '<time>')}`
+    const existingShape = await shape(invited.response, 'other@acme.test')
+    expect(existingShape).toBe(await shape(ghost.response, 'ghost@acme.test'))
+    expect(existingShape).not.toMatch(/name/i)
     expect(
-      (await send('POST', path, ownerCookie, { email: 'other@acme.test', role: 'viewer' })).response
-        .status,
-    ).toBe(201)
+      (
+        await send('POST', path, ownerCookie, {
+          email: 'other@acme.test',
+          role: 'admin',
+        })
+      ).response.status,
+    ).toBe(422)
     expect(
       (await send('POST', path, ownerCookie, { email: 'other@acme.test', role: 'nope' })).response
         .status,
     ).toBe(422)
-    expect(
-      (await send('POST', path, ownerCookie, { email: 'owner@acme.test', role: 'member' })).response
-        .status,
-    ).toBe(422)
-    const roster = (await (await send('GET', path, ownerCookie)).response.json()) as {
-      data: { userId: string; email: string }[]
+    // Not a member until the invitee accepts.
+    const before = (await (await send('GET', path, ownerCookie)).response.json()) as {
+      data: unknown[]
     }
-    expect(roster.data).toHaveLength(2)
-    // The viewer (no active tenant here) and a malformed tenant id are both refused alike.
-    expect((await send('GET', path, other)).response.status).toBe(403)
+    expect(before.data).toHaveLength(1)
+    await new Promise((r) => setTimeout(r, 20))
+    const mail = mails.find((m) => m.kind === 'team-invitation' && m.to === 'other@acme.test')
+    const token = mail && 'url' in mail ? (mail.url.split('/').at(-1) ?? '') : ''
+    const accepted = await send('POST', '/team-invitations/accept', other, { token })
+    expect(accepted.response.status).toBe(200)
+    // Accepting rotates the invitee's session id.
+    const otherNow = cookie(accepted.response)
+    const roster = (await (await send('GET', path, ownerCookie)).response.json()) as {
+      data: { userId: string; email: string; roles: string[] }[]
+    }
+    expect(roster.data.map((m) => `${m.email}:${m.roles.join()}`).sort()).toEqual([
+      'other@acme.test:viewer',
+      'owner@acme.test:owner',
+    ])
+    // A viewer of the tenant and a malformed tenant id are both refused alike.
+    expect((await send('GET', path, otherNow)).response.status).toBe(403)
     expect((await send('GET', '/tenants/not-a-uuid/members', ownerCookie)).response.status).toBe(
       403,
     )
     expect((await send('PATCH', path, ownerCookie, {})).response.status).toBe(404)
     const self = roster.data.find((m) => m.email === 'owner@acme.test')?.userId as string
     const otherId = roster.data.find((m) => m.email === 'other@acme.test')?.userId as string
+    // Role changes go through the team route (owners only; the atomic last-owner guard).
+    expect(
+      (await send('PUT', `/teams/${tenantId}/members/${otherId}`, ownerCookie, { role: 'member' }))
+        .response.status,
+    ).toBe(204)
     expect((await send('DELETE', `${path}/${self}`, ownerCookie)).response.status).toBe(422)
     expect(
       (await send('DELETE', `${path}/00000000-0000-4000-8000-000000000000`, ownerCookie)).response

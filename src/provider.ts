@@ -37,9 +37,11 @@
  * to the email), and boot fails if the account cannot be found or created. New sign-ups get
  * `defaultRoles` (none unless configured).
  *
- * With tenancy, a tenant's owners manage its members: `GET|POST {api}/auth/tenants/:id/members`
- * (`{ email, role }`, an existing account and a role from `config/auth.ts`) and
- * `DELETE {api}/auth/tenants/:id/members/:userId` (the last owner cannot be removed).
+ * With tenancy, a tenant's owners manage its members: `GET {api}/auth/tenants/:id/members` (the
+ * roster), `POST {api}/auth/tenants/:id/members` (`{ email, role }`: mails an invitation the
+ * invitee accepts with `POST {api}/auth/team-invitations/accept`; 202 with the same body for every
+ * address) and `DELETE {api}/auth/tenants/:id/members/:userId` (the last owner cannot be removed).
+ * A member's role changes with `PUT {api}/auth/teams/:id/members/:userId`.
  *
  * Request hardening on the auth endpoints:
  * - state-changing endpoints (`POST`) refuse cross-site requests (`Sec-Fetch-Site: cross-site`, or
@@ -83,6 +85,7 @@ import {
 } from './identity/app-identity.ts'
 import type { IdentityEngine, IdentityResult } from './identity/engine.ts'
 import { engineConfigFrom } from './identity/engine-config.ts'
+import type { NativeIdentityEngine } from './identity/native.ts'
 import { authenticateRequest, problemResponse } from './middleware/core.ts'
 import type { Policy } from './policy/policy.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
@@ -255,6 +258,13 @@ const toResponse = (result: IdentityResult<{ readonly actor: Actor } | null>, st
 
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 
+/** Both header sets (cookies the engine set on either call). */
+const mergeHeaders = (a: Headers, b: Headers): Headers => {
+  const out = new Headers(a)
+  for (const [k, v] of b) out.append(k, v)
+  return out
+}
+
 /**
  * The tenant member endpoints, for the tenant's owners only. A non-owner, a non-member and an
  * unknown tenant all get the same 403, so tenants cannot be probed.
@@ -268,6 +278,8 @@ async function handleMembers(
     readonly roles: readonly string[]
     /** The role that manages a tenant: `owner` (reserved; never a platform role). */
     readonly ownerRole: string
+    /** Sends invitations (native engine). Without it (Better Auth), `POST` is a plain 404. */
+    readonly invite?: NativeIdentityEngine['inviteMember'] | undefined
   },
 ): Promise<Response> {
   const auth = await deps.engine.authenticate(request)
@@ -288,26 +300,16 @@ async function handleMembers(
   const method = request.method
   if (method === 'GET' && userId === undefined) return json({ data: roster }, 200, auth.headers)
   if (method === 'POST' && userId === undefined) {
+    // Adding a member is an INVITATION to an address (mailed, bound to it, accepted by its
+    // owner), never a direct add: an account joins a tenant only by its own consent. The answer
+    // is the same for every address, with or without an account, and never carries a name.
+    if (!deps.invite) return problemResponse(new StrutvaneError('not_found', { status: 404 }))
     const body = await readJson(request)
-    const email = text(body['email'])
     const role = text(body['role'])
     if (!deps.roles.includes(role)) return invalid()
-    const found = fromResult(await deps.engine.findUserAsSystem({ email }))
-    if (found instanceof Response) return found
-    // An unknown email is the same 422 as a bad role (invitations are a separate, planned flow).
-    if (!found) return invalid()
-    const isLastOwner =
-      role !== deps.ownerRole &&
-      roster.filter((m) => m.roles.includes(deps.ownerRole)).every((m) => m.userId === found.id) &&
-      roster.some((m) => m.userId === found.id && m.roles.includes(deps.ownerRole))
-    if (isLastOwner) return invalid()
-    const added = await deps.engine.addMemberAsSystem({ tenantId, userId: found.id, role })
-    if (!added.ok) return toResponse({ ...added, ok: false })
-    return json(
-      { userId: found.id, email: found.email, name: found.name, roles: [role] },
-      201,
-      auth.headers,
-    )
+    const sent = await deps.invite({ tenantId, email: text(body['email']), role }, request)
+    if (!sent.ok) return toResponse({ ...sent, ok: false })
+    return json(sent.value, 202, mergeHeaders(auth.headers, sent.headers))
   }
   if (method === 'DELETE' && userId !== undefined) {
     const target = roster.find((m) => m.userId.toLowerCase() === userId.toLowerCase())
@@ -544,6 +546,7 @@ export function createAuthProvider(): Provider {
                         ? partitionRoles(cfg.roles).tenant
                         : BETTER_AUTH_TENANT_ROLES,
                     ownerRole: identity?.native ? identity.native.ownerRole : 'owner',
+                    invite: identity?.native?.inviteMember,
                   }),
                 )
               // Without tenancy the tenant endpoints do not exist: otherwise any signed-in user

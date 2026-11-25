@@ -281,7 +281,7 @@ describe('persistent identity in the app provider', () => {
           })
         ).response?.status,
       ).toBe(403)
-      // Owners: unknown roles and unknown emails are the same 422; the last owner stays.
+      // Owners: an unknown role is a 422; any address gets the same 202 invitation answer.
       expect(
         (
           await send('POST', members, {
@@ -290,32 +290,36 @@ describe('persistent identity in the app provider', () => {
           })
         ).response?.status,
       ).toBe(422)
-      expect(
-        (
-          await send('POST', members, {
-            cookie: owner.cookie,
-            body: { email: 'ghost@acme.test', role: 'member' },
-          })
-        ).response?.status,
-      ).toBe(422)
-      expect(
-        (
-          await send('POST', members, {
-            cookie: owner.cookie,
-            body: { email: 'olivia@acme.test', role: 'viewer' },
-          })
-        ).response?.status,
-      ).toBe(422)
-      const promote = await send('POST', members, {
-        cookie: owner.cookie,
-        body: { email: 'vic@acme.test', role: 'member' },
-      })
-      expect(promote.response?.status).toBe(201)
-      // The new role applies to the viewer's very next request (re-read from membership).
+      const answers: string[] = []
+      for (const email of ['ghost@acme.test', 'vic@acme.test', 'olivia@acme.test']) {
+        const r = await send('POST', members, {
+          cookie: owner.cookie,
+          body: { email, role: 'member' },
+        })
+        expect(r.response?.status).toBe(202)
+        const body = (await (r.response as Response).json()) as Record<string, unknown>
+        expect(body).toMatchObject({ status: 'invited', email, role: 'member' })
+        answers.push(JSON.stringify(Object.keys(body).sort()))
+      }
+      expect(new Set(answers).size).toBe(1)
+      // Inviting changed no roles: the viewer is still a viewer.
       const me = await send('GET', '/api/v1/auth/me', { cookie: viewer.cookie })
       expect(((await (me.response as Response).json()) as { actor: Actor }).actor.roles).toEqual([
-        'member',
+        'viewer',
       ])
+      const vicRow = roster.find((m) => m.email === 'vic@acme.test') as unknown as {
+        userId: string
+      }
+      // A role change is the team route; it applies to the viewer's very next request.
+      const promote = await send('PUT', `/api/v1/auth/teams/${tenantId}/members/${vicRow.userId}`, {
+        cookie: owner.cookie,
+        body: { role: 'member' },
+      })
+      expect(promote.response?.status).toBe(204)
+      const after = await send('GET', '/api/v1/auth/me', { cookie: viewer.cookie })
+      expect(((await (after.response as Response).json()) as { actor: Actor }).actor.roles).toEqual(
+        ['member'],
+      )
       const ownerRow = roster.find((m) => m.email === 'olivia@acme.test') as unknown as {
         userId: string
       }

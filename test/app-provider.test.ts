@@ -557,7 +557,8 @@ describe('role map from config/auth.ts', () => {
       cookie: ownerCookie,
       body: JSON.stringify({ email: 'admin@app.test', role: 'member' }),
     })
-    expect(asMember.response?.status).toBe(201)
+    // An invitation (202): the platform admin joins only by accepting it.
+    expect(asMember.response?.status).toBe(202)
   })
 
   test.each([
