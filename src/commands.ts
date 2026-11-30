@@ -168,6 +168,7 @@ const migrationCommand: AuthCommand = {
         root: project.root,
         engineConfig: engineConfigFrom(project.auth, { tenancy: true }),
         database: project.database,
+        environment: project.environment,
         logger: { warn: (m: string) => ctx.out.warn(m), error: () => undefined },
         deliverPasswordReset: async () => undefined,
         verifyTables: false,
