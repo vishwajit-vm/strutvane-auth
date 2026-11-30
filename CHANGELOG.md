@@ -1,5 +1,29 @@
 # @strutvane/auth
 
+## 0.2.0-next.3
+
+### Minor Changes
+
+- 8c64802: Account recovery, step-up and boot checks.
+  
+  - **Adding a tenant member** sends an invitation (202, the same answer for every address); the invitee joins by accepting it.
+  - **Password reset** and the first mailbox proof of a never-verified account now remove every other way into the account: sessions, personal access tokens, passkeys, the authenticator app (TOTP) and its recovery codes. The owner is mailed the list of what was removed (`password-changed` gains `via` and `removed`; new mail kind `credentials-removed`). Audit events `passkey.removed`, `two-factor.disabled` and `token.revoked` are emitted for each.
+  - **Changing the password in settings** also revokes personal access tokens. Passkeys and TOTP are kept by default; the new option `passwords.keepSecondFactorsOnChange: false` removes them too. An account setting its first password always keeps its passkeys.
+  - **Leaving an impersonation** (`DELETE /impersonate`) signs out (204) instead of starting a new admin session.
+  - **Creating a personal access token** and **finishing a passkey registration** need a recent password confirmation, like the other sensitive settings.
+  - **Email verification links:** opening the link (GET) shows a page with a confirm button; the POST verifies.
+  - **Boot check:** a plain-http `appUrl` outside local development hosts is refused whenever a feature that sets cookies is on (not only email links).
+  - **First admin on MySQL/MariaDB:** concurrent runs queue on a guard row in the new `auth_locks` table. Run `node strut auth:migration` then `node strut migrate` to add the new migration.
+  - **Deleting a user** removes their sessions, tokens, passkeys, recovery codes, links, memberships and roles in the same transaction (framework delete hook). `deleteUserAuthRows(db, id)` is exported for code that deletes users directly; `auth.system.forgetUser(id)` does the same on the engine's store.
+  - **Reset, email-link and sign-up requests** do the same work for every address before answering; the lookup, writes and mail run after the response.
+- 7b6a4b2: Apps rendered from the skeleton boot with sign-in on (issue #5), and auth installs itself.
+  
+  - **Both policy styles in `app/policies`.** A framework policy (a class or object with `viewAny`, `view`, `create`, `update`, `delete`, `before`: what the skeleton's `user.policy.ts` and `make:migration` write) is left to the framework's gate; `definePolicy(...)` files are still compiled by auth. The boot no longer fails with "must default-export definePolicy(...)". A file that exports neither fails the boot with `invalid_policy_file` (a `BootError` that names the fix). `loadPolicies(root, { onFrameworkPolicy })` (still exported from `@strutvane/auth/provider`) returns only the `definePolicy` ones.
+  - **`node strut install:auth`:** registers `@strutvane/auth/provider` in `bootstrap/providers.ts` (through the framework's app patcher, 0.2.0-next.2+; with an older framework it prints the two lines to add), copies the migrations and writes `config/auth.ts` when the app has none. Every step is idempotent; a provider that must be added by hand exits 3.
+  - **Integer keys.** `actor.id` compares with `int4` columns (the integer primary keys every generated table has): it binds as the integer it spells, and an id that is not a canonical in-range integer (`'042'`, `'4.2'`, a uuid) never matches, in memory and in SQL. New exports `ACTOR_ID_TYPES` and `actorIdFor`. `{ action, own: true }` role grants work on an `int4` `ownerId`. `actor.tenantId` and `actor.attrs.*` keep their exact types.
+  - **API base:** a `config/api.ts` prefix that already ends in a version (`/api/v1`) is used as it is (never `/api/v1/v1`); `version: ''` means none.
+  - **In-process test requests** (`APP_ENV=testing`, no socket) count as loopback for the per-IP limits, without the missing-client-address warning. Every other environment still warns.
+
 ## 0.2.0-next.2
 
 ### Minor Changes
