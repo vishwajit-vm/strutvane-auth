@@ -339,12 +339,13 @@ describe('the app database from the skeleton config files (framework defineConfi
       connectionTimeoutMillis: 10_000,
     })
     // DB_URL (environment only) wins over the separate keys; `require` encrypts without verifying.
+    const exampleUrl = 'postgres://u:pw@db.internal/x' // trufflehog:ignore
     const viaUrl = await appDatabaseSettings(
       { default: 'pgsql', sslmode: 'require' },
-      { root: tmpdir(), environment: 'local', env: { DB_URL: 'postgres://u:pw@db.internal/x' } },
+      { root: tmpdir(), environment: 'local', env: { DB_URL: exampleUrl } },
     )
     expect(viaUrl && poolOptionsFromSettings(viaUrl)).toMatchObject({
-      connectionString: 'postgres://u:pw@db.internal/x',
+      connectionString: exampleUrl,
       ssl: { rejectUnauthorized: false },
     })
     expect(viaUrl && poolOptionsFromSettings(viaUrl)).not.toHaveProperty('host')
