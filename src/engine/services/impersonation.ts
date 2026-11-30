@@ -9,7 +9,10 @@
  *   `AuthState.impersonator` is the banner flag the UI must show.
  * - While impersonating, the target's credentials, second factors, tokens and sessions cannot be
  *   changed (`assertNotImpersonating` in every such service).
- * - One-click leave: `stop()` ends the impersonation session and starts a fresh admin session.
+ * - One-click leave: `stop()` ends the impersonation session and SIGNS OUT (204). It never starts an
+ *   admin session: the impersonation cookie is all the request carries, and a session minted from
+ *   it would be an admin session that no admin password, passkey or second factor produced (and
+ *   would outlive a demotion that happened meanwhile). The admin signs in again.
  * - Re-checked on every request (`activeSession`): turning the feature off, removing the admin's
  *   role or making the target an admin ends a running impersonation at once.
  *
@@ -20,6 +23,7 @@ import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
 import {
   endSession,
   IMPERSONATOR_ROLE,
+  impersonationStillAllowed,
   readSession,
   requireActive,
   requireRecentConfirmation,
@@ -44,7 +48,15 @@ export interface ImpersonationService {
    * ```
    */
   start(req: AuthRequest, input: { readonly userId: unknown }): Promise<void>
-  /** Leave the impersonation and return to the admin's own (fresh) session. */
+  /**
+   * Leave the impersonation: the impersonation session ends and the browser is signed out. The
+   * admin signs in again; no admin session is ever made from the impersonation cookie.
+   *
+   * @example
+   * ```ts
+   * await auth.impersonation.stop(req) // DELETE /impersonate → 204
+   * ```
+   */
   stop(req: AuthRequest): Promise<void>
 }
 
@@ -85,23 +97,18 @@ export function impersonationService(deps: AuthDeps): ImpersonationService {
       requireFeature(deps, 'impersonation')
       const session = await readSession(deps, req)
       if (!session || session.impersonatorId === null) throw new AuthError('not_found')
-      // Recorded while the impersonation session still exists, so the actor is the admin.
-      await emit(deps, req, {
-        type: 'impersonation.stopped',
-        adminId: session.impersonatorId,
-        userId: session.userId,
-      })
-      await endSession(deps, req)
-      const admin = await deps.store.findUserById(session.impersonatorId)
-      // The admin returns with a fresh session (and must confirm the password again for anything
-      // sensitive). If the admin was deleted meanwhile, they are simply signed out.
-      if (admin)
-        await startSession(deps, req, {
-          userId: admin.id,
-          state: 'active',
-          method: session.method,
-          remember: false,
+      // Re-check like every request does: a demoted (or deleted) admin, or a target who became an
+      // admin, ends the impersonation without an audit entry naming them as the actor.
+      const allowed = session.state === 'active' && (await impersonationStillAllowed(deps, session))
+      if (allowed)
+        // Recorded while the impersonation session still exists, so the actor is the admin.
+        await emit(deps, req, {
+          type: 'impersonation.stopped',
+          adminId: session.impersonatorId,
+          userId: session.userId,
         })
+      // Signed out, either way. No admin session is ever started from an impersonation cookie.
+      await endSession(deps, req)
     },
   }
 }

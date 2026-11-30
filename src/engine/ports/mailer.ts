@@ -9,6 +9,25 @@
  * @module
  */
 
+/**
+ * What a recovery path removed, for the owner's mail. Names and counts only, never a secret: a
+ * passkey's or token's NAME is the label the owner gave it, so they can recognise it.
+ */
+export interface RemovedCredentials {
+  /** A password set before the mailbox was proven was cleared (the owner sets a new one). */
+  readonly password: boolean
+  /** Names of the passkeys deleted. */
+  readonly passkeys: readonly string[]
+  /** A confirmed authenticator app (TOTP) was turned off. */
+  readonly twoFactor: boolean
+  /** How many unused recovery codes were deleted. */
+  readonly recoveryCodes: number
+  /** Names of the personal access tokens revoked. */
+  readonly personalAccessTokens: readonly string[]
+  /** How many sessions were signed out. */
+  readonly sessions: number
+}
+
 /** Every mail the auth core sends. `url` is absolute and secret: never log it. */
 export type AuthMail =
   | {
@@ -35,7 +54,27 @@ export type AuthMail =
       readonly to: string
       readonly userId: string
     }
-  | { readonly kind: 'password-changed'; readonly to: string; readonly userId: string }
+  | {
+      /**
+       * The password was changed (in settings or by a reset link). `removed` lists everything that
+       * was signed out or deleted with it, so the owner can spot anything they did not expect.
+       */
+      readonly kind: 'password-changed'
+      readonly to: string
+      readonly userId: string
+      readonly via: 'settings' | 'reset'
+      readonly removed: RemovedCredentials
+    }
+  | {
+      /**
+       * The first proof of the mailbox of a never-verified account removed what had been set up
+       * before it (a password, passkeys, sessions…; CONSISTENCY #114). Sent only when something was.
+       */
+      readonly kind: 'credentials-removed'
+      readonly to: string
+      readonly userId: string
+      readonly removed: RemovedCredentials
+    }
   | {
       readonly kind: 'team-invitation'
       readonly to: string

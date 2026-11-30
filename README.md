@@ -133,7 +133,7 @@ The default identity engine is Strutvane's own ([ADR-0023](https://github.com/vi
 | Feature (`config/auth.ts` `features`) | Default | What you get |
 |---|---|---|
 | `password` | on | Email + password sign-in (scrypt `ln=17`, rehash on login, timing-safe, one `invalid_credentials` for every failure), per-IP (IPv6 `/64`) and per-account limits, lockout with backoff |
-| `passwordReset` | follows `password` | 60-minute single-use links, stored as keyed digests; a reset signs out everywhere |
+| `passwordReset` | follows `password` | 60-minute single-use links, stored as keyed digests; a reset signs out everywhere and removes passkeys, TOTP and tokens (the owner is mailed the list) |
 | `passwordConfirmation` | on | "Confirm your password" (3 h) before 2FA, token, passkey and session changes and impersonation |
 | `registration` | off | Public sign-up (B2B apps are invite-only by default) |
 | `emailVerification` | off | Signed links (`403 invalid_signature` / `signature_expired` when edited or late); password sign-in waits for the proof (account pre-hijacking protection) |
@@ -142,7 +142,7 @@ The default identity engine is Strutvane's own ([ADR-0023](https://github.com/vi
 | `passkeys` | off | WebAuthn: passwordless sign-in, second factor, several per user |
 | `apiTokens` | off | Personal access tokens (`svp_…`, shown once, keyed digest, abilities, expiry) |
 | `teams` | off (on with tenancy; its routes exist only with tenancy) | Teams as tenants: invitations, tenant roles, last-owner guard, switching rotates the session |
-| `impersonation` | off | Global `admin` only, after confirmation, never another admin, audited with actor and subject |
+| `impersonation` | off | Global `admin` only, after confirmation, never another admin, audited with actor and subject; leaving signs out |
 
 A switched-off feature has no routes (the same 404 as an unknown path) and its services refuse too. Every secret (session ids, reset and email-link tokens, recovery codes, PATs, invitations) is stored only as an HMAC under `APP_KEY`. Cookies are `__Host-` on https. Error codes are lowercase `snake_case`, and field issues are `{ path, field, code, message }`.
 
@@ -207,7 +207,7 @@ Per-IP rate limits need the socket peer address (`attachRequestMeta`, done by th
 - **Field rules:** `field('amount').readable({ role })` and `.writable({ role })` are enforced on every API record through the framework's `resource.serialize` and `resource.beforeWrite` hooks; filters, sorts and search on unreadable fields are refused through `filterableFields`.
 - **Identity on every request:** an `http.onRequest` hook (`auth.identity`) resolves the actor (and, with `config/tenancy.ts` `enabled: true`, the tenant from the session). `X-Tenant-Id` is honoured only for tenant-less service actors. The hook's `clientAddress` keys the per-IP limits; set `auth.trustedProxies` behind a reverse proxy.
 - **Routes** under `{api}/auth` (by default `/api/v1/auth`):
-  - the engine's own routes, under Laravel Fortify's names: `POST /login`, `/logout`, `/register`, `/forgot-password`, `/reset-password`, `/two-factor-challenge`, `/email-link`, `GET /email/verify/:id/:hash`, `/user`, `/user/sessions`, `/user/password`, `/user/confirm-password`, `/user/two-factor-authentication`, `/user/passkeys`, `/user/api-tokens`, `/teams/…`, `/impersonate/…`. Each exists only while its feature is on;
+  - the engine's own routes, under Laravel Fortify's names: `POST /login`, `/logout`, `/register`, `/forgot-password`, `/reset-password`, `/two-factor-challenge`, `/email-link`, `GET /email/verify/:id/:hash` (a page with a confirm button; its `POST` verifies), `/user`, `/user/sessions`, `/user/password`, `/user/confirm-password`, `/user/two-factor-authentication`, `/user/passkeys`, `/user/api-tokens`, `/teams/…`, `/impersonate/…`. Each exists only while its feature is on;
   - the v1 endpoints, kept so existing clients keep working: `POST /sign-up` (only with `registration`), `/sign-in`, `/sign-out`, `GET /me`, and with tenancy `POST|GET /tenants`, `POST /switch-tenant` and the member endpoints `GET|POST /tenants/:id/members`, `DELETE /tenants/:id/members/:userId`.
 
   Unsafe requests must come from the app's own origin (on top of the framework's CSRF check), bodies must be `application/json` and are cut off at 16 KiB, and failures are RFC 9457 problems.
@@ -274,7 +274,7 @@ To move an app:
 - **No value ever reaches SQL text.** Values are typed parameters, identifiers come only from the schema and are pattern-checked, and text search never uses `LIKE`.
 - **Untrusted filters are bounded**: node count, depth, list length and string length are capped before any work is done.
 - **Rate limits can't be bypassed with a forged `X-Forwarded-For`.** The client IP comes from the socket peer and only trusted proxies are believed. Sign-in is limited per IP (IPv6 per `/64`) and per account. Requests without a known IP share one fallback bucket instead of skipping the limit. The in-memory store evicts expired windows first and never evicts per-account counters before per-IP ones.
-- **Sessions:** the cookie holds a random id and the database holds only its keyed digest. A new session on every sign-in (no fixation) and on every privilege change (team creation and switch). Idle (2 h) and absolute (12 h) timeouts, and server-side revocation. A password reset revokes every session, token and outstanding link. Reset and email-link requests answer the same for unknown accounts. On https, cookies are `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`.
+- **Sessions:** the cookie holds a random id and the database holds only its keyed digest. A new session on every sign-in (no fixation) and on every privilege change (team creation and switch). Idle (2 h) and absolute (12 h) timeouts, and server-side revocation. A password reset (and the first mailbox proof of a never-verified account) revokes every session, token and outstanding link and removes passkeys and TOTP. A password change in settings revokes other sessions and tokens and keeps passkeys and TOTP unless `passwords.keepSecondFactorsOnChange: false`. Reset, email-link and sign-up requests do the same work for unknown accounts and answer the same. Deleting a user removes its auth rows in the same transaction (`deleteUserAuthRows` for code that deletes users directly). Every cookie feature needs an https `appUrl` outside local development. On https, cookies are `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`.
 - **Audit records redact** passwords, tokens and secrets (plus any fields you name), keeping only the fact that they changed.
 - Attack-style tests (IDOR, role tampering, cross-tenant CRUD, header spoofing, SQL injection, session fixation, hostile filters) run on every CI build. See [`test/vapt.test.ts`](test/vapt.test.ts) and [`test/security-regressions.test.ts`](test/security-regressions.test.ts).
 

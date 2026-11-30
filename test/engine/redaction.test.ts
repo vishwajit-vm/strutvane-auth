@@ -112,7 +112,10 @@ describe('no secrets in events or logs', () => {
     remember(adminBrowser)
     await h.auth.impersonation.stop(adminBrowser.req)
     remember(adminBrowser)
-    await h.auth.passwords.logout(adminBrowser.req)
+    // Leaving an impersonation signs out; the admin signs in again, then out.
+    const again = await h.signedIn(admin.email)
+    remember(again)
+    await h.auth.passwords.logout(again.req)
     await h.auth.idle()
 
     const recorded = JSON.stringify({ events: h.events, logs: h.logs })

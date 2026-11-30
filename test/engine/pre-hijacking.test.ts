@@ -49,6 +49,8 @@ describe.each(STORES)('account pre-hijacking (%s store)', (store) => {
       email: 'victim@acme.test',
       password: ATTACKER_PASSWORD,
     })
+    // The account is written after the answer (equal work for free and taken addresses).
+    await h.auth.idle()
     const user = await h.store.findUserByEmail('victim@acme.test')
     if (!user) throw new Error('no user')
     // A session that exists from before the rule (an older deploy, or verification switched on later).

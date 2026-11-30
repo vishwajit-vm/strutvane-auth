@@ -85,9 +85,13 @@ describe('#67: signed links answer 403', () => {
   it('invalid_signature and signature_expired are 403 problems over HTTP', async () => {
     const h = harness({ config: { features: { emailVerification: true } } })
     const handle = createAuthHandler(h.auth)
-    const res = await handle(new Request(`${APP}/email/verify/x/y?expires=1&signature=z`), {
-      ip: '192.0.2.1',
-    })
+    const res = await handle(
+      new Request(`${APP}/email/verify/x/y?expires=1&signature=z`, {
+        method: 'POST',
+        headers: { origin: APP },
+      }),
+      { ip: '192.0.2.1' },
+    )
     expect(res.status).toBe(403)
     expect(((await res.json()) as { code: string }).code).toBe('invalid_signature')
     expect(new AuthError('signature_expired').status).toBe(403)

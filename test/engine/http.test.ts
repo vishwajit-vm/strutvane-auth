@@ -25,6 +25,7 @@ const FEATURE_ROUTES: Record<keyof AuthFeatures, readonly (readonly [string, str
   emailVerification: [
     ['POST', '/email/verification-notification'],
     ['GET', '/email/verify/x/y'],
+    ['POST', '/email/verify/x/y'],
   ],
   emailLink: [
     ['POST', '/email-link'],
@@ -315,6 +316,13 @@ describe('HTTP adapter', () => {
     const cookie = cookiesOf(login)
     expect((await handle(request('GET', '/api/me', { cookie }), { ip: '192.0.2.1' })).status).toBe(
       401,
+    )
+    // Minting a token needs a recent password confirmation (step-up).
+    await handle(
+      request('POST', '/user/confirm-password', { cookie, body: { password: PASSWORD } }),
+      {
+        ip: '192.0.2.1',
+      },
     )
     const created = await handle(
       request('POST', '/user/api-tokens', { cookie, body: { name: 'cli' } }),

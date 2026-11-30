@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { abilityGranted } from '../../src/engine/services/tokens.ts'
-import { Browser, harness, rejectsWith, STORES } from './helpers/harness.ts'
+import { Browser, harness, PASSWORD, rejectsWith, STORES } from './helpers/harness.ts'
 
 const config = { features: { apiTokens: true }, tokens: { abilities: ['post.*', 'comment.view'] } }
 
@@ -22,6 +22,7 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
     const h = harness({ store, config })
     const user = await h.user()
     const b = await h.signedIn(user.email)
+    await h.auth.passwords.confirm(b.req, { password: PASSWORD })
     const { plainText, token } = await h.auth.tokens.create(b.req, {
       name: 'CI',
       abilities: ['post.view'],
@@ -49,6 +50,7 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
   it("abilities must stay within the app's allowed patterns; expiry within the maximum", async () => {
     const h = harness({ store, config })
     const b = await h.signedIn((await h.user()).email)
+    await h.auth.passwords.confirm(b.req, { password: PASSWORD })
     await rejectsWith(
       () => h.auth.tokens.create(b.req, { name: 'x', abilities: ['*'] }),
       'validation_failed',
@@ -85,7 +87,9 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
     await h.user('ada@acme.test')
     await h.user('eve@acme.test')
     const ada = await h.signedIn('ada@acme.test')
+    await h.auth.passwords.confirm(ada.req, { password: PASSWORD })
     const eve = await h.signedIn('eve@acme.test')
+    await h.auth.passwords.confirm(eve.req, { password: PASSWORD })
     const { plainText, token } = await h.auth.tokens.create(ada.req, { name: 'CLI' })
     await rejectsWith(() => h.auth.tokens.revoke(eve.req, { id: token.id }), 'not_found')
     expect(await h.auth.tokens.authenticate(`Bearer ${plainText}`)).toBeDefined()
@@ -97,6 +101,7 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
   it('refuses forged, mutated and checksum-broken tokens without a lookup error', async () => {
     const h = harness({ store, config })
     const b = await h.signedIn((await h.user()).email)
+    await h.auth.passwords.confirm(b.req, { password: PASSWORD })
     const { plainText } = await h.auth.tokens.create(b.req, { name: 'x' })
     const flip = (s: string, i: number) =>
       s.slice(0, i) + (s[i] === 'a' ? 'b' : 'a') + s.slice(i + 1)
@@ -121,6 +126,7 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
     const before = harness({ store, config })
     const user = await before.user()
     const b = await before.signedIn(user.email)
+    await before.auth.passwords.confirm(b.req, { password: PASSWORD })
     const { plainText } = await before.auth.tokens.create(b.req, {
       name: 'ci',
       abilities: ['post.*', 'comment.view'],
@@ -138,6 +144,7 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
   it('a disabled tokens feature authenticates nothing (no leak through the guard)', async () => {
     const on = harness({ store, config })
     const b = await on.signedIn((await on.user()).email)
+    await on.auth.passwords.confirm(b.req, { password: PASSWORD })
     const { plainText } = await on.auth.tokens.create(b.req, { name: 'x' })
     const off = harness({ store })
     await off.store.addToken(

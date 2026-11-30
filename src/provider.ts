@@ -92,6 +92,7 @@ import { createPermissionProvider, type StrutvanePermissionProvider } from './po
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
 import { headerResolver, sessionResolver } from './tenancy/resolver.ts'
 import { AuthMailerToken } from './tokens.ts'
+import { registerUserDeletion } from './user-deletion.ts'
 
 /**
  * `config/auth.ts`, as the provider reads it (the full shape is {@link AuthConfig}; write it with
@@ -468,6 +469,15 @@ export function createAuthProvider(): Provider {
       } else if (seedEmail) {
         logger.warn('seedAdmin.email is set without a password; no seed admin was created')
       }
+
+      // A deleted account keeps nothing of auth: its sessions, tokens, passkeys and memberships
+      // go with the `users` row (in the same transaction on SQL stores; user-deletion.ts).
+      const forgettable = identity.native?.auth
+      if (forgettable)
+        registerUserDeletion(app.make(HooksToken) as Parameters<typeof registerUserDeletion>[0], {
+          sqlStore: identity.driver === 'database',
+          forget: (userId) => forgettable.system.forgetUser(userId),
+        })
 
       const base = `${apiBase(section(app, 'api'))}/auth`
       const proxies = trustedProxies(cfg.trustedProxies)

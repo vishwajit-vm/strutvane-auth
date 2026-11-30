@@ -107,6 +107,14 @@ export interface AuthConfigInput {
     /** Minimum length (default 12; Laravel's is 8, v1's non-regression list keeps 12). */
     readonly min?: number
     readonly max?: number
+    /**
+     * Does changing the password in settings keep the user's passkeys and authenticator app
+     * (TOTP)? Default `true`: the user is signed in and just proved the current password, so only
+     * other sessions, tokens, links and remembered devices end. `false` also removes passkeys and
+     * TOTP, as a password reset always does. Setting a FIRST password (a passkey-only account)
+     * keeps them either way.
+     */
+    readonly keepSecondFactorsOnChange?: boolean
   }
   readonly sessions?: {
     /** Idle timeout (default 120 minutes, Laravel's session lifetime). */
@@ -199,7 +207,12 @@ export interface AuthConfig {
   /** The session cookie's base name (without `__Host-`). */
   readonly sessionCookie: string
   readonly features: AuthFeatures
-  readonly passwords: { readonly min: number; readonly max: number }
+  readonly passwords: {
+    readonly min: number
+    readonly max: number
+    /** See {@link AuthConfigInput} `passwords.keepSecondFactorsOnChange`. */
+    readonly keepSecondFactorsOnChange: boolean
+  }
   readonly sessions: {
     readonly idleMs: number
     readonly absoluteMs: number
@@ -387,6 +400,36 @@ function positive(name: string, value: number): number {
 }
 
 /**
+ * The features that set a cookie: the session (every way to sign in, and everything signed-in
+ * users do), the registration binding (#122), the email-link and WebAuthn nonces, the remembered
+ * device of two-factor.
+ */
+const COOKIE_FEATURES: readonly (keyof AuthFeatures)[] = [
+  'password',
+  'registration',
+  'emailVerification',
+  'emailLink',
+  'passkeys',
+  'twoFactor',
+  'impersonation',
+]
+
+/**
+ * Over plain http a cookie is neither `__Host-` nor `Secure`: anyone on the path can read it, and a
+ * sibling host can plant or shadow it (a planted session or nonce signs the victim into someone
+ * else's account). So every cookie feature needs an https `appUrl`, except on local development
+ * hosts (loopback and `*.localhost`), where nothing else is on the path.
+ */
+function assertSecureCookieOrigin(url: URL, features: AuthFeatures): void {
+  if (url.protocol === 'https:' || isLocalHost(url.hostname)) return
+  const on = COOKIE_FEATURES.find((f) => features[f])
+  if (on !== undefined)
+    throw new TypeError(
+      `auth config: features.${on} uses cookies and needs an https appUrl outside local development (got ${url.origin}); set APP_URL to the https address users open`,
+    )
+}
+
+/**
  * Resolve `config/auth.ts` with defaults, failing at boot on nonsense (fail closed).
  *
  * @example
@@ -436,6 +479,9 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
   const max = input.passwords?.max ?? 256
   if (min < 8 || max < min)
     throw new RangeError('auth config: passwords.min must be at least 8 and at most max')
+  const keep = input.passwords?.keepSecondFactorsOnChange
+  if (keep !== undefined && typeof keep !== 'boolean')
+    throw new TypeError('auth config: passwords.keepSecondFactorsOnChange must be true or false')
   const recoveryCodes = input.twoFactor?.recoveryCodes ?? 10
   if (!Number.isInteger(recoveryCodes) || recoveryCodes < 8 || recoveryCodes > 10)
     throw new RangeError('auth config: twoFactor.recoveryCodes must be 8, 9 or 10')
@@ -461,12 +507,18 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
   const prefix = input.tokens?.prefix ?? 'svp_'
   if (!/^[a-z]{2,8}_$/.test(prefix))
     throw new TypeError('auth config: tokens.prefix must look like `abc_`')
+  // Last, so a config with several mistakes reports the specific ones first.
+  assertSecureCookieOrigin(url, features)
   return Object.freeze({
     appUrl: url.origin,
     secureCookies: url.protocol === 'https:',
     sessionCookie: checkCookieBase(input.sessionCookie),
     features: Object.freeze(features),
-    passwords: { min, max },
+    passwords: {
+      min,
+      max,
+      keepSecondFactorsOnChange: keep ?? true,
+    },
     sessions: {
       idleMs: positive('sessions.idleMinutes', input.sessions?.idleMinutes ?? 120) * MINUTE,
       absoluteMs:

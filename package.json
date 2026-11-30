@@ -140,6 +140,7 @@
     "better-auth": "1.7.23",
     "fast-check": "4.10.2",
     "hono": "4.13.18",
+    "mysql2": "3.24.6",
     "pg": "8.23.1",
     "tsdown": "0.23.7",
     "typescript": "6.0.3",

@@ -13,7 +13,7 @@ async function setup(store: (typeof STORES)[number]) {
 }
 
 describe.each(STORES)('impersonation (%s store)', (store) => {
-  it('admin-only, after a password confirmation; audited; shows the banner flag; one-click leave', async () => {
+  it('admin-only, after a password confirmation; audited; shows the banner flag; leaving signs out', async () => {
     const { h, admin, member, browser } = await setup(store)
     await rejectsWith(
       () => h.auth.impersonation.start(browser.req, { userId: member.id }),
@@ -30,13 +30,55 @@ describe.each(STORES)('impersonation (%s store)', (store) => {
       expect.objectContaining({ adminId: admin.id, userId: member.id }),
     ])
     await h.auth.impersonation.stop(browser.req)
-    const back = await h.auth.state(browser.req)
-    expect(back?.user.id).toBe(admin.id)
-    expect(back?.impersonator).toBeNull()
-    expect(back?.session.passwordConfirmedAt).toBeNull() // must confirm again
+    // Leaving signs out: the admin signs in again (no admin session is made from this cookie).
+    expect(await h.auth.state(browser.req)).toBeNull()
+    expect(browser.get('strutvane_session')).toBeUndefined()
     expect(h.eventsOf('impersonation.stopped')).toEqual([
       expect.objectContaining({ adminId: admin.id, userId: member.id }),
     ])
+  })
+
+  it('stop never starts an admin session: the impersonation cookie alone gets nothing of the admin', async () => {
+    const { h, admin, member, browser } = await setup(store)
+    await h.auth.passwords.confirm(browser.req, { password: PASSWORD })
+    await h.auth.impersonation.start(browser.req, { userId: member.id })
+    // Another browser holding ONLY the impersonation cookie (no admin cookie ever existed there).
+    const onlyImpersonation = new Browser()
+    const cookie = browser.get('strutvane_session')
+    expect(cookie).toBeDefined()
+    onlyImpersonation.jar.set('strutvane_session', cookie ?? '')
+    const before = (await h.store.listUserSessions(admin.id)).length
+    await h.auth.impersonation.stop(onlyImpersonation.req)
+    expect(await h.auth.state(onlyImpersonation.req)).toBeNull()
+    expect(onlyImpersonation.get('strutvane_session')).toBeUndefined()
+    expect(await h.store.listUserSessions(admin.id)).toHaveLength(before)
+    expect(await h.store.listUserSessions(member.id)).toHaveLength(0)
+    // The original browser's copy is dead too: the session row is gone.
+    expect(await h.auth.state(browser.req)).toBeNull()
+    // Stopping again is a plain not_found (nothing to stop).
+    await rejectsWith(() => h.auth.impersonation.stop(browser.req), 'not_found')
+  })
+
+  it('a demoted admin who stops gets no session and no audit entry naming them', async () => {
+    const { h, admin, member, browser } = await setup(store)
+    await h.auth.passwords.confirm(browser.req, { password: PASSWORD })
+    await h.auth.impersonation.start(browser.req, { userId: member.id })
+    await h.store.setUserRoles(admin.id, [])
+    await h.auth.impersonation.stop(browser.req)
+    expect(await h.auth.state(browser.req)).toBeNull()
+    expect(await h.store.listUserSessions(admin.id)).toHaveLength(0)
+    expect(await h.store.listUserSessions(member.id)).toHaveLength(0)
+    expect(h.eventsOf('impersonation.stopped')).toHaveLength(0)
+  })
+
+  it('a target who became an admin meanwhile: the same sign-out, no audit entry', async () => {
+    const { h, member, browser } = await setup(store)
+    await h.auth.passwords.confirm(browser.req, { password: PASSWORD })
+    await h.auth.impersonation.start(browser.req, { userId: member.id })
+    await h.store.setUserRoles(member.id, ['admin'])
+    await h.auth.impersonation.stop(browser.req)
+    expect(await h.auth.state(browser.req)).toBeNull()
+    expect(h.eventsOf('impersonation.stopped')).toHaveLength(0)
   })
 
   it('attack: impersonating another admin, yourself, or a missing user is refused', async () => {
