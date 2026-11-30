@@ -1,13 +1,45 @@
-# NEXT: `fix/hardening-2` (@strutvane/auth, after 0.2.0-next.2)
+# NEXT: `release/0.2.0-next.3` (@strutvane/auth 0.2.0-next.3)
 
-Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole ecosystem is in the hub's `STATE.md`. Worktree: `C:\personal_projects\strutvane-work\auth-sec2`.
+Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole ecosystem is in the hub's `STATE.md`. Worktree: `C:\personal_projects\strutvane\packages\_work\auth-sec2` (branch `release/0.2.0-next.3`, made from `fix/hardening-2` at 8c64802).
 
-## State on 2026-11-27 (read first)
+## State on 2026-11-30 (read first)
 
-- **Committed:** only item 1 (`e0f933f`). **Items 2–5 are UNCOMMITTED files in the worktree**, on purpose: the office git identity was active that day, so the lead said no `git commit`, `push`, `gh`, publish or stage. Nothing was committed or pushed. The next session commits them (after `node scripts/identity-check.mjs` prints `OK`), by path, signed off.
-- **Gate:** see "Results" below. Not pushed, not staged, not released.
+- **Version 0.2.0-next.3** (`changeset version`, pre mode `next`); npm has up to 0.2.0-next.2 (checked 2026-11-30). Not pushed, not staged, not released. **This branch holds unreleased security fixes: it is not on the public remote; back it up only to the private repo** (`scripts/backup-private.mjs`) until 0.2.0-next.3 is released.
+- **Fixes issue #5** (vishwajit-vm/strutvane-auth#5): an app rendered from the skeleton with sign-in on failed to boot on 0.2.0-next.2 with `app/policies/user.policy.ts must default-export definePolicy(...)`.
+- **Commits on this branch** (all signed off; `identity-check` exit 0 before each):
+  - `be131a8` merge of `origin/fix/demo` (b732d6d, demo blockers AUTH-2/3/4/6). `origin/main` (1c4029e) was already an ancestor, so it needed no merge.
+  - `7b6a4b2` the issue #5 test (the skeleton's exact `user.policy.ts`), framework dev dependency `0.2.0-next.2`, the changeset, CLAUDE.md.
+  - `b3bcc2d` `chore(release): @strutvane/auth@0.2.0-next.3`.
+  - `98f1b86` the packaging test follows the dev dependency.
+  - plus the commit that writes this file.
+- **Merge decision (one conflicted file):** `src/policy/roles.ts`, module docs only. Kept `fix/hardening-2`'s platform/tenant role-scope rules in full (no scope = platform role, `owner` the reserved tenant role, `'any'` reaches only `tenantId` data inside a tenant) and added fix/demo's int4 `ownerId` sentence. The code merged cleanly: `ACTOR_ID_TYPES` (text, uuid, int4) replaces `ID_TYPES`, and the hardening's `'any'`-inside-a-tenant check stays. No security check was weakened.
 
-## Done
+## What fix/demo brought in
+
+- **Both policy styles in `app/policies`** (`src/policy/discover.ts`): framework policies (a class or object with `viewAny`/`view`/`create`/`update`/`delete`/`before`, the skeleton style) are left to the framework's gate; `definePolicy(...)` files are compiled by auth; anything else fails the boot with `invalid_policy_file` (a `BootError` naming the fix).
+- **`node strut install:auth`** (`src/install.ts`, `commands.ts`): registers the provider in `bootstrap/providers.ts` through the framework's `createAppPatcher` (framework 0.2.0-next.2+; an older one gets the lines printed, exit 3), copies the migrations (now including `auth_locks`), writes `config/auth.ts` if missing (every feature explicit, so it agrees with "features default to off").
+- **Integer ids** (`bind.ts` `actorIdFor`, `ACTOR_ID_TYPES`; `builder.ts` `IntExpr`): `actor.id` compares with `int4` columns as the canonical integer it spells, otherwise it never matches.
+- **`apiBase`** keeps a prefix that already ends in a version; **APP_ENV=testing** in-process requests count as loopback for the per-IP limits (no warning); every other environment still warns.
+
+## Tests for issue #5
+
+- `test/app-provider.test.ts` "issue #5: the skeleton user policy, byte for byte, …": a verbatim copy of skeleton `template/app/policies/user.policy.ts` (branch release/0.2, 123dcaf: TypeScript, type-only imports, the model file deliberately absent) next to a `definePolicy` file. `loadPolicies` returns only the definePolicy one and reports the class; the provider boots and still enforces the definePolicy rules (admin create allowed, member create refused, member view allowed); auth denies `user.view` (the framework's class decides).
+- fix/demo's AUTH-3 test (class default export, named `PostPolicy`, object policy and definePolicy together) and the `invalid_policy_file` test.
+
+## Results (2026-11-30, Windows, Node 24, tree at 98f1b86; agent-reported until the coordinator re-runs them)
+
+- `npm ci`: OK (14 min; the machine was loaded by a framework gate running at the same time).
+- `npm run ci` 3× in a row: **green 3/3**, each 52 files / **1007 tests** passed; coverage statements 95.17 %, branches 90.51 %, functions 96.18 %, lines 96.45 %; lint: the one pre-existing info (`commands.ts` template literal); build OK. Run times 133 s, 118 s, 119 s.
+  - The first attempt was red on 1 test: `test/packaging.test.ts` pinned the framework dev copy to `0.2.0-next.1`. Fixed in 98f1b86, then the 3 runs above.
+- Integration (`npm run test:integration`, Docker, once): **6 files / 78 tests passed** (now including fix/demo's `integer-ids` on PostgreSQL 18); no `sv-auth-it-*` container left afterwards.
+- Under heavy machine load, one test (`app-provider` "a self-made tenant owner never gets a grant…": sign-up + team, scrypt) once exceeded its 30 s timeout in a partial run before the gate; it passed alone with a longer timeout and in all 3 gate runs. Flaky only under load.
+- Not run this time: `npm run test:perf`, publint/attw (CI runs them).
+
+## Framework versions
+
+- Nothing here needs framework 0.2.0-next.3/next.4. The dev dependency is the published `0.2.0-next.2` (2026-11-20). `install:auth`'s automatic provider registration needs the framework's `createAppPatcher` (0.2.0-next.2+); the peer range still allows next.0/next.1, where it prints the two lines instead.
+
+## From `fix/hardening-2` (security round 2, items 1–5)
 
 1. **Adding a tenant member goes through an invitation** (committed `e0f933f`, 2026-11-25): `POST {api}/auth/tenants/:id/members` mails an invitation (202, the same body for every address).
 2. **Recovery paths remove credentials** (one helper, `src/engine/core/credentials.ts`, `removeCredentials`):
@@ -25,7 +57,7 @@ Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole e
    - **Equal work for known and unknown addresses:** reset and email-link requests and sign-up (with verification on) now do the lookup, the writes, the team and the mail in the background, after the answer (`verification.ts` `bindRegistration` sets only the cookie now; `recordRegistration` stores the binding). Deterministic test `test/engine/equal-work.test.ts` (same store/counter call sequence before the answer). Statistical test (Mann-Whitney U on PGlite, 60 interleaved pairs per flow) is `test/engine/equal-work.perf.test.ts`, run by `npm run test:perf` (timings stay out of the deterministic gate, per the synced perf config).
 - **Docs:** README (feature table, routes, security notes). **Changeset:** `.changeset/account-recovery-and-step-up.md` (minor, pre `next`), covering items 1–5.
 
-## Results (2026-11-27, Windows, Node 24, all on the uncommitted tree; agent-reported until the coordinator re-runs them)
+### Results then (2026-11-27, on the then-uncommitted tree; agent-reported)
 
 - `npm ci`: OK.
 - `npm run ci` 3× in a row: **green 3/3**, each 50 files / 962 tests passed; coverage statements 95.2 %, branches 90.5 %, functions 96.3 %, lines 96.5 % (thresholds 90/85/90/90). Lint: one pre-existing info (template literal in `commands.ts`), no errors.
@@ -35,14 +67,16 @@ Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole e
   - timing test with the old `password-reset.ts`: **fails**, z = 6.64;
   - MySQL/MariaDB race with the old `first-admin.ts`: **fails** 5 of 6 (MySQL REPEATABLE READ: deadlock error instead of `first_admin_exists`; MySQL READ COMMITTED: 3 of 8 runs created an admin; MariaDB REPEATABLE READ failed; MariaDB READ COMMITTED happened to pass).
 
-## Failures seen on the way (fixed)
+### Failures seen on the way then (fixed)
 
 - A full parallel run with the statistical timing test inside the unit suite made unrelated PGlite tests time out (30 s) under load: moved the timing test to `*.perf.test.ts`.
 - Tests that read the new account right after `register` needed `await h.auth.idle()` (the account is now written after the answer).
 
 ## Half-done / not done
 
-- **Not committed, not pushed** (see the top).
+- **Not pushed** (private until released; see the top).
+- **Integer ids:** `actorIdFor` binds int4 only (up to 2^31-1). The skeleton's `users.id` is BIGINT: an id past 2^31-1 never matches an owner rule (fails closed, but such a user would see none of their own rows). Needs an `int8` column type in the policy schema.
+- fix/demo was a WIP branch (its README step was marked "in progress"); the README now documents `install:auth`, both policy styles and integer keys. Reread it once before the release.
 - **Awaiting the lead:** default of `passwords.keepSecondFactorsOnChange` (keep or remove passkeys and TOTP on a password change in settings).
 - **User deletion hook** matches the resource named `User` (or permission type `user`); an app with a differently named users model is not covered. Not exercised end to end through the framework's CRUD `DELETE` (unit-tested with the framework's real hook registry and transactions). A soft delete also triggers it (sessions end; the row stays).
 - The mailed verification URL is `{appUrl}/email/verify/…` while the engine serves `{api}/auth/email/verify/…` (an existing gap, not changed here): the UI page at that URL must POST to the API (or link to the engine's GET page).
@@ -50,14 +84,13 @@ Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole e
 
 ## Next
 
-1. Run `node scripts/identity-check.mjs` (hub); only on `OK`: commit items 2–5 by path, signed off, conventional messages (one commit per item is fine), on `fix/hardening-2`; push the branch.
-2. Coordinator re-runs `npm ci` + `npm run ci` 3× and `npm run test:integration`.
-3. Lead: decide `keepSecondFactorsOnChange`.
-4. Dependents:
-   - **@strutvane/ui**: "leave impersonation" now signs out (send the admin to sign in); the verify-email page must POST; token creation and passkey registration may answer `password_confirmation_required` (show the confirm dialog).
-   - **mail templates** (the app's `AuthMailerToken` binding / installer): render `removed` in `password-changed` and the new `credentials-removed` kind.
-   - **skeleton / create-strutvane**: `node strut auth:migration` must copy the new `auth_locks` migration; APP_URL must be https outside localhost (boot now refuses http for cookie features).
-5. Then `changeset version` → merge to auth `main` (release-enabled) → stage `0.2.0-next.3` (lead approves on npm).
+1. Coordinator re-runs `npm ci` + `npm run ci` 3× and `npm run test:integration` on this branch.
+2. Lead: decide `passwords.keepSecondFactorsOnChange` (still open; default `true`).
+3. Merge `release/0.2.0-next.3` into auth `main` (release-enabled: the push stages 0.2.0-next.3; the lead approves on npm with 2FA). It reaches the public remote only as that release. Then close issue #5, and retire `fix/demo` and `fix/hardening-2` once merged.
+4. Dependents (unchanged from the hardening round):
+   - **@strutvane/ui**: "leave impersonation" signs out; the verify-email page must POST; token creation and passkey registration may answer `password_confirmation_required`.
+   - **mail templates**: render `removed` in `password-changed` and the new `credentials-removed` kind.
+   - **skeleton / create-strutvane**: `node strut auth:migration` (or `install:auth`) must copy the new `auth_locks` migration; APP_URL must be https outside localhost. The skeleton keeps its class `UserPolicy`.
 
 ## How to verify
 
