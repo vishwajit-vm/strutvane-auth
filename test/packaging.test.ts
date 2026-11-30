@@ -53,8 +53,10 @@ describe('packaging: one kernel', () => {
     // CONSISTENCY #128: the 0.2 core train. 0.2 is the first framework with lowercase error codes
     // (#123) and the `field` member on validation issues (#69), which this package relies on.
     expect(range).toBe('^0.2.0-next.0')
-    // The dev copy we test against is the train's version, and the compat range matches the peer.
-    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.2.0-next.2')
+    // The dev copy we test against is the framework new apps get (npm `latest`), so tests see
+    // what apps run (the 2026-11-30 skeleton regression passed here on an older copy); the compat
+    // range matches the peer.
+    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.2.0-next.4')
     expect(pkg.strutvane?.compat).toBe('^0.2.0-next.0')
   })
 

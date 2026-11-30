@@ -109,6 +109,10 @@ const MAX_BODY_BYTES = 16 * 1024
 const section = <T>(app: Application, name: string): T | undefined =>
   (app.settings as Readonly<Record<string, unknown>>)[name] as T | undefined
 
+/** `config/app.ts` `env` (APP_ENV), when the app sets one. */
+const envName = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() !== '' ? value : undefined
+
 /** A prefix that already ends in an API version (`/api/v1`, `/api/v2`). */
 const VERSIONED = /\/v\d+$/
 
@@ -409,6 +413,8 @@ export function createAuthProvider(): Provider {
         root,
         database: section<AppDatabaseSection>(app, 'database'),
         frameworkDatabase: app.container.has(DatabaseToken) ? app.make(DatabaseToken) : undefined,
+        // APP_ENV as the app resolved it: the production TLS rules and the test database.
+        environment: envName(section<{ env?: unknown }>(app, 'app')?.env),
         appKey: section<{ key?: string }>(app, 'app')?.key || process.env['APP_KEY'],
         logger,
         engineConfig: engineConfigFrom(cfg, { tenancy: tenancyOn, sessionCookie: cookie.base }),

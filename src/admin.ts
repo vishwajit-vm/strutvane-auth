@@ -65,14 +65,59 @@ export interface AuthProject {
   readonly appUrl: string
   readonly auth: AuthConfig
   readonly database?: AppDatabaseSection | undefined
+  /** `APP_ENV` (`config/app.ts` `env`, else the environment), lowercase; undefined when unset. */
+  readonly environment?: string | undefined
   readonly migrationsDirectory: string
 }
 
-async function importDefault<T>(file: string): Promise<T | undefined> {
+async function importDefault(file: string): Promise<unknown> {
   if (!existsSync(file)) return undefined
-  const mod = (await import(pathToFileURL(file).href)) as { default?: T }
+  const mod = (await import(pathToFileURL(file).href)) as { default?: unknown }
   return mod.default
 }
+
+/** The framework's `defineConfig((env) => ({ … }))` result: a definition, built at boot. */
+interface ConfigDefinitionLike {
+  readonly build: (env: never) => unknown
+}
+
+const isConfigDefinition = (value: unknown): value is ConfigDefinitionLike =>
+  typeof value === 'object' &&
+  value !== null &&
+  typeof (value as { build?: unknown }).build === 'function'
+
+/**
+ * One `config/<name>.ts` file as the app sees it at boot. A plain object is used as it is. A
+ * framework definition (`defineConfig((env) => …)`, what the skeleton ships) is built from the
+ * environment with the framework's own `Env` reader, exactly as the app builds it; reading it as
+ * a plain object would see no keys at all (so no database: the 2026-11-30 regression).
+ *
+ * `Env` never throws: it records every wrong or missing variable. Problems with the keys auth
+ * relies on (`checked`; every key for `database`) fail closed with the keys named; others (a
+ * missing `APP_KEY` in `config/app.ts` while copying migrations) are the app's to report.
+ */
+async function loadConfigFile(
+  root: string,
+  name: string,
+  checked: (key: string) => boolean,
+): Promise<unknown> {
+  const value = await importDefault(join(root, 'config', `${name}.ts`))
+  if (!isConfigDefinition(value)) return value
+  const { Env } = await import('@strutvane/framework')
+  const env = new Env(process.env)
+  const built = (value.build as (env: InstanceType<typeof Env>) => unknown)(env)
+  const problems = env.issues.filter((issue) => checked(issue.key))
+  if (problems.length > 0)
+    throw new IdentitySetupError(
+      `config/${name}.ts: ${problems.map((p) => `${p.key} ${p.message}`).join('; ')}. Fix the values in .env (see .env.example).`,
+    )
+  return built
+}
+
+const APP_KEYS_READ = new Set(['APP_URL', 'APP_ENV'])
+
+const text = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
 
 /**
  * Read a project's auth settings. `.env` is loaded first without overriding variables that are
@@ -82,16 +127,20 @@ async function importDefault<T>(file: string): Promise<T | undefined> {
 export async function loadAuthProject(root: string = process.cwd()): Promise<AuthProject> {
   const envFile = join(root, '.env')
   if (existsSync(envFile)) process.loadEnvFile(envFile)
-  const app = await importDefault<{ url?: string }>(join(root, 'config', 'app.ts'))
-  const auth = (await importDefault<AuthConfig>(join(root, 'config', 'auth.ts'))) ?? {}
-  const database = await importDefault<
-    AppDatabaseSection & { migrations?: { directory?: string } }
-  >(join(root, 'config', 'database.ts'))
+  const app = (await loadConfigFile(root, 'app', (key) => APP_KEYS_READ.has(key))) as
+    | { url?: unknown; env?: unknown }
+    | undefined
+  const auth = ((await loadConfigFile(root, 'auth', () => true)) as AuthConfig | undefined) ?? {}
+  const database = (await loadConfigFile(root, 'database', () => true)) as
+    | (AppDatabaseSection & { migrations?: { directory?: string } })
+    | undefined
+  const environment = (text(app?.env) ?? text(process.env['APP_ENV']))?.toLowerCase()
   return {
     root,
-    appUrl: app?.url ?? 'http://localhost:3000',
+    appUrl: text(app?.url) ?? 'http://localhost:3000',
     auth,
     database,
+    environment,
     migrationsDirectory: join(root, database?.migrations?.directory ?? 'database/migrations'),
   }
 }
@@ -149,6 +198,7 @@ export async function openIdentityAdmin(
     // Seeders manage tenants, so teams are on here whatever config/tenancy.ts says.
     engineConfig: engineConfigFrom(project.auth, { tenancy: true }),
     database: project.database,
+    environment: project.environment,
     logger: {
       warn: (message: string) => {
         warnings.push(message)
