@@ -37,9 +37,11 @@
  * to the email), and boot fails if the account cannot be found or created. New sign-ups get
  * `defaultRoles` (none unless configured).
  *
- * With tenancy, a tenant's owners manage its members: `GET|POST {api}/auth/tenants/:id/members`
- * (`{ email, role }`, an existing account and a role from `config/auth.ts`) and
- * `DELETE {api}/auth/tenants/:id/members/:userId` (the last owner cannot be removed).
+ * With tenancy, a tenant's owners manage its members: `GET {api}/auth/tenants/:id/members` (the
+ * roster), `POST {api}/auth/tenants/:id/members` (`{ email, role }`: mails an invitation the
+ * invitee accepts with `POST {api}/auth/team-invitations/accept`; 202 with the same body for every
+ * address) and `DELETE {api}/auth/tenants/:id/members/:userId` (the last owner cannot be removed).
+ * A member's role changes with `PUT {api}/auth/teams/:id/members/:userId`.
  *
  * Request hardening on the auth endpoints:
  * - state-changing endpoints (`POST`) refuse cross-site requests (`Sec-Fetch-Site: cross-site`, or
@@ -51,9 +53,6 @@
  *
  * @module
  */
-import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { DatabaseToken, SessionCookieToken, sessionCookieName } from '@strutvane/framework'
 import { type Actor, HTTP_HOOKS, type HttpRequestHookPayload } from '@strutvane/framework/contracts'
 import {
@@ -83,12 +82,14 @@ import {
 } from './identity/app-identity.ts'
 import type { IdentityEngine, IdentityResult } from './identity/engine.ts'
 import { engineConfigFrom } from './identity/engine-config.ts'
+import type { NativeIdentityEngine } from './identity/native.ts'
 import { authenticateRequest, problemResponse } from './middleware/core.ts'
-import type { Policy } from './policy/policy.ts'
+import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
 import { headerResolver, sessionResolver } from './tenancy/resolver.ts'
 import { AuthMailerToken } from './tokens.ts'
+import { registerUserDeletion } from './user-deletion.ts'
 
 /**
  * `config/auth.ts`, as the provider reads it (the full shape is {@link AuthConfig}; write it with
@@ -108,30 +109,29 @@ const MAX_BODY_BYTES = 16 * 1024
 const section = <T>(app: Application, name: string): T | undefined =>
   (app.settings as Readonly<Record<string, unknown>>)[name] as T | undefined
 
-/** `/api` + `v1` → `/api/v1` (the same rule the framework uses for its routes). */
+/** A prefix that already ends in an API version (`/api/v1`, `/api/v2`). */
+const VERSIONED = /\/v\d+$/
+
+/**
+ * Where the API lives: `config/api.ts` `prefix` + `version`, by default `/api/v1` (the URL contract,
+ * docs/05: the API under `/api/v1`, auth under `/api/v1/auth`). A prefix that already carries a
+ * version (`prefix: '/api/v1'`) is used as it is, never `/api/v1/v1`; `version: ''` means none.
+ *
+ * @example
+ * apiBase(undefined) // '/api/v1'
+ * apiBase({ prefix: '/api/v1' }) // '/api/v1'
+ * apiBase({ prefix: '/api', version: '' }) // '/api'
+ */
 export function apiBase(api: { prefix?: string; version?: string } | undefined): string {
   const prefix = (api?.prefix ?? '/api').replace(/\/+$/, '')
-  const version = (api?.version ?? 'v1').replace(/^\/+|\/+$/g, '')
-  return `/${prefix}/${version}`.replace(/\/{2,}/g, '/')
+  const version = (api?.version ?? (VERSIONED.test(prefix) ? '' : 'v1')).replace(/^\/+|\/+$/g, '')
+  return `/${prefix}/${version}`.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1')
 }
 
-/** Load the default exports of `app/policies/*.policy.ts`. */
-export async function loadPolicies(root: string): Promise<Policy[]> {
-  const dir = join(root, 'app', 'policies')
-  if (!existsSync(dir)) return []
-  const files = readdirSync(dir)
-    .filter((f) => f.endsWith('.policy.ts'))
-    .sort()
-  const out: Policy[] = []
-  for (const file of files) {
-    const mod = (await import(pathToFileURL(join(dir, file)).href)) as { default?: unknown }
-    const policy = mod.default as Partial<Policy> | undefined
-    if (!policy || typeof policy.resource !== 'string' || typeof policy.filterFor !== 'function')
-      throw new Error(`app/policies/${file} must default-export definePolicy(...)`)
-    out.push(policy as Policy)
-  }
-  return out
-}
+export { loadPolicies } from './policy/discover.ts'
+
+/** The peer address of an in-process request in the testing environment (no socket). */
+const TEST_PEER_ADDRESS = '127.0.0.1'
 
 const tooLarge = () => new StrutvaneError('payload_too_large', { status: 413 })
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -255,6 +255,13 @@ const toResponse = (result: IdentityResult<{ readonly actor: Actor } | null>, st
 
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 
+/** Both header sets (cookies the engine set on either call). */
+const mergeHeaders = (a: Headers, b: Headers): Headers => {
+  const out = new Headers(a)
+  for (const [k, v] of b) out.append(k, v)
+  return out
+}
+
 /**
  * The tenant member endpoints, for the tenant's owners only. A non-owner, a non-member and an
  * unknown tenant all get the same 403, so tenants cannot be probed.
@@ -268,6 +275,8 @@ async function handleMembers(
     readonly roles: readonly string[]
     /** The role that manages a tenant: `owner` (reserved; never a platform role). */
     readonly ownerRole: string
+    /** Sends invitations (native engine). Without it (Better Auth), `POST` is a plain 404. */
+    readonly invite?: NativeIdentityEngine['inviteMember'] | undefined
   },
 ): Promise<Response> {
   const auth = await deps.engine.authenticate(request)
@@ -288,26 +297,16 @@ async function handleMembers(
   const method = request.method
   if (method === 'GET' && userId === undefined) return json({ data: roster }, 200, auth.headers)
   if (method === 'POST' && userId === undefined) {
+    // Adding a member is an INVITATION to an address (mailed, bound to it, accepted by its
+    // owner), never a direct add: an account joins a tenant only by its own consent. The answer
+    // is the same for every address, with or without an account, and never carries a name.
+    if (!deps.invite) return problemResponse(new StrutvaneError('not_found', { status: 404 }))
     const body = await readJson(request)
-    const email = text(body['email'])
     const role = text(body['role'])
     if (!deps.roles.includes(role)) return invalid()
-    const found = fromResult(await deps.engine.findUserAsSystem({ email }))
-    if (found instanceof Response) return found
-    // An unknown email is the same 422 as a bad role (invitations are a separate, planned flow).
-    if (!found) return invalid()
-    const isLastOwner =
-      role !== deps.ownerRole &&
-      roster.filter((m) => m.roles.includes(deps.ownerRole)).every((m) => m.userId === found.id) &&
-      roster.some((m) => m.userId === found.id && m.roles.includes(deps.ownerRole))
-    if (isLastOwner) return invalid()
-    const added = await deps.engine.addMemberAsSystem({ tenantId, userId: found.id, role })
-    if (!added.ok) return toResponse({ ...added, ok: false })
-    return json(
-      { userId: found.id, email: found.email, name: found.name, roles: [role] },
-      201,
-      auth.headers,
-    )
+    const sent = await deps.invite({ tenantId, email: text(body['email']), role }, request)
+    if (!sent.ok) return toResponse({ ...sent, ok: false })
+    return json(sent.value, 202, mergeHeaders(auth.headers, sent.headers))
   }
   if (method === 'DELETE' && userId !== undefined) {
     const target = roster.find((m) => m.userId.toLowerCase() === userId.toLowerCase())
@@ -367,7 +366,13 @@ export function createAuthProvider(): Provider {
         ...(cfg.wildcardExclude ? { wildcardExclude: cfg.wildcardExclude } : {}),
         ...(cfg.newModelDefaults ? { newModelDefaults: cfg.newModelDefaults } : {}),
       })
-      permissions = createPermissionProvider(await loadPolicies(root), { roles })
+      // Framework (class) policies stay with the framework's PolicyRegistry; auth compiles only
+      // definePolicy(...) files (AUTH-3: both styles live in app/policies).
+      const policies = await loadPolicies(root, {
+        onFrameworkPolicy: (file) =>
+          logger.debug('auth: a framework policy is left to the framework gate', { file }),
+      })
+      permissions = createPermissionProvider(policies, { roles })
       // Field-level read/write rules ride on the framework's resource hooks (integration map §4).
       registerFieldRules(app.make(HooksToken), permissions)
 
@@ -378,6 +383,7 @@ export function createAuthProvider(): Provider {
       let seedUserId: string | undefined
       const cookie = app.make(SessionCookieToken)
       const tenancyOn = tenancy?.enabled === true
+      const testing = section<{ env?: string }>(app, 'app')?.env === 'testing'
       const mailer: AuthMailer = app.container.has(AuthMailerToken)
         ? app.make(AuthMailerToken)
         : {
@@ -467,6 +473,15 @@ export function createAuthProvider(): Provider {
         logger.warn('seedAdmin.email is set without a password; no seed admin was created')
       }
 
+      // A deleted account keeps nothing of auth: its sessions, tokens, passkeys and memberships
+      // go with the `users` row (in the same transaction on SQL stores; user-deletion.ts).
+      const forgettable = identity.native?.auth
+      if (forgettable)
+        registerUserDeletion(app.make(HooksToken) as Parameters<typeof registerUserDeletion>[0], {
+          sqlStore: identity.driver === 'database',
+          forget: (userId) => forgettable.system.forgetUser(userId),
+        })
+
       const base = `${apiBase(section(app, 'api'))}/auth`
       const proxies = trustedProxies(cfg.trustedProxies)
       const engineHandler = identity.native
@@ -518,9 +533,11 @@ export function createAuthProvider(): Provider {
         async (payload, control) => {
           const p = payload as HttpRequestHookPayload
           // The socket peer (never a header) keys the per-IP limits. Without it the engine falls
-          // back to a shared bucket (fail closed) and warns once.
-          if (p.clientAddress !== undefined)
-            attachRequestMeta(p.request, { remoteAddress: p.clientAddress })
+          // back to a shared bucket (fail closed) and warns once. In-process test requests
+          // (`app.handle()` under APP_ENV=testing) have no socket: they count as loopback, the
+          // same single bucket, without the warning (AUTH-6).
+          const peer = p.clientAddress ?? (testing ? TEST_PEER_ADDRESS : undefined)
+          if (peer !== undefined) attachRequestMeta(p.request, { remoteAddress: peer })
           const url = new URL(p.request.url)
           const answer = (response: Response) => {
             control.stop()
@@ -544,6 +561,7 @@ export function createAuthProvider(): Provider {
                         ? partitionRoles(cfg.roles).tenant
                         : BETTER_AUTH_TENANT_ROLES,
                     ownerRole: identity?.native ? identity.native.ownerRole : 'owner',
+                    invite: identity?.native?.inviteMember,
                   }),
                 )
               // Without tenancy the tenant endpoints do not exist: otherwise any signed-in user

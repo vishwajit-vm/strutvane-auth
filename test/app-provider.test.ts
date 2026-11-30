@@ -278,6 +278,110 @@ describe('@strutvane/auth/provider', () => {
     expect(await loadPolicies(await projectWith({ 'README.md': '' }))).toEqual([])
     const bad = await projectWith({ 'app/policies/x.policy.ts': 'export default {}\n' })
     await expect(loadPolicies(bad)).rejects.toThrow(/x\.policy\.ts/)
+    await expect(loadPolicies(bad)).rejects.toMatchObject({
+      code: 'invalid_policy_file',
+      hint: expect.stringContaining('export default class'),
+    })
+    // A named export that is not a policy class is not a policy either.
+    const named = await projectWith({ 'app/policies/y.policy.ts': 'export const YPolicy = 1\n' })
+    await expect(loadPolicies(named)).rejects.toThrow(/y\.policy\.ts/)
+  })
+
+  test('AUTH-1: apiBase keeps a prefix that already has a version; version "" means none', () => {
+    expect(apiBase({ prefix: '/api/v1' })).toBe('/api/v1')
+    expect(apiBase({ prefix: '/api/v2/' })).toBe('/api/v2')
+    expect(apiBase({ prefix: '/api' })).toBe('/api/v1')
+    expect(apiBase({ prefix: '/api', version: '' })).toBe('/api')
+    expect(apiBase({ prefix: '/', version: '' })).toBe('/')
+  })
+
+  test('AUTH-3: framework class policies (the skeleton style) load next to definePolicy ones', async () => {
+    const root = await projectWith({
+      // The skeleton's user policy, exactly as it ships (a class, framework-style).
+      'app/policies/user.policy.ts': `export default class UserPolicy {
+  view(actor, user) { return actor !== null && String(actor.id) === String(user.id) }
+}
+`,
+      // What make:migration writes for a table: a class too (here as the named export).
+      'app/policies/post.policy.ts': `export class PostPolicy { viewAny(user) { return user !== null } }
+`,
+      // An object policy (also accepted by the framework's registry).
+      'app/policies/tag.policy.ts': 'export default { before() { return undefined } }\n',
+      'app/policies/invoice.policy.ts': POLICY,
+    })
+    const skipped: string[] = []
+    const policies = await loadPolicies(root, { onFrameworkPolicy: (f) => skipped.push(f) })
+    expect(policies.map((p) => p.resource)).toEqual(['invoice'])
+    expect(skipped).toEqual([
+      'app/policies/post.policy.ts',
+      'app/policies/tag.policy.ts',
+      'app/policies/user.policy.ts',
+    ])
+    // And the provider boots with them (the acceptance run's "failed during boot" is gone).
+    const app = createApp({
+      config: { app: { root, url: 'http://localhost:3000' }, auth: {} },
+      providers: [createAuthProvider()],
+    })
+    await app.boot()
+    const permissions = app.make(PermissionProviderToken)
+    const admin: Actor = { id: '1', type: 'user', roles: ['admin'], attrs: {} }
+    expect((await permissions.can(admin, 'invoice.create', { type: 'invoice' })).allowed).toBe(true)
+    // Deny by default for a resource auth has no rule for: the framework's class policy decides.
+    expect((await permissions.can(admin, 'user.view', { type: 'user' })).allowed).toBe(false)
+    await app.shutdown()
+  })
+
+  test('issue #5: the skeleton user policy, byte for byte, boots next to a definePolicy file', async () => {
+    // A verbatim copy of strutvane-skeleton `template/app/policies/user.policy.ts` (branch
+    // release/0.2, 123dcaf, 2026-11-30): TypeScript, type-only imports of the framework and of the
+    // app's model (erased at load; the model file is deliberately absent), a default-exported class.
+    // auth 0.2.0-next.2 refused it with "must default-export definePolicy(...)" (issue #5).
+    const SKELETON_USER_POLICY = `// Who may do what with users. Found by name: the User model uses app/policies/user.policy.ts.
+//
+// One policy style for the whole app: a class with Laravel's methods (viewAny, view, create,
+// update, delete, before), checked by the framework's gate and ResourceController. It is what
+// \`node strut make:migration\` writes for every new table, and @strutvane/auth loads next to it
+// (auth's own \`definePolicy\` rules, compiled to SQL, can sit in this folder too).
+//
+// Deny by default: a missing method refuses, so this policy only lets people see their own
+// record. Changing a user (email, verification, password) goes through the sign-in flows of
+// @strutvane/auth, which re-verify.
+import type { AuthUser } from '@strutvane/framework'
+import type { User } from '../models/user.ts'
+
+export default class UserPolicy {
+  view(actor: AuthUser | null, user: User): boolean {
+    return actor !== null && String(actor.id) === String(user.id)
+  }
+}
+`
+    const root = await projectWith({
+      'app/policies/user.policy.ts': SKELETON_USER_POLICY,
+      'app/policies/invoice.policy.ts': POLICY,
+    })
+    const skipped: string[] = []
+    const policies = await loadPolicies(root, { onFrameworkPolicy: (f) => skipped.push(f) })
+    expect(policies.map((p) => p.resource)).toEqual(['invoice'])
+    expect(skipped).toEqual(['app/policies/user.policy.ts'])
+
+    // The provider boots on that folder (the issue's failure was at boot) and still enforces the
+    // definePolicy file: allow for the granted role, deny for others.
+    const app = createApp({
+      config: { app: { root, url: 'http://localhost:3000' }, auth: {} },
+      providers: [createAuthProvider()],
+    })
+    await app.boot()
+    const permissions = app.make(PermissionProviderToken)
+    const admin: Actor = { id: '1', type: 'user', roles: ['admin'], attrs: {} }
+    const member: Actor = { id: '2', type: 'user', roles: ['member'], attrs: {} }
+    expect((await permissions.can(admin, 'invoice.create', { type: 'invoice' })).allowed).toBe(true)
+    expect((await permissions.can(member, 'invoice.create', { type: 'invoice' })).allowed).toBe(
+      false,
+    )
+    expect((await permissions.can(member, 'invoice.view', { type: 'invoice' })).allowed).toBe(true)
+    // Auth holds no rule for `user`: it denies, and the framework's UserPolicy decides.
+    expect((await permissions.can(admin, 'user.view', { type: 'user' })).allowed).toBe(false)
+    await app.shutdown()
   })
 })
 
@@ -557,7 +661,8 @@ describe('role map from config/auth.ts', () => {
       cookie: ownerCookie,
       body: JSON.stringify({ email: 'admin@app.test', role: 'member' }),
     })
-    expect(asMember.response?.status).toBe(201)
+    // An invitation (202): the platform admin joins only by accepting it.
+    expect(asMember.response?.status).toBe(202)
   })
 
   test.each([

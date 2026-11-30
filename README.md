@@ -69,7 +69,9 @@ const where = compileToSql(filter, invoice, { alias: 'i' })
 await pool.query(`SELECT * FROM invoices i WHERE ${where.sql} LIMIT 50`, where.params)
 ```
 
-`row.amout` or `row.amount.eq('x')` don't compile, and every condition is validated against the schema when the policy is defined, so mistakes surface at boot. The in-memory check and the SQL select exactly the same rows: property-based tests compare them against real Postgres.
+`row.amout` or `row.amount.eq('x')` don't compile, and every condition is validated against the schema when the policy is defined, so mistakes surface at boot.
+
+**Integer keys.** Generated tables and the skeleton's `users` have integer ids (`t.id()`), so `actor.id` (a string) also compares with `int4` columns: `row.ownerId.eq(actor.id)` on an `int4` `ownerId` binds the id as the integer it spells. An id that is not a canonical integer in range (`'042'`, `'4.2'`, a uuid) matches no row, in memory and in SQL (`actorIdFor`). `actor.tenantId` and `actor.attrs.*` keep their exact types. The in-memory check and the SQL select exactly the same rows: property-based tests compare them against real Postgres.
 
 ## Roles: the role map
 
@@ -95,7 +97,7 @@ const permissions = createPermissionProvider([invoicePolicy], { roles })
 ```
 
 - `'<resource>.<action>'` patterns, with `*` for either part, are allows for actors holding the role.
-- `{ action, own: true }` only covers records whose `ownerId` is the actor's id. It compiles to SQL, so lists stay filtered, and it never matches on a model without a text/uuid `ownerId` field.
+- `{ action, own: true }` only covers records whose `ownerId` is the actor's id. It compiles to SQL, so lists stay filtered, and it never matches on a model without a text, uuid or int4 `ownerId` field.
 - `allowed = (policy allows OR role grants) AND NOT policy denies`: a policy `deny` always wins.
 - Wildcards never match `wildcardExclude` resources (grant those by exact name), and inside a tenant they only reach models with a `tenantId` column, so a tenant role can never touch platform-wide data through a pattern.
 - **Platform roles and tenant roles are separate.** A role without a `scope` (or `scope: 'global'`) is a platform role: its grants count only outside tenants and it is never given inside one. `'tenant'` roles are what tenant members hold. `'any'` roles live in both places; inside a tenant their grants (exact names included) reach only models with a `tenantId` column. `owner` is reserved for the tenant creator (always `'tenant'`) and `admin` for the platform (always `'global'`); a permission's own `scope` may narrow an `'any'` role, never widen a role.
@@ -133,7 +135,7 @@ The default identity engine is Strutvane's own ([ADR-0023](https://github.com/vi
 | Feature (`config/auth.ts` `features`) | Default | What you get |
 |---|---|---|
 | `password` | on | Email + password sign-in (scrypt `ln=17`, rehash on login, timing-safe, one `invalid_credentials` for every failure), per-IP (IPv6 `/64`) and per-account limits, lockout with backoff |
-| `passwordReset` | follows `password` | 60-minute single-use links, stored as keyed digests; a reset signs out everywhere |
+| `passwordReset` | follows `password` | 60-minute single-use links, stored as keyed digests; a reset signs out everywhere and removes passkeys, TOTP and tokens (the owner is mailed the list) |
 | `passwordConfirmation` | on | "Confirm your password" (3 h) before 2FA, token, passkey and session changes and impersonation |
 | `registration` | off | Public sign-up (B2B apps are invite-only by default) |
 | `emailVerification` | off | Signed links (`403 invalid_signature` / `signature_expired` when edited or late); password sign-in waits for the proof (account pre-hijacking protection) |
@@ -142,7 +144,7 @@ The default identity engine is Strutvane's own ([ADR-0023](https://github.com/vi
 | `passkeys` | off | WebAuthn: passwordless sign-in, second factor, several per user |
 | `apiTokens` | off | Personal access tokens (`svp_…`, shown once, keyed digest, abilities, expiry) |
 | `teams` | off (on with tenancy; its routes exist only with tenancy) | Teams as tenants: invitations, tenant roles, last-owner guard, switching rotates the session |
-| `impersonation` | off | Global `admin` only, after confirmation, never another admin, audited with actor and subject |
+| `impersonation` | off | Global `admin` only, after confirmation, never another admin, audited with actor and subject; leaving signs out |
 
 A switched-off feature has no routes (the same 404 as an unknown path) and its services refuse too. Every secret (session ids, reset and email-link tokens, recovery codes, PATs, invitations) is stored only as an HMAC under `APP_KEY`. Cookies are `__Host-` on https. Error codes are lowercase `snake_case`, and field issues are `{ path, field, code, message }`.
 
@@ -199,7 +201,12 @@ Per-IP rate limits need the socket peer address (`attachRequestMeta`, done by th
 
 ## In a Strutvane app
 
-`create-strutvane` registers `@strutvane/auth/provider` in `strutvane.config.ts`. It connects to the app only through the framework kernel (container tokens, hooks, events), never by importing another product package:
+The app lists the provider in `bootstrap/providers.ts` (`import auth from '@strutvane/auth/provider'`, then `auth` in the list). An app created with sign-in has it already (the skeleton writes it); for any other app run `node strut install:auth`: it registers the provider, copies the migrations and writes `config/auth.ts` when there is none, and running it again changes nothing. With a framework older than 0.2.0-next.2 (no app patcher) it prints the two lines to add instead of editing the file. Then `node strut migrate`.
+
+The provider connects to the app only through the framework kernel (container tokens, hooks, events), never by importing another product package:
+
+- **URLs:** the auth endpoints live under the API base, `/api/v1/auth/*` (`config/api.ts` `prefix` + `version`; a prefix that already ends in a version is used as it is). The UI calls `{apiUrl}/auth/*` with `VITE_API_URL=/api/v1`.
+- **Policies:** `app/policies/*.policy.ts` may hold both styles. Framework policies (a class with `viewAny`, `view`, `create`, `update`, `delete`, `before`: what the skeleton and `make:migration` write) belong to the framework's gate and `ResourceController`; auth leaves them alone. `definePolicy(...)` files are auth's: compiled to SQL for lists and checked in memory for one record. Any other export fails the boot with `invalid_policy_file` and the fix.
 
 - **Engine and store:** the native engine on the app's database. On PostgreSQL it uses the framework's `Database` (`DatabaseToken`), so there is one pool. On SQLite it uses the same database file. It needs `APP_KEY` and the migrated tables, and boot fails with the fix named when either is missing. Use `session: { driver: 'memory' }` for development and tests. MySQL and MariaDB wait for their store: until then sign-in keeps its sessions in memory, with a warning (the migrations and `createFirstAdmin` already run there). `config/database.ts` may use the skeleton's flat shape (`default: 'pgsql' | 'sqlite' | …`, `database` = the SQLite file).
 - **One cookie-name source (#105):** in `register()` the provider binds `SessionCookieToken` from `config/session.ts` `cookie` (default `strutvane_session`, `__Host-` on https). The engine names its session cookie from that same value, and the framework's CSRF check reads the token. A token bound elsewhere is followed, and a name the engine can't set fails the boot.
@@ -207,7 +214,7 @@ Per-IP rate limits need the socket peer address (`attachRequestMeta`, done by th
 - **Field rules:** `field('amount').readable({ role })` and `.writable({ role })` are enforced on every API record through the framework's `resource.serialize` and `resource.beforeWrite` hooks; filters, sorts and search on unreadable fields are refused through `filterableFields`.
 - **Identity on every request:** an `http.onRequest` hook (`auth.identity`) resolves the actor (and, with `config/tenancy.ts` `enabled: true`, the tenant from the session). `X-Tenant-Id` is honoured only for tenant-less service actors. The hook's `clientAddress` keys the per-IP limits; set `auth.trustedProxies` behind a reverse proxy.
 - **Routes** under `{api}/auth` (by default `/api/v1/auth`):
-  - the engine's own routes, under Laravel Fortify's names: `POST /login`, `/logout`, `/register`, `/forgot-password`, `/reset-password`, `/two-factor-challenge`, `/email-link`, `GET /email/verify/:id/:hash`, `/user`, `/user/sessions`, `/user/password`, `/user/confirm-password`, `/user/two-factor-authentication`, `/user/passkeys`, `/user/api-tokens`, `/teams/…`, `/impersonate/…`. Each exists only while its feature is on;
+  - the engine's own routes, under Laravel Fortify's names: `POST /login`, `/logout`, `/register`, `/forgot-password`, `/reset-password`, `/two-factor-challenge`, `/email-link`, `GET /email/verify/:id/:hash` (a page with a confirm button; its `POST` verifies), `/user`, `/user/sessions`, `/user/password`, `/user/confirm-password`, `/user/two-factor-authentication`, `/user/passkeys`, `/user/api-tokens`, `/teams/…`, `/impersonate/…`. Each exists only while its feature is on;
   - the v1 endpoints, kept so existing clients keep working: `POST /sign-up` (only with `registration`), `/sign-in`, `/sign-out`, `GET /me`, and with tenancy `POST|GET /tenants`, `POST /switch-tenant` and the member endpoints `GET|POST /tenants/:id/members`, `DELETE /tenants/:id/members/:userId`.
 
   Unsafe requests must come from the app's own origin (on top of the framework's CSRF check), bodies must be `application/json` and are cut off at 16 KiB, and failures are RFC 9457 problems.
@@ -245,7 +252,7 @@ Per-IP rate limits need the socket peer address (`attachRequestMeta`, done by th
     await idp.close()
   }
   ```
-- **Commands:** `auth:migration` (copies the migrations), `auth:user:create --email --name --password-env VAR` (the password comes from that environment variable, never a flag), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
+- **Commands:** `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email --name --password-env VAR` (the password comes from that environment variable, never a flag), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
 
 ## Migrating from v1 (Better Auth → native)
 
@@ -274,7 +281,7 @@ To move an app:
 - **No value ever reaches SQL text.** Values are typed parameters, identifiers come only from the schema and are pattern-checked, and text search never uses `LIKE`.
 - **Untrusted filters are bounded**: node count, depth, list length and string length are capped before any work is done.
 - **Rate limits can't be bypassed with a forged `X-Forwarded-For`.** The client IP comes from the socket peer and only trusted proxies are believed. Sign-in is limited per IP (IPv6 per `/64`) and per account. Requests without a known IP share one fallback bucket instead of skipping the limit. The in-memory store evicts expired windows first and never evicts per-account counters before per-IP ones.
-- **Sessions:** the cookie holds a random id and the database holds only its keyed digest. A new session on every sign-in (no fixation) and on every privilege change (team creation and switch). Idle (2 h) and absolute (12 h) timeouts, and server-side revocation. A password reset revokes every session, token and outstanding link. Reset and email-link requests answer the same for unknown accounts. On https, cookies are `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`.
+- **Sessions:** the cookie holds a random id and the database holds only its keyed digest. A new session on every sign-in (no fixation) and on every privilege change (team creation and switch). Idle (2 h) and absolute (12 h) timeouts, and server-side revocation. A password reset (and the first mailbox proof of a never-verified account) revokes every session, token and outstanding link and removes passkeys and TOTP. A password change in settings revokes other sessions and tokens and keeps passkeys and TOTP unless `passwords.keepSecondFactorsOnChange: false`. Reset, email-link and sign-up requests do the same work for unknown accounts and answer the same. Deleting a user removes its auth rows in the same transaction (`deleteUserAuthRows` for code that deletes users directly). Every cookie feature needs an https `appUrl` outside local development. On https, cookies are `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`.
 - **Audit records redact** passwords, tokens and secrets (plus any fields you name), keeping only the fact that they changed.
 - Attack-style tests (IDOR, role tampering, cross-tenant CRUD, header spoofing, SQL injection, session fixation, hostile filters) run on every CI build. See [`test/vapt.test.ts`](test/vapt.test.ts) and [`test/security-regressions.test.ts`](test/security-regressions.test.ts).
 

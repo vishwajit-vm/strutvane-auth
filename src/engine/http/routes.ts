@@ -67,6 +67,52 @@ function notFound(): Response {
   return problem(new AuthError('not_found'))
 }
 
+/** Escape text for an HTML attribute or element body. */
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+/**
+ * A minimal, script-free HTML page. The CSP allows nothing to load and forms to post only to this
+ * origin; `no-referrer` keeps the signed link out of any Referer header.
+ */
+function htmlPage(status: number, title: string, body: string): Response {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`
+  return new Response(html, {
+    status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-security-policy':
+        "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff',
+    },
+  })
+}
+
+/** The confirmation page for a verification link: one button that POSTs the same URL. */
+function verifyPage(request: Request): Response {
+  const url = new URL(request.url)
+  const action = escapeHtml(`${url.pathname}${url.search}`)
+  return htmlPage(
+    200,
+    'Confirm your email address',
+    `<form method="post" action="${action}"><button type="submit">Confirm my email address</button></form>`,
+  )
+}
+
+/** A browser form post (the page's button) rather than an API call: answer with a page. */
+function wantsHtml(request: Request): boolean {
+  const accept = (request.headers.get('accept') ?? '').toLowerCase()
+  return accept.includes('text/html') && !accept.includes('application/json')
+}
+
 function routes(auth: Auth): readonly Route[] {
   return [
     {
@@ -128,16 +174,45 @@ function routes(auth: Auth): readonly Route[] {
       handle: ({ req }) => auth.verification.resend(req),
     },
     {
+      // Opening the mailed link only SHOWS a page with a button. Mail scanners and link previews
+      // fetch every URL in a mail; a GET that verified (and, for a never-verified account, wiped
+      // its credentials) would let them do it before the owner ever clicks.
       method: 'GET',
       path: '/email/verify/:id/:hash',
       feature: 'emailVerification',
-      handle: async ({ req, params, query }) =>
-        await auth.verification.verify(req, {
+      handle: async ({ request }) => verifyPage(request),
+    },
+    {
+      method: 'POST',
+      path: '/email/verify/:id/:hash',
+      feature: 'emailVerification',
+      handle: async ({ req, params, query, request }) => {
+        const parts = {
           id: params['id'],
           hash: params['hash'],
           expires: query.get('expires') ?? undefined,
           signature: query.get('signature') ?? undefined,
-        }),
+        }
+        if (!wantsHtml(request)) return await auth.verification.verify(req, parts)
+        // The page's own form: answer with a page too (an error is still the right status).
+        try {
+          const result = await auth.verification.verify(req, parts)
+          return result.status === 'verified'
+            ? htmlPage(
+                200,
+                'Email address verified',
+                `<p><a href="${escapeHtml(auth.config.appUrl)}/">Continue</a></p>`,
+              )
+            : htmlPage(
+                200,
+                'Email address verified',
+                `<p>Choose a new password to finish.</p><p><a href="${escapeHtml(`${auth.config.appUrl}/reset-password/${result.token}`)}">Choose a password</a></p>`,
+              )
+        } catch (error) {
+          if (!(error instanceof AuthError)) throw error
+          return htmlPage(error.status, AUTH_MESSAGES[error.code], '')
+        }
+      },
     },
     {
       method: 'POST',
@@ -493,10 +568,13 @@ export function createAuthHandler(
         throw new AuthError('forbidden')
       const body = await readJson(request)
       const result = await route.handle({ req, body, params, query: url.searchParams, request })
-      response = new Response(result === undefined ? null : JSON.stringify(result), {
-        status: result === undefined ? 204 : 200,
-        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-      })
+      response =
+        result instanceof Response
+          ? result
+          : new Response(result === undefined ? null : JSON.stringify(result), {
+              status: result === undefined ? 204 : 200,
+              headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+            })
     } catch (error) {
       if (error instanceof AuthError) response = problem(error)
       else {

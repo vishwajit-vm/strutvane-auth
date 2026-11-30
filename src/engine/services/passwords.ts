@@ -12,6 +12,7 @@
  * @module
  */
 
+import { removeCredentials } from '../core/credentials.ts'
 import { type AuthDeps, accountKey, emit, requireFeature, sendMail } from '../core/deps.ts'
 import {
   type ActiveSession,
@@ -22,7 +23,7 @@ import {
   rotateSession,
   startSession,
 } from '../core/sessions.ts'
-import { completeFirstFactor, deviceCookie, type SignInResult } from '../core/sign-in.ts'
+import { completeFirstFactor, type SignInResult } from '../core/sign-in.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError, type AuthIssueInput } from '../errors.ts'
 import { rateLimitSubject } from '../limits/ip.ts'
@@ -31,7 +32,12 @@ import { assertPasswordAllowed, passwordLengthOk } from '../password/rules.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
 import type { UserRecord } from '../ports/store.ts'
 import { createPersonalTeam } from './teams.ts'
-import { bindRegistration, remindToVerify, verificationUrl } from './verification.ts'
+import {
+  bindRegistration,
+  recordRegistration,
+  remindToVerify,
+  verificationUrl,
+} from './verification.ts'
 
 /** Input for {@link PasswordService.login}. */
 export interface LoginInput {
@@ -83,8 +89,10 @@ export interface PasswordService {
   logout(req: AuthRequest): Promise<void>
   /**
    * Change the password from settings. Needs the current password (or, for an account that has
-   * none yet, a recent confirmation by passkey). Revokes every OTHER session, outstanding reset
-   * links and remembered devices, and rotates the current session id.
+   * none yet, a recent confirmation by passkey). Revokes every OTHER session, every personal
+   * access token, outstanding reset and email links and remembered devices, and rotates the
+   * current session id. Passkeys and TOTP stay unless `passwords.keepSecondFactorsOnChange` is
+   * `false`; an account setting its first password always keeps them.
    */
   change(
     req: AuthRequest,
@@ -168,44 +176,50 @@ export function passwordService(deps: AuthDeps): PasswordService {
       const passwordHash = deps.config.features.password
         ? await deps.hasher.hash(await allowed(input.password))
         : null
-      const now = deps.clock.now()
-      const existing = await deps.store.findUserByEmail(email)
-      const created =
-        existing === undefined
-          ? await deps.store.createUser({
-              id: newId(),
-              email,
-              name,
-              passwordHash,
-              emailVerifiedAt: null,
-              twoFactorSecret: null,
-              twoFactorConfirmedAt: null,
-              twoFactorLastStep: null,
-              currentTeamId: null,
-              createdAt: now,
-            })
-          : undefined
+      const newUser = (): UserRecord => ({
+        id: newId(),
+        email,
+        name,
+        passwordHash,
+        emailVerifiedAt: null,
+        twoFactorSecret: null,
+        twoFactorConfirmedAt: null,
+        twoFactorLastStep: null,
+        currentTeamId: null,
+        createdAt: deps.clock.now(),
+      })
       if (deps.config.features.emailVerification) {
         // Bind the registration to this browser (#122); a taken address gets the same cookie.
-        await bindRegistration(deps, req, created)
-        if (created) {
-          if (deps.config.features.teams && deps.config.teams.personal)
-            await createPersonalTeam(deps, req, created)
-          await emit(deps, req, { type: 'registered', userId: created.id })
-          sendMail(deps, {
-            kind: 'verify-email',
-            to: created.email,
-            userId: created.id,
-            url: verificationUrl(deps, created),
-          })
-        } else {
+        const nonce = bindRegistration(deps, req)
+        // Everything that differs between a free and a taken address (the lookup, the account,
+        // its team, the binding row, which mail) runs AFTER the response, so the request does the
+        // same work and takes the same time either way. A failure is logged (ids only).
+        deps.background.run('registration', async () => {
+          const existing = await deps.store.findUserByEmail(email)
+          const created =
+            existing === undefined ? await deps.store.createUser(newUser()) : undefined
+          if (created) {
+            await recordRegistration(deps, created, nonce)
+            if (deps.config.features.teams && deps.config.teams.personal)
+              await createPersonalTeam(deps, req, created)
+            await emit(deps, req, { type: 'registered', userId: created.id })
+            sendMail(deps, {
+              kind: 'verify-email',
+              to: created.email,
+              userId: created.id,
+              url: verificationUrl(deps, created),
+            })
+            return
+          }
           // Taken (or lost a race): tell the owner, answer exactly as for a new account.
           const owner = existing ?? (await deps.store.findUserByEmail(email))
           if (owner)
             sendMail(deps, { kind: 'registration-attempt', to: owner.email, userId: owner.id })
-        }
+        })
         return { status: 'verification-sent' }
       }
+      const existing = await deps.store.findUserByEmail(email)
+      const created = existing === undefined ? await deps.store.createUser(newUser()) : undefined
       // Without verification there is no way to confirm the address, so a taken email has to be
       // reported (the documented, rate-limited enumeration of apps that skip verification).
       if (!created)
@@ -316,20 +330,28 @@ export function passwordService(deps: AuthDeps): PasswordService {
       }
       const password = await allowed(input.password)
       const hash = await deps.hasher.hash(password)
-      // A password change ends everything a thief may hold: other sessions, outstanding reset
-      // links (an old link must not reset the NEW password), remembered devices. Revoke FIRST and
-      // write the new hash LAST, so a storage failure part-way never leaves the new password in
-      // place with a thief's session still alive (fail closed).
-      await deps.store.deleteUserOneTime(user.id, 'password-reset')
-      await deps.store.deleteUserOneTime(user.id, 'trusted-device')
-      req.cookies.clear(deviceCookie(deps))
-      const revoked = await deps.store.deleteUserSessions(user.id, active.session.digest)
+      // A password change ends everything someone else may hold: other sessions, personal access
+      // tokens, outstanding reset and email links (an old link must not reset the NEW password),
+      // remembered devices. Revoke FIRST and write the new hash LAST, so a storage failure part-way
+      // never leaves the new password in place with another session still alive (fail closed).
+      // Passkeys and TOTP stay by default: the user is signed in and just proved the current
+      // password (`passwords.keepSecondFactorsOnChange`). A passkey-only account setting its
+      // FIRST password proved itself with that passkey, so it never loses it.
+      const firstPassword = user.passwordHash === null
+      const removed = await removeCredentials(deps, req, user, {
+        keepSession: active.session.digest,
+        secondFactors: !firstPassword && !deps.config.passwords.keepSecondFactorsOnChange,
+      })
       await deps.store.updateUser(user.id, { passwordHash: hash })
       await rotateSession(deps, req, active.session)
-      if (revoked > 0)
-        await emit(deps, req, { type: 'session.revoked', userId: user.id, count: revoked })
       await emit(deps, req, { type: 'password.changed', userId: user.id, via: 'settings' })
-      sendMail(deps, { kind: 'password-changed', to: user.email, userId: user.id })
+      sendMail(deps, {
+        kind: 'password-changed',
+        to: user.email,
+        userId: user.id,
+        via: 'settings',
+        removed,
+      })
     },
 
     async confirm(req, input) {

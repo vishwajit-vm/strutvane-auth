@@ -88,15 +88,20 @@ export function emailLinkService(deps: AuthDeps): EmailLinkService {
       req.cookies.set(linkNonceCookie(deps), nonce, {
         maxAgeSeconds: Math.floor(deps.config.links.emailLinkMs / 1000),
       })
-      const user = await deps.store.findUserByEmail(email)
-      if (user) {
+      // The lookup, the write and the mail all run AFTER the response, for a known and an unknown
+      // address alike: the request does the same work either way, so its timing says nothing about
+      // whether the account exists. A failure is logged by the background runner (ids only).
+      const nonceDigest = deps.keys.digest('email-link-nonce', nonce)
+      deps.background.run('email-link', async () => {
+        const user = await deps.store.findUserByEmail(email)
+        if (!user) return
         const token = randomSecret()
         const now = deps.clock.now()
         await deps.store.putOneTime({
           digest: deps.keys.digest('email-link', token),
           purpose: 'email-link',
           userId: user.id,
-          payload: { nonce: deps.keys.digest('email-link-nonce', nonce) },
+          payload: { nonce: nonceDigest },
           createdAt: now,
           expiresAt: now + deps.config.links.emailLinkMs,
         })
@@ -106,7 +111,7 @@ export function emailLinkService(deps: AuthDeps): EmailLinkService {
           userId: user.id,
           url: `${deps.config.appUrl}/email-link/${token}`,
         })
-      }
+      })
       return { status: 'sent' }
     },
 

@@ -363,25 +363,25 @@ describe('config', () => {
     expect(c.appUrl).toBe('https://app.example.com')
     expect(c.roles).toEqual(['admin', 'member'])
     expect(
-      defineAuthConfig({ appUrl: 'http://x.test', roles: 'admin-manager-member-viewer' }).roles,
+      defineAuthConfig({ appUrl: 'https://x.test', roles: 'admin-manager-member-viewer' }).roles,
     ).toEqual(['admin', 'manager', 'member', 'viewer'])
   })
   it('fails at boot on nonsense', () => {
     expect(() =>
-      defineAuthConfig({ appUrl: 'http://x.test', features: { passkeys: true } }),
+      defineAuthConfig({ appUrl: 'https://x.test', features: { passkeys: true } }),
     ).toThrow(/passkeys/)
-    expect(() => defineAuthConfig({ appUrl: 'http://x.test', passwords: { min: 4 } })).toThrow(
+    expect(() => defineAuthConfig({ appUrl: 'https://x.test', passwords: { min: 4 } })).toThrow(
       RangeError,
     )
     expect(() =>
-      defineAuthConfig({ appUrl: 'http://x.test', twoFactor: { recoveryCodes: 4 } }),
+      defineAuthConfig({ appUrl: 'https://x.test', twoFactor: { recoveryCodes: 4 } }),
     ).toThrow(RangeError)
     expect(() =>
-      defineAuthConfig({ appUrl: 'http://x.test', tokens: { abilities: ['DROP TABLE'] } }),
+      defineAuthConfig({ appUrl: 'https://x.test', tokens: { abilities: ['DROP TABLE'] } }),
     ).toThrow(TypeError)
     expect(() =>
       defineAuthConfig({
-        appUrl: 'http://x.test',
+        appUrl: 'https://x.test',
         limits: { loginPerIp: { max: 0, windowSeconds: 60 } },
       }),
     ).toThrow(RangeError)
@@ -423,6 +423,44 @@ describe('config', () => {
     expect(() =>
       defineAuthConfig({ appUrl: 'http://staging.acme.test', features: { emailLink: true } }),
     ).toThrow(/emailLink/)
+    // Every cookie feature, not only email links: a plain-http app URL outside local development
+    // is refused at boot, whichever feature is the one that sets the cookie.
+    for (const feature of [
+      'password',
+      'registration',
+      'emailVerification',
+      'passkeys',
+      'twoFactor',
+      'impersonation',
+    ] as const) {
+      const only = {
+        password: false,
+        passwordConfirmation: feature === 'impersonation',
+        // Impersonation needs a way for admins to confirm: passkeys here (password is off).
+        ...(feature === 'impersonation' ? { passkeys: true } : {}),
+        [feature]: true,
+      }
+      expect(
+        () =>
+          defineAuthConfig({
+            appUrl: 'http://app.example.com',
+            features: only,
+            ...(feature === 'passkeys' || feature === 'impersonation'
+              ? { passkeys: { rpId: 'example.com', rpName: 'A', origins: ['https://example.com'] } }
+              : {}),
+          }),
+        feature,
+      ).toThrow(new RegExp(`features.(${feature}|passkeys) uses cookies`))
+    }
+    // The default config has password sign-in on: it needs https too.
+    expect(() => defineAuthConfig({ appUrl: 'http://app.example.com' })).toThrow(/https appUrl/)
+    // Nothing that sets a cookie: plain http is allowed (nothing to read or plant).
+    expect(() =>
+      defineAuthConfig({
+        appUrl: 'http://app.example.com',
+        features: { password: false, passwordConfirmation: false, apiTokens: true },
+      }),
+    ).not.toThrow()
     for (const local of [
       'http://localhost:3000',
       'http://127.0.0.1:8080',

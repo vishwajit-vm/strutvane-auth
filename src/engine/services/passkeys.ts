@@ -215,6 +215,9 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
 
     async register(req, input) {
       const active = await settings(req)
+      // Checked again at the finish, not only at the options: the window can close in between,
+      // and the finish is the step that actually adds the credential (step-up).
+      requireRecentConfirmation(deps, active)
       const challenge = await takeChallenge(req, 'webauthn-registration')
       if (challenge.userId !== active.user.id) throw new AuthError('invalid_token')
       if (!isCredentialJson(input.response))

@@ -122,6 +122,30 @@ export interface NativeIdentityEngine extends IdentityEngine {
   readonly auth: Auth
   /** The role a tenant's creator gets (`owner`). */
   readonly ownerRole: string
+  /**
+   * Invite an email address into a tenant the signed-in caller owns, with a tenant role. Nobody
+   * joins until the invitee accepts the mailed invitation (bound to that address). The answer is
+   * the same whether or not the address has an account, and never includes a name.
+   *
+   * @example
+   * ```ts
+   * const r = await engine.inviteMember({ tenantId, email: 'vic@acme.test', role: 'member' }, request)
+   * ```
+   */
+  inviteMember(
+    input: { readonly tenantId: string; readonly email: string; readonly role: string },
+    request: Request,
+  ): Promise<IdentityResult<MemberInvitation>>
+}
+
+/** What {@link NativeIdentityEngine.inviteMember} answers: the same for every address. */
+export interface MemberInvitation {
+  readonly status: 'invited'
+  /** The normalised address the invitation was sent to. */
+  readonly email: string
+  readonly role: string
+  /** Epoch milliseconds. */
+  readonly expiresAt: number
 }
 
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
@@ -479,6 +503,25 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
           typeof input.tenantId === 'string' ? input.tenantId.toLowerCase() : input.tenantId
         await auth.teams.switch(ctx.req, { teamId })
         return signedInActor(ctx.req)
+      })
+    },
+
+    async inviteMember(input, request) {
+      const ctx = context(request)
+      return guarded('inviteMember', ctx.headers, async () => {
+        const teamId =
+          typeof input.tenantId === 'string' ? input.tenantId.toLowerCase() : input.tenantId
+        const sent = await auth.teams.invite(ctx.req, {
+          teamId,
+          email: input.email,
+          role: input.role,
+        })
+        return Object.freeze({
+          status: 'invited' as const,
+          email: sent.email,
+          role: sent.role,
+          expiresAt: sent.expiresAt,
+        })
       })
     },
 

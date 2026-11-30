@@ -15,7 +15,7 @@ import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { parseEmail } from '../password/email.ts'
 import { assertPasswordAllowed } from '../password/rules.ts'
-import type { MemberRecord, TeamRecord, UserRecord } from '../ports/store.ts'
+import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
 
 /** The outcome of a membership change: `last-admin` when it would leave a team without an owner. */
@@ -118,7 +118,28 @@ export interface SystemService {
    * const roster = await auth.system.listMembers(acme.id)
    */
   listMembers(teamId: string): Promise<readonly TeamMemberView[]>
+  /**
+   * Remove everything auth keeps for a user whose `users` row was deleted: sessions, personal
+   * access tokens, passkeys, recovery codes, outstanding links and devices, team memberships and
+   * global roles. Idempotent. The app provider runs it (or `deleteUserAuthRows` on SQL stores)
+   * from the framework's delete hook, so no row of a deleted account outlives it: an integer id
+   * the database hands out again must not inherit a former account's sessions or passkeys.
+   *
+   * @example
+   * await auth.system.forgetUser(deletedUserId)
+   */
+  forgetUser(userId: string): Promise<void>
 }
+
+/** Every one-time purpose (a deleted user keeps none of them). */
+const ONE_TIME_PURPOSES: readonly OneTimePurpose[] = [
+  'password-reset',
+  'email-link',
+  'trusted-device',
+  'webauthn-registration',
+  'webauthn-authentication',
+  'registration',
+]
 
 const invalid = (field: string): AuthError =>
   new AuthError('validation_failed', { issues: [{ field, code: 'invalid' }] })
@@ -253,6 +274,21 @@ export function systemService(deps: AuthDeps): SystemService {
         })
       // Gone already is the goal reached (idempotent for seeders and retries).
       return outcome === 'not-found' ? 'ok' : outcome
+    },
+
+    async forgetUser(userId) {
+      if (typeof userId !== 'string' || userId.length === 0 || userId.length > 64)
+        throw invalid('userId')
+      await deps.store.deleteUserSessions(userId)
+      await deps.store.deleteUserTokens(userId)
+      for (const p of await deps.store.listPasskeys(userId))
+        await deps.store.deletePasskey(userId, p.id)
+      await deps.store.replaceRecoveryCodes(userId, [])
+      for (const purpose of ONE_TIME_PURPOSES) await deps.store.deleteUserOneTime(userId, purpose)
+      // Membership rows go without the last-owner guard: the account no longer exists.
+      for (const m of await deps.store.listUserTeams(userId))
+        await deps.store.removeMember(m.teamId, userId)
+      await deps.store.setUserRoles(userId, [])
     },
 
     async listMembers(teamId) {

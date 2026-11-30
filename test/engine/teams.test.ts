@@ -162,11 +162,14 @@ describe.each(STORES)('teams (%s store)', (store) => {
       () => h.auth.teams.changeRole(ada.req, { teamId: team.id, userId: 'x', role: 'admin' }),
       'validation_failed',
     )
-    await rejectsWith(
-      () =>
-        h.auth.teams.invite(ada.req, { teamId: team.id, email: 'vic@acme.test', role: 'member' }),
-      'conflict',
-    )
+    // Inviting a current member answers like any other address and changes nothing.
+    const again = await h.auth.teams.invite(ada.req, {
+      teamId: team.id,
+      email: 'vic@acme.test',
+      role: 'member',
+    })
+    expect(again).toMatchObject({ email: 'vic@acme.test', role: 'member' })
+    expect((await h.store.listInvitations(team.id)).map((i) => i.id)).not.toContain(again.id)
     expect(
       (await h.auth.teams.members(vic.req, { teamId: team.id })).map((m) => m.role).sort(),
     ).toEqual(['manager', 'owner'])

@@ -83,7 +83,7 @@ export type {
   LoginMethod,
   SecondFactor,
 } from './engine/ports/events.ts'
-export type { AuthMail, AuthMailer } from './engine/ports/mailer.ts'
+export type { AuthMail, AuthMailer, RemovedCredentials } from './engine/ports/mailer.ts'
 export type * from './engine/ports/store.ts'
 export type { PasskeyMode, PasskeyView } from './engine/services/passkeys.ts'
 export type { SessionView } from './engine/services/sessions.ts'
@@ -150,6 +150,7 @@ export {
 export { engineConfigFrom } from './identity/engine-config.ts'
 export {
   createNativeEngine,
+  type MemberInvitation,
   type NativeEngineOptions,
   type NativeIdentityEngine,
 } from './identity/native.ts'
@@ -179,7 +180,9 @@ export {
   copyAuthMigrations,
 } from './migrations.ts'
 export {
+  ACTOR_ID_TYPES,
   ActorAttributeError,
+  actorIdFor,
   type BindOptions,
   bindActor,
   isActorRef,
@@ -257,3 +260,4 @@ export {
   type TenantResolver,
 } from './tenancy/resolver.ts'
 export { AuthMailerToken } from './tokens.ts'
+export { deleteUserAuthRows, type UserDeletionConnection } from './user-deletion.ts'

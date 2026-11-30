@@ -10,13 +10,18 @@
  * - Expires after 1 year by default (Sanctum's default is never); `lastUsedAt` is written at most
  *   once a minute.
  * - Revocable one by one; all are revoked by a password reset.
- * - Never created while an admin impersonates (a token would outlive the impersonation).
+ * - Never created while an admin impersonates (a token would outlive the impersonation), and only
+ *   after a recent password confirmation (a session cookie alone cannot mint a lasting credential).
  *
  * @module
  */
 import { isAbility } from '../config.ts'
 import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
-import { assertNotImpersonating, requireActive } from '../core/sessions.ts'
+import {
+  assertNotImpersonating,
+  requireActive,
+  requireRecentConfirmation,
+} from '../core/sessions.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
@@ -129,6 +134,9 @@ export function tokenService(deps: AuthDeps): TokenService {
       requireFeature(deps, 'apiTokens')
       const active = await requireActive(deps, req)
       assertNotImpersonating(active)
+      // A token is a long-lived credential that outlives the session: minting one needs a recent
+      // password confirmation, like every other new way into the account (step-up).
+      requireRecentConfirmation(deps, active)
       if (
         typeof input.name !== 'string' ||
         input.name.trim().length < 1 ||

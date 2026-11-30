@@ -1,20 +1,23 @@
 /**
  * Password reset (Laravel's password broker, with v1's stricter defaults).
  *
- * - The request answers the same for known and unknown emails, and the mail goes out in the
- *   background, so neither the body nor the timing reveals an account. The mail goes to the
+ * - The request answers the same for known and unknown emails, and the lookup, the token write
+ *   and the mail all happen in the background, so neither the body nor the timing reveals an
+ *   account. The mail goes to the
  *   STORED address, never the typed one (review F-08).
  * - The token is 256 random bits, stored only as a keyed digest, valid for 60 minutes, single-use
  *   (atomic consume), and dies when the password changes by any route.
- * - A completed reset signs out EVERYWHERE: every session, every personal access token, every
- *   remembered device and every other reset or email link of that user. It does not sign the
- *   requester in (they sign in with the new password, and 2FA still applies).
+ * - A completed reset signs out EVERYWHERE and removes every other way in: every session, every
+ *   personal access token, every remembered device, every other reset or email link, every
+ *   passkey, the authenticator app (TOTP) and its recovery codes (core/credentials.ts). A reset
+ *   proves only that someone holds the mailbox, so nothing set up before it is trusted. The owner
+ *   is mailed the list of what was removed. It does not sign the requester in.
  *
  * @module
  */
 
+import { removeCredentials } from '../core/credentials.ts'
 import { type AuthDeps, accountKey, emit, requireFeature, sendMail } from '../core/deps.ts'
-import { deviceCookie } from '../core/sign-in.ts'
 import { randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { rateLimitSubject } from '../limits/ip.ts'
@@ -65,8 +68,12 @@ export function passwordResetService(deps: AuthDeps): PasswordResetService {
         [`reset:acct:${accountKey(deps, email)}`, limits.resetPerAccount],
       ])
       if (retry !== undefined) throw new AuthError('rate_limited', { retryAfterSeconds: retry })
-      const user = await deps.store.findUserByEmail(email)
-      if (user) {
+      // The lookup, the write and the mail all run AFTER the response, for a known and an unknown
+      // address alike: the request does the same work either way, so its timing says nothing about
+      // whether the account exists. A failure is logged by the background runner (ids only).
+      deps.background.run('password-reset', async () => {
+        const user = await deps.store.findUserByEmail(email)
+        if (!user) return
         const token = randomSecret()
         const now = deps.clock.now()
         await deps.store.putOneTime({
@@ -83,7 +90,7 @@ export function passwordResetService(deps: AuthDeps): PasswordResetService {
           userId: user.id,
           url: `${deps.config.appUrl}/reset-password/${token}`,
         })
-      }
+      })
       return { status: 'sent' }
     },
 
@@ -118,13 +125,9 @@ export function passwordResetService(deps: AuthDeps): PasswordResetService {
       if (!user) throw new AuthError('invalid_token')
       // Revoke FIRST, set the password LAST: the store has no transactions, so if it fails
       // part-way the account is left with the old password and fewer credentials (fail closed),
-      // never with the new password while a thief's sessions or tokens survive.
-      await deps.store.deleteUserOneTime(user.id, 'password-reset')
-      await deps.store.deleteUserOneTime(user.id, 'email-link')
-      await deps.store.deleteUserOneTime(user.id, 'trusted-device')
-      req.cookies.clear(deviceCookie(deps))
-      const sessions = await deps.store.deleteUserSessions(user.id)
-      await deps.store.deleteUserTokens(user.id)
+      // never with the new password while someone else's sessions, tokens or second factors
+      // survive. A reset proves only the mailbox, so passkeys and TOTP go too (core/credentials.ts).
+      const removed = await removeCredentials(deps, req, user, { secondFactors: true })
       // A reset proves the mailbox AND sets an owner-chosen password, after revoking everything:
       // exactly the #114 remedy, so it also verifies a never-verified address.
       const verifies = deps.config.features.emailVerification && user.emailVerifiedAt === null
@@ -136,11 +139,15 @@ export function passwordResetService(deps: AuthDeps): PasswordResetService {
       )
       // A reset proves control of the mailbox: lift a password lockout on this account.
       await deps.lockout.succeed(`login:${accountKey(deps, user.email)}`)
-      if (sessions > 0)
-        await emit(deps, req, { type: 'session.revoked', userId: user.id, count: sessions })
       if (verifies) await emit(deps, req, { type: 'email.verified', userId: user.id })
       await emit(deps, req, { type: 'password.changed', userId: user.id, via: 'reset' })
-      sendMail(deps, { kind: 'password-changed', to: user.email, userId: user.id })
+      sendMail(deps, {
+        kind: 'password-changed',
+        to: user.email,
+        userId: user.id,
+        via: 'reset',
+        removed,
+      })
     },
   }
 }

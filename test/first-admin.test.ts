@@ -306,6 +306,9 @@ function recording(
     run: async (fragment: SqlFragment) => {
       const rendered = grammar.render(fragment)
       statements.push(rendered)
+      // The guard row is always there once INSERT IGNORE ran (a real server keeps it).
+      if (rendered.sql.startsWith('SELECT `name` FROM `auth_locks`'))
+        return { rows: [{ name: 'first-admin' }], rowsAffected: 0 }
       return { rows: answer(rendered.sql), rowsAffected: 1 }
     },
     transaction: async <T>(fn: () => Promise<T>) => fn(),
@@ -328,6 +331,13 @@ describe.each([
     expect(admin.userId).toBe('41')
     const select = statements.find((s) => s.sql.includes('FROM `user_roles` WHERE `role` ='))
     expect(select?.sql).toMatch(/FOR UPDATE$/)
+    // The singleton guard row: created once (INSERT IGNORE), then locked BEFORE the role check.
+    const sqls = statements.map((s) => s.sql)
+    const ensure = sqls.findIndex((q) => q.startsWith('INSERT IGNORE INTO `auth_locks`'))
+    const guard = sqls.findIndex((q) => /^SELECT `name` FROM `auth_locks` .* FOR UPDATE$/.test(q))
+    expect(ensure).toBeGreaterThanOrEqual(0)
+    expect(guard).toBeGreaterThan(ensure)
+    expect(guard).toBeLessThan(sqls.indexOf(select?.sql ?? ''))
     const insert = statements.find((s) => s.sql.startsWith('INSERT INTO `users`'))
     const [, , hash, verified, created, updated] = insert?.params ?? []
     expect(String(hash)).toMatch(/^\$scrypt\$/)

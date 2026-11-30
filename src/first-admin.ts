@@ -17,7 +17,9 @@
  *   anywhere but as a scrypt hash.
  * - **Concurrent runs** cannot both create an admin: the check and the insert run in one
  *   transaction that first takes a write lock (PostgreSQL: a table lock on `user_roles`;
- *   MySQL/MariaDB: `FOR UPDATE`; SQLite: the database write lock).
+ *   MySQL/MariaDB: `FOR UPDATE` on the `first-admin` row of `auth_locks`, a singleton row, because
+ *   a `FOR UPDATE` on rows that do not exist yet takes only a gap lock that both runs can hold;
+ *   SQLite: the database write lock).
  * - **Fail closed** with the fix in the message when auth's migrations have not run
  *   (`auth_tables_missing`).
  *
@@ -84,6 +86,8 @@ export interface FirstAdminOptions {
 }
 
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
+/** The `auth_locks` row that serialises first-admin runs on MySQL and MariaDB. */
+const GUARD_ROW = 'first-admin'
 const MIN_PASSWORD = 12
 const MAX_PASSWORD = 256
 
@@ -178,16 +182,23 @@ export async function createFirstAdmin(
   // Loaded here, not at the top: `@strutvane/auth` stays importable without the ORM loaded.
   const { sql } = await import('@strutvane/framework/database')
   const dialect = db.grammar.dialect
+  const mysqlFamily = dialect === 'mysql' || dialect === 'mariadb'
   try {
     await db.run(
       sql`SELECT ${sql.id('two_factor_secret')}, ${sql.id('current_team_id')} FROM ${sql.id('users')} WHERE 1 = 0`,
     )
     await db.run(sql`SELECT ${sql.id('role')} FROM ${sql.id('user_roles')} WHERE 1 = 0`)
+    if (mysqlFamily) {
+      // The guard row exists once; INSERT IGNORE makes every later run (and a race) a no-op.
+      await db.run(
+        sql`INSERT IGNORE INTO ${sql.id('auth_locks')} (${sql.id('name')}) VALUES (${GUARD_ROW})`,
+      )
+    }
   } catch (error) {
     if (!isMissingSchema(error)) throw error
     throw new FirstAdminError(
       'auth_tables_missing',
-      "The auth tables do not exist yet. Run `node strut auth:migration` (it copies @strutvane/auth's migrations into database/migrations), then `node strut migrate`",
+      "The auth tables do not exist yet (or a newer auth migration has not run). Run `node strut auth:migration` (it copies @strutvane/auth's migrations into database/migrations), then `node strut migrate`",
       { cause: error },
     )
   }
@@ -196,7 +207,18 @@ export async function createFirstAdmin(
     if (dialect === 'postgres')
       // Readers go on; a second first-admin run waits here until this one commits, then sees it.
       await db.run(sql`LOCK TABLE ${sql.id('user_roles')} IN SHARE ROW EXCLUSIVE MODE`)
-    const lock = dialect === 'mysql' || dialect === 'mariadb' ? sql` FOR UPDATE` : sql``
+    if (mysqlFamily) {
+      // Queue behind any other run on the ONE existing guard row (see the module docs). No row,
+      // no lock: refuse rather than run unguarded (fail closed).
+      const guard = await db.run(
+        sql`SELECT ${sql.id('name')} FROM ${sql.id('auth_locks')} WHERE ${sql.id('name')} = ${GUARD_ROW} FOR UPDATE`,
+      )
+      if (guard.rows.length === 0)
+        throw new TypeError(
+          'createFirstAdmin: the auth_locks guard row is missing; run it again (it is recreated)',
+        )
+    }
+    const lock = mysqlFamily ? sql` FOR UPDATE` : sql``
     const admins = await db.run(
       sql`SELECT ${sql.id('user_id')} FROM ${sql.id('user_roles')} WHERE ${sql.id('role')} = ${role}${lock}`,
     )

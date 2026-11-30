@@ -23,6 +23,7 @@ describe.each(STORES)('password reset (%s store)', (store) => {
     const h = harness({ store, config: { features: { apiTokens: true } } })
     const user = await h.user()
     const session = await h.signedIn(user.email)
+    await h.auth.passwords.confirm(session.req, { password: PASSWORD })
     await h.auth.tokens.create(session.req, { name: 'CI' })
     await h.auth.passwordReset.request(new Browser().req, { email: user.email })
     const token = await h.mailedToken('password-reset')

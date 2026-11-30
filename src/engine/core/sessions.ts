@@ -37,7 +37,10 @@ export const IMPERSONATOR_ROLE = 'admin'
  * off, the admin loses the role (or is deleted), or the target becomes an admin. Without this, a
  * demoted admin keeps acting as the user until the hour runs out.
  */
-async function impersonationStillAllowed(deps: AuthDeps, session: SessionRecord): Promise<boolean> {
+export async function impersonationStillAllowed(
+  deps: AuthDeps,
+  session: SessionRecord,
+): Promise<boolean> {
   if (session.impersonatorId === null) return true
   if (!deps.config.features.impersonation) return false
   const admin = await deps.store.findUserById(session.impersonatorId)

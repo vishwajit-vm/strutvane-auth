@@ -13,7 +13,10 @@
  *   `owner` is reserved for teams.
  * - **Invitations** are 256-bit tokens stored as keyed digests, expire (7 days), are single-use, and
  *   are bound to the invited EMAIL: only a signed-in user with exactly that (normalised, and, when
- *   verification is on, verified) address can accept. A forwarded invitation is useless.
+ *   verification is on, verified) address can accept. A forwarded invitation is useless. Joining
+ *   a team always takes that acceptance: no route adds an account directly. Inviting answers the
+ *   same whether or not the address has an account (an owner cannot use it to look accounts up),
+ *   and is budgeted per inviting account.
  * - **Switching** teams is a privilege change, so the session id rotates.
  * - **No grants while impersonating:** invite, role changes and accepting are refused, so an
  *   impersonating admin cannot leave with access to the user's teams.
@@ -266,9 +269,6 @@ export function teamService(deps: AuthDeps): TeamService {
         [`invite:acct:${active.user.id}`, deps.config.limits.invitePerAccount],
       ])
       if (retry !== undefined) throw new AuthError('rate_limited', { retryAfterSeconds: retry })
-      const invitee = await deps.store.findUserByEmail(email)
-      if (invitee && (await deps.store.findMember(team.id, invitee.id)))
-        throw new AuthError('conflict')
       const token = randomSecret()
       const now = deps.clock.now()
       const invitation = {
@@ -281,6 +281,13 @@ export function teamService(deps: AuthDeps): TeamService {
         createdAt: now,
         expiresAt: now + deps.config.links.invitationMs,
       }
+      const answer = { id: invitation.id, email, role, expiresAt: invitation.expiresAt }
+      // The answer never depends on whether the address has an account: an invitation goes to an
+      // ADDRESS, and only its owner decides (by accepting) whether that account joins. Someone
+      // who is already a member gets the same answer, and nothing is stored or mailed (the owner
+      // sees the roster anyway, and a second invitation would change nothing).
+      const invitee = await deps.store.findUserByEmail(email)
+      if (invitee && (await deps.store.findMember(team.id, invitee.id))) return answer
       await deps.store.addInvitation(invitation)
       sendMail(deps, {
         kind: 'team-invitation',
@@ -295,7 +302,7 @@ export function teamService(deps: AuthDeps): TeamService {
         teamId: team.id,
         invitationId: invitation.id,
       })
-      return { id: invitation.id, email, role, expiresAt: invitation.expiresAt }
+      return answer
     },
 
     async invitations(req, input) {
