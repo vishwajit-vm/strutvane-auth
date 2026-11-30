@@ -3,9 +3,9 @@
  * `bootstrap/providers.ts`, copies the migrations and writes `config/auth.ts` when missing, all
  * idempotent; and never edits a provider file it cannot handle (it prints the lines instead).
  *
- * The framework's `createAppPatcher` lands in 0.2.0-next.2 (framework branch `v2/gaps`); until
- * then the installed framework has none, so the "added" path runs against a stand-in that follows
- * its documented contract, and the real default path is checked to fall back to printed lines.
+ * The framework's `createAppPatcher` arrived in 0.2.0-next.2 (the dev dependency): the default path
+ * runs the real patcher; the stand-in (its documented contract) drives the "manual" and edge cases,
+ * since the peer range still allows next.1, which has none and falls back to printed lines.
  */
 import {
   existsSync,
@@ -122,8 +122,10 @@ describe('registerAuthProvider', () => {
   })
 
   it('the default patcher is the installed framework one, when it has one', async () => {
+    // The dev dependency is framework 0.2.0-next.2, the first with createAppPatcher; the peer range
+    // still allows next.1, where this is undefined and install:auth prints the lines instead.
     const found = await frameworkAppPatcher()
-    expect(found === undefined || typeof found === 'function').toBe(true)
+    expect(typeof found).toBe('function')
   })
 })
 

@@ -330,6 +330,59 @@ describe('@strutvane/auth/provider', () => {
     expect((await permissions.can(admin, 'user.view', { type: 'user' })).allowed).toBe(false)
     await app.shutdown()
   })
+
+  test('issue #5: the skeleton user policy, byte for byte, boots next to a definePolicy file', async () => {
+    // A verbatim copy of strutvane-skeleton `template/app/policies/user.policy.ts` (branch
+    // release/0.2, 123dcaf, 2026-11-30): TypeScript, type-only imports of the framework and of the
+    // app's model (erased at load; the model file is deliberately absent), a default-exported class.
+    // auth 0.2.0-next.2 refused it with "must default-export definePolicy(...)" (issue #5).
+    const SKELETON_USER_POLICY = `// Who may do what with users. Found by name: the User model uses app/policies/user.policy.ts.
+//
+// One policy style for the whole app: a class with Laravel's methods (viewAny, view, create,
+// update, delete, before), checked by the framework's gate and ResourceController. It is what
+// \`node strut make:migration\` writes for every new table, and @strutvane/auth loads next to it
+// (auth's own \`definePolicy\` rules, compiled to SQL, can sit in this folder too).
+//
+// Deny by default: a missing method refuses, so this policy only lets people see their own
+// record. Changing a user (email, verification, password) goes through the sign-in flows of
+// @strutvane/auth, which re-verify.
+import type { AuthUser } from '@strutvane/framework'
+import type { User } from '../models/user.ts'
+
+export default class UserPolicy {
+  view(actor: AuthUser | null, user: User): boolean {
+    return actor !== null && String(actor.id) === String(user.id)
+  }
+}
+`
+    const root = await projectWith({
+      'app/policies/user.policy.ts': SKELETON_USER_POLICY,
+      'app/policies/invoice.policy.ts': POLICY,
+    })
+    const skipped: string[] = []
+    const policies = await loadPolicies(root, { onFrameworkPolicy: (f) => skipped.push(f) })
+    expect(policies.map((p) => p.resource)).toEqual(['invoice'])
+    expect(skipped).toEqual(['app/policies/user.policy.ts'])
+
+    // The provider boots on that folder (the issue's failure was at boot) and still enforces the
+    // definePolicy file: allow for the granted role, deny for others.
+    const app = createApp({
+      config: { app: { root, url: 'http://localhost:3000' }, auth: {} },
+      providers: [createAuthProvider()],
+    })
+    await app.boot()
+    const permissions = app.make(PermissionProviderToken)
+    const admin: Actor = { id: '1', type: 'user', roles: ['admin'], attrs: {} }
+    const member: Actor = { id: '2', type: 'user', roles: ['member'], attrs: {} }
+    expect((await permissions.can(admin, 'invoice.create', { type: 'invoice' })).allowed).toBe(true)
+    expect((await permissions.can(member, 'invoice.create', { type: 'invoice' })).allowed).toBe(
+      false,
+    )
+    expect((await permissions.can(member, 'invoice.view', { type: 'invoice' })).allowed).toBe(true)
+    // Auth holds no rule for `user`: it denies, and the framework's UserPolicy decides.
+    expect((await permissions.can(admin, 'user.view', { type: 'user' })).allowed).toBe(false)
+    await app.shutdown()
+  })
 })
 
 describe('native engine globalRoles', () => {
