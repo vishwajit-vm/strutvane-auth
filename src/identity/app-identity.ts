@@ -41,7 +41,9 @@ import {
   postgresAuthStore,
   postgresCounterStore,
 } from '../engine/store/postgres.ts'
+import { appDatabaseSettings, CONNECT_TIMEOUT_MS, poolOptionsFromSettings } from './app-database.ts'
 import type { GlobalRoles, IdentityEngine, PasswordResetDelivery } from './engine.ts'
+import { IdentitySetupError } from './identity-setup-error.ts'
 import {
   createNativeEngine,
   type NativeEngineOptions,
@@ -68,6 +70,12 @@ export interface AppIdentityOptions {
   readonly frameworkDatabase?: FrameworkDatabaseLike | undefined
   /** The project root (relative SQLite file names resolve against it). Default: the cwd. */
   readonly root?: string
+  /**
+   * `APP_ENV` as the app resolved it (`config/app.ts` `env`). Decides the production TLS rules and
+   * whether `test_database` is used, as in the framework. Default: `process.env.APP_ENV`, else
+   * `production` (the strict rules).
+   */
+  readonly environment?: string | undefined
   /** `APP_KEY`. Default: `process.env.APP_KEY`. Required for a persistent store. */
   readonly appKey?: string | undefined
   readonly logger: Pick<Logger, 'warn' | 'error'>
@@ -101,16 +109,10 @@ export interface AppIdentity {
   close(): Promise<void>
 }
 
-/** Thrown when the persistent identity cannot start; the message names the fix. */
-export class IdentitySetupError extends Error {
-  override readonly name = 'IdentitySetupError'
-}
+export { IdentitySetupError } from './identity-setup-error.ts'
 
 /** Table for the shared rate-limit counters of the deprecated Better Auth adapter. */
 export const RATE_LIMIT_TABLE = 'strutvane_rate_limits'
-
-/** How long a pool waits for a database connection before failing (fail closed). */
-const CONNECT_TIMEOUT_MS = 10_000
 
 /** Every table the native engine needs (checked at boot). `users` is the app's own. */
 const NATIVE_TABLES = [
@@ -158,8 +160,32 @@ function driverOf(db: AppDatabaseSection | undefined): string | undefined {
  * isPostgres({ default: 'postgres' }) // true
  */
 export function isPostgres(db: AppDatabaseSection | undefined): boolean {
-  const driver = driverOf(db)
-  return driver === 'postgres' || driver === 'pgsql' || driver === 'azure-postgres'
+  return isPostgresName(driverOf(db))
+}
+
+const isPostgresName = (driver: string | undefined): boolean =>
+  driver === 'postgres' ||
+  driver === 'pgsql' ||
+  driver === 'postgresql' ||
+  driver === 'azure-postgres'
+
+/**
+ * The framework's flat `config/database.ts` (the skeleton's: `default`, `host`, `database`, …,
+ * secrets only in the environment), as opposed to the older shape with a `connection` object.
+ * The flat shape is resolved by the framework's own reader (`app-database.ts`), so auth opens
+ * exactly the database the app, `migrate` and the seeders use.
+ */
+const isFlatShape = (db: AppDatabaseSection | undefined): boolean => db?.connection === undefined
+
+/** The resolved settings of a flat section (see {@link isFlatShape}). */
+function flatSettings(options: AppIdentityOptions) {
+  return appDatabaseSettings(options.database, {
+    root: options.root ?? process.cwd(),
+    environment: options.environment ?? process.env['APP_ENV'],
+    // A section without an engine gets it from the framework's bound `Database`.
+    engine:
+      driverOf(options.database) === undefined ? options.frameworkDatabase?.dialect : undefined,
+  })
 }
 
 /**
@@ -212,6 +238,10 @@ export function sqliteFileFrom(
   if (file === undefined || file === ':memory:') return undefined
   return isAbsolute(file) ? file : resolve(root, file)
 }
+
+/** A SQLite file name, or `undefined` for an in-memory database (no persistence). */
+const sqliteFile = (file: string | undefined): string | undefined =>
+  file === undefined || file === ':memory:' ? undefined : file
 
 async function importOrExplain<T>(load: () => Promise<T>, what: string, fix: string): Promise<T> {
   try {
@@ -294,8 +324,7 @@ export async function createAppIdentity(options: AppIdentityOptions): Promise<Ap
     return memory()
   }
   const driver = driverOf(options.database) ?? options.frameworkDatabase?.dialect
-  if (isPostgres(options.database) || driver === 'postgres')
-    return postgresIdentity(options, native)
+  if (isPostgresName(driver)) return postgresIdentity(options, native)
   if (driver === 'sqlite') return sqliteIdentity(options, native)
   logger.warn(
     `auth: persistent sign-in supports PostgreSQL and SQLite today (the ${driver ?? 'configured'} store waits for the framework ORM); accounts and sessions are kept in memory and lost on restart`,
@@ -319,7 +348,11 @@ async function postgresIdentity(
       'Install it: npm install pg (it is the PostgreSQL driver).',
     )
     const Pool = (pg.default ?? pg).Pool
-    const pool = new Pool(poolOptionsFrom(options.database))
+    const pool = new Pool(
+      isFlatShape(options.database)
+        ? poolOptionsFromSettings(await flatSettings(options))
+        : poolOptionsFrom(options.database),
+    )
     // An idle client losing its connection must not crash the process.
     pool.on('error', (error: Error) =>
       options.logger.error('auth database pool error', { error: error.message }),
@@ -362,7 +395,9 @@ async function sqliteIdentity(
   native: NativeFactory,
 ): Promise<AppIdentity> {
   const appKey = requireAppKey(options)
-  const file = sqliteFileFrom(options.database, options.root ?? process.cwd())
+  const file = isFlatShape(options.database)
+    ? sqliteFile((await flatSettings(options)).filename)
+    : sqliteFileFrom(options.database, options.root ?? process.cwd())
   if (file === undefined)
     throw new IdentitySetupError(
       'config/database.ts: persistent sign-in on SQLite needs a database file (connection.filename), not :memory: or a remote URL',
