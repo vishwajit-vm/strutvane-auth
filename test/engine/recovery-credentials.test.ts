@@ -10,7 +10,9 @@
  *   tokens but keeps passkeys and TOTP, unless `passwords.keepSecondFactorsOnChange: false`
  *   (awaiting the lead's decision on the default; the option flips it);
  * - a passkey-only account setting its FIRST password keeps its passkeys and TOTP even with the
- *   option off: it proved itself with the passkey.
+ *   option off: it proved itself with the passkey;
+ * - an operator setting the password on the server (`node strut auth:user:password`) signs every
+ *   session out and revokes tokens, but keeps passkeys and TOTP (the operator knows the password).
  *
  * Credentials are seeded straight into the store after the actor's own sign-in, so every row is
  * one the path must deal with, whoever added it.
@@ -44,6 +46,7 @@ const PATHS = [
   'settings change (default)',
   'settings change, keepSecondFactorsOnChange: false',
   'first password of a passkey-only account, option false',
+  'set by an operator (auth:user:password)',
 ] as const
 type Path = (typeof PATHS)[number]
 
@@ -67,6 +70,7 @@ const TABLE: Readonly<Record<Path, Readonly<Record<Credential, Kept>>>> = {
     passkey: K,
     totp: K,
   },
+  'set by an operator (auth:user:password)': { 'other session': R, token: R, passkey: K, totp: K },
 }
 
 const hex = (): string => randomBytes(32).toString('hex')
@@ -229,6 +233,14 @@ async function run(store: (typeof STORES)[number], path: Path) {
       seeded = await seed(h, user)
       await h.auth.passwords.change(b.req, { password: NEW_PASSWORD })
       expect((await h.auth.state(b.req))?.user.id).toBe(user.id)
+      break
+    }
+    case 'set by an operator (auth:user:password)': {
+      user = await h.user(email)
+      seeded = await seed(h, user)
+      expect(
+        (await h.auth.system.setPassword({ userId: user.id, password: NEW_PASSWORD })).status,
+      ).toBe('ok')
       break
     }
   }

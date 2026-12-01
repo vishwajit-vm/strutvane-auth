@@ -12,10 +12,14 @@
  *   adapter still gets `<timestamp>_auth_identity.sql` with only what is missing.
  * - `auth:user:create --email --name --password-env VAR`: an account (the password is read from an
  *   environment variable so it never lands in shell history or process listings).
+ * - `auth:user:password <email> [--password-env VAR]`: set an existing account's password (the
+ *   first admin whose one-time password was never shown). Asked twice, hidden, in a terminal;
+ *   from an environment variable otherwise; never a flag. Signs every device out.
  * - `tenant:create --name --slug --owner <email>` and
  *   `tenant:member:add --tenant <slug|id> --email --role`.
  *
- * Exit codes follow the CLI: 0 success, 2 usage, 3 validation, 4 conflict, 5 database.
+ * Exit codes follow the CLI: 0 success, 2 usage, 3 validation, 4 conflict, 5 database, 130 a
+ * prompt cancelled with Ctrl+C.
  *
  * @module
  */
@@ -27,6 +31,8 @@ import {
   loadAuthProject,
   openIdentityAdmin,
 } from './admin.ts'
+import { passwordMessage } from './command-messages.ts'
+import { canPromptHidden, PromptAborted, type PromptTerminal, readHidden } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
 import { engineConfigFrom } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
@@ -36,6 +42,10 @@ import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
 /** The parts of the CLI's command context these commands use. */
 export interface AuthCommandContext {
   readonly flags: Readonly<Record<string, string | boolean | string[] | undefined>>
+  /** Positional arguments, for commands that declare `args`. */
+  readonly args?: Readonly<Record<string, string | string[] | undefined>>
+  /** `interactive` is `false` with `--no-interactive`: never prompt then. */
+  readonly globals?: { readonly interactive?: boolean }
   requireProject(): { readonly root: string }
   readonly out: {
     line(text?: string): void
@@ -50,9 +60,13 @@ export interface AuthCommand {
   readonly name: string
   readonly description: string
   readonly details?: string
+  readonly args?: Readonly<
+    Record<string, { readonly description?: string; readonly required?: boolean }>
+  >
   readonly flags?: Readonly<
     Record<string, { readonly type: 'boolean' | 'string'; readonly description?: string }>
   >
+  readonly examples?: readonly string[]
   run(
     ctx: AuthCommandContext,
   ): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>
@@ -113,6 +127,10 @@ async function guarded(
     if (error instanceof IdentitySetupError) {
       ctx.out.warn(error.message)
       return { exitCode: 3 }
+    }
+    if (error instanceof PromptAborted) {
+      ctx.out.warn(passwordMessage('prompt_aborted'))
+      return { exitCode: 130 }
     }
     const code = (error as { code?: unknown }).code
     if (typeof code === 'string' && /^(?:ECONNREFUSED|ENOTFOUND|28P01|3D000|57P03)$/.test(code)) {
@@ -293,6 +311,113 @@ const userCreateCommand: AuthCommand = {
   },
 }
 
+/** The real terminal, looked up only when a prompt is needed (never at import). */
+const processTerminal = (): PromptTerminal => ({ input: process.stdin, output: process.stderr })
+
+/**
+ * `auth:user:password`: set an existing account's password. Built by a factory so tests can hand
+ * it a fake terminal; the exported command list uses the process's own.
+ *
+ * Order, and why: the password source is decided first (an empty `--password-env` or no terminal
+ * fails at once, before the database is opened); the account is looked up BEFORE the prompt, so
+ * nobody types a password twice for an address that has no account; the password is checked by
+ * the engine's sign-up rules and set (see `SystemService.setPassword`); nothing secret is printed
+ * or returned.
+ *
+ * @example
+ * ```ts
+ * const command = createUserPasswordCommand(() => ({ input: fakeStdin, output: fakeStderr }))
+ * await command.run(ctx)
+ * ```
+ */
+export function createUserPasswordCommand(
+  terminal: () => PromptTerminal = processTerminal,
+): AuthCommand {
+  return {
+    name: 'auth:user:password',
+    description:
+      'Set the password of an existing account (asked in the terminal, or from an environment variable)',
+    details:
+      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
+    args: {
+      email: { description: 'Email address of the account (or --email)' },
+    },
+    flags: {
+      email: {
+        type: 'string',
+        description: 'Email address of the account (instead of the argument)',
+      },
+      'password-env': {
+        type: 'string',
+        description:
+          'Name of the environment variable holding the password (never pass the password itself as a flag)',
+      },
+    },
+    examples: [
+      'node strut auth:user:password admin@example.com',
+      'node strut auth:user:password admin@example.com --password-env ADMIN_PASSWORD',
+    ],
+    async run(ctx) {
+      const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
+      if (!email) return usage(ctx, passwordMessage('usage'))
+      const envName = str(ctx.flags['password-env'])
+      let password: string | undefined
+      if (envName !== undefined) {
+        password = process.env[envName]
+        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
+      }
+      const io = password === undefined ? terminal() : undefined
+      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
+        return usage(ctx, passwordMessage('source_missing'))
+      return guarded(ctx, async () => {
+        const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+        try {
+          // Look the account up before asking: never make someone type a password for nothing.
+          const found = await idp.engine.findUserAsSystem({ email })
+          if (!found.ok || !found.value)
+            throw new IdentityAdminError(
+              'validation_failed',
+              passwordMessage('not_found', { email }),
+            )
+          let secret = password
+          if (secret === undefined && io) {
+            const first = await readHidden(passwordMessage('prompt_password', { email }), io)
+            if (first === '') {
+              ctx.out.warn(passwordMessage('prompt_empty'))
+              return { exitCode: 3 }
+            }
+            const again = await readHidden(passwordMessage('prompt_repeat'), io)
+            if (again !== first) {
+              ctx.out.warn(passwordMessage('prompt_mismatch'))
+              return { exitCode: 3 }
+            }
+            secret = first
+          }
+          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const result = await idp.setPassword({ email, password: secret })
+          ctx.out.success(
+            passwordMessage('done', {
+              email: result.email,
+              sessions: result.sessionsRevoked,
+              tokens: result.tokensRevoked,
+            }),
+          )
+          return {
+            data: {
+              id: result.userId,
+              email: result.email,
+              sessionsRevoked: result.sessionsRevoked,
+              tokensRevoked: result.tokensRevoked,
+            },
+          }
+        } finally {
+          await idp.close()
+        }
+      })
+    },
+  }
+}
+
 const tenantCreateCommand: AuthCommand = {
   name: 'tenant:create',
   description: 'Create a tenant (workspace) owned by an existing account',
@@ -352,6 +477,7 @@ const commands: readonly AuthCommand[] = Object.freeze([
   installCommand,
   migrationCommand,
   userCreateCommand,
+  createUserPasswordCommand(),
   tenantCreateCommand,
   memberAddCommand,
 ])

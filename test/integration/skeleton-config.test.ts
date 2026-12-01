@@ -24,7 +24,8 @@ import { createDatabase, type TestDatabase } from './helpers.ts'
 
 const APP = 'http://localhost:3000'
 const APP_KEY = `base64:${Buffer.alloc(32, 9).toString('base64')}`
-const PASSWORD = 'skeleton-user-password-for-tests'
+const PASSWORD = 'skeleton-user-password-for-tests' // trufflehog:ignore
+const NEW_PASSWORD = 'skeleton-user-new-password-42' // trufflehog:ignore
 
 let db: TestDatabase
 let root: string
@@ -136,6 +137,63 @@ describe('a skeleton app on PostgreSQL', () => {
         clientAddress: '127.0.0.1',
       })) as { actor: Actor | null; response?: Response }
       expect(response.response?.status).toBe(200)
+    } finally {
+      await app.shutdown()
+    }
+  })
+
+  // The 2026-12-01 demo: the first admin's one-time password was never shown. auth:user:password
+  // sets a new one on the app's PostgreSQL database; the old session dies, the new password works.
+  test('auth:user:password: the new password signs in, the old one and its session stop working', async () => {
+    const load = async (name: string): Promise<unknown> => {
+      const file = pathToFileURL(join(root, 'config', `${name}.ts`)).href
+      const definition = (await import(file)) as { default: { build(env: Env): unknown } }
+      return definition.default.build(new Env(process.env))
+    }
+    const app = createApp({
+      config: {
+        app: { ...((await load('app')) as object), root },
+        api: { prefix: '/api', version: 'v1' },
+        auth: {},
+        database: (await load('database')) as object,
+      },
+      providers: [createAuthProvider()],
+    })
+    await app.boot()
+    const send = async (path: string, init: { body?: unknown; cookie?: string } = {}) =>
+      (await app.make(HooksToken).run('http.onRequest', {
+        request: new Request(`${APP}${path}`, {
+          method: init.body === undefined ? 'GET' : 'POST',
+          headers: {
+            origin: APP,
+            'content-type': 'application/json',
+            ...(init.cookie ? { cookie: init.cookie } : {}),
+          },
+          ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        }),
+        actor: null,
+        tenant: undefined,
+        clientAddress: '127.0.0.1',
+      })) as { actor: Actor | null; response?: Response }
+    const signIn = (password: string) =>
+      send('/api/v1/auth/sign-in', { body: { email: 'ada@acme.test', password } })
+    try {
+      const before = await signIn(PASSWORD)
+      expect(before.response?.status).toBe(200)
+      const cookie = (before.response?.headers.get('set-cookie') ?? '').split(';')[0] ?? ''
+      expect((await send('/api/v1/ping', { cookie })).actor?.id).toBeDefined()
+
+      process.env['SV_SKELETON_NEW_PASSWORD'] = NEW_PASSWORD
+      const { ctx, lines } = cli({ 'password-env': 'SV_SKELETON_NEW_PASSWORD' })
+      const result = await command('auth:user:password').run({
+        ...ctx,
+        args: { email: 'ada@acme.test' },
+      })
+      expect(result?.exitCode, lines.join('\n')).toBeUndefined()
+
+      expect((await send('/api/v1/ping', { cookie })).actor).toBeNull()
+      expect((await signIn(PASSWORD)).response?.status).toBe(401)
+      expect((await signIn(NEW_PASSWORD)).response?.status).toBe(200)
     } finally {
       await app.shutdown()
     }

@@ -64,7 +64,8 @@ export type AuthEvent =
   | (Base & {
       readonly type: 'password.changed'
       readonly userId: string
-      readonly via: 'settings' | 'reset'
+      /** `system`: set by an operator from the server (`node strut auth:user:password`). */
+      readonly via: 'settings' | 'reset' | 'system'
     })
   | (Base & { readonly type: 'password.rehashed'; readonly userId: string })
   | (Base & { readonly type: 'email.verified'; readonly userId: string })

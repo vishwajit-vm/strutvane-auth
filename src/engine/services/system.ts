@@ -10,11 +10,13 @@
  * @module
  */
 import { TEAM_OWNER_ROLE } from '../config.ts'
-import { type AuthDeps, emit } from '../core/deps.ts'
+import { removeCredentials } from '../core/credentials.ts'
+import { type AuthDeps, accountKey, emit, sendMail } from '../core/deps.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { parseEmail } from '../password/email.ts'
 import { assertPasswordAllowed } from '../password/rules.ts'
+import type { RemovedCredentials } from '../ports/mailer.ts'
 import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
 
@@ -26,6 +28,14 @@ export interface TeamMemberView {
   readonly member: MemberRecord
   readonly user: UserRecord
 }
+
+/**
+ * What {@link SystemService.setPassword} did: `not-found` for an unknown user (nothing written),
+ * else what was signed out or revoked with the change (names and counts only, never a secret).
+ */
+export type SetPasswordOutcome =
+  | { readonly status: 'ok'; readonly user: UserRecord; readonly removed: RemovedCredentials }
+  | { readonly status: 'not-found' }
 
 /** Trusted, server-side operations for seeders and commands, never routes. */
 export interface SystemService {
@@ -129,6 +139,31 @@ export interface SystemService {
    * await auth.system.forgetUser(deletedUserId)
    */
   forgetUser(userId: string): Promise<void>
+  /**
+   * Set a user's password from the server (`node strut auth:user:password`): an operator who can
+   * already run code next to the database, for example the developer whose first admin got a
+   * one-time password they never saw. No current password and no rate limit (no client is
+   * involved); the caller authorises the caller.
+   *
+   * Same password rules as sign-up (`weak_password` / `validation_failed`, checked BEFORE anything
+   * is read or written). Then, like a password change: every session (remembered ones too),
+   * personal access token, outstanding reset and email link and remembered device is revoked
+   * FIRST, the new hash is written LAST (fail closed: a failure part-way never leaves the new
+   * password next to a live old session), a password lockout on the account is lifted, and
+   * `password.changed` (`via: 'system'`) is emitted and the owner mailed what was removed.
+   * Passkeys and TOTP stay: the operator knows the new password too, so the second factor still
+   * has to stand behind it.
+   *
+   * @example
+   * ```ts
+   * const ada = await auth.system.findUserByEmail('ada@acme.test')
+   * if (ada) await auth.system.setPassword({ userId: ada.id, password: process.env.NEW_PASSWORD })
+   * ```
+   */
+  setPassword(input: {
+    readonly userId: string
+    readonly password: unknown
+  }): Promise<SetPasswordOutcome>
 }
 
 /** Every one-time purpose (a deleted user keeps none of them). */
@@ -289,6 +324,36 @@ export function systemService(deps: AuthDeps): SystemService {
       for (const m of await deps.store.listUserTeams(userId))
         await deps.store.removeMember(m.teamId, userId)
       await deps.store.setUserRoles(userId, [])
+    },
+
+    async setPassword(input) {
+      const password = await assertPasswordAllowed(input.password, {
+        min: deps.config.passwords.min,
+        max: deps.config.passwords.max,
+        check: deps.passwordCheck,
+        onUnknown: deps.passwordCheckOnUnknown,
+        logger: deps.logger,
+      })
+      if (typeof input.userId !== 'string' || input.userId.length === 0 || input.userId.length > 64)
+        return { status: 'not-found' }
+      const user = await deps.store.findUserById(input.userId)
+      if (!user) return { status: 'not-found' }
+      // Hash before revoking: scrypt is the slow part, and a hashing failure then changes nothing.
+      const hash = await deps.hasher.hash(password)
+      const removed = await removeCredentials(deps, undefined, user, { secondFactors: false })
+      await deps.store.updateUser(user.id, { passwordHash: hash })
+      // The lockout guards the OLD password against guessing; the account owner must be able to
+      // sign in with the new one now (a password reset lifts it too).
+      await deps.lockout.succeed(`login:${accountKey(deps, user.email)}`)
+      await emit(deps, undefined, { type: 'password.changed', userId: user.id, via: 'system' })
+      sendMail(deps, {
+        kind: 'password-changed',
+        to: user.email,
+        userId: user.id,
+        via: 'system',
+        removed,
+      })
+      return { status: 'ok', user, removed }
     },
 
     async listMembers(teamId) {
