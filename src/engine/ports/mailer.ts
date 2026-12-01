@@ -56,13 +56,14 @@ export type AuthMail =
     }
   | {
       /**
-       * The password was changed (in settings or by a reset link). `removed` lists everything that
-       * was signed out or deleted with it, so the owner can spot anything they did not expect.
+       * The password was changed (in settings, by a reset link, or by an operator on the server:
+       * `system`, `node strut auth:user:password`). `removed` lists everything that was signed out
+       * or deleted with it, so the owner can spot anything they did not expect.
        */
       readonly kind: 'password-changed'
       readonly to: string
       readonly userId: string
-      readonly via: 'settings' | 'reset'
+      readonly via: 'settings' | 'reset' | 'system'
       readonly removed: RemovedCredentials
     }
   | {

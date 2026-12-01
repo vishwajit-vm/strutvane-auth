@@ -222,7 +222,7 @@ The provider connects to the app only through the framework kernel (container to
 - **Seed admin:** the `seedAdmin` account is created once at boot, and its role (`seedAdmin.role`, default `admin`) is stored with the account (`user_roles`). Self-registered users get `defaultRoles`.
 - **Mail:** bind a mailer under `AuthMailerToken` (`{ send(mail) }`). Without one, mails are dropped with a warning that names only the mail kind, never the link.
 - **Domain events** on the framework event bus: `auth.user.registered`, `auth.login.succeeded`, `auth.login.failed`, `auth.lockout`, `auth.logout`, `auth.password.changed`, `auth.email.verified`, `auth.two_factor.enabled|disabled`, `auth.passkey.added|removed`, `auth.token.created|revoked`, `auth.session.revoked`, `auth.role.assigned`, `auth.impersonation.started|stopped`, and `tenant.created`, `tenant.switched`, `tenant.invitation.created|accepted`, `tenant.member.changed` (`AUTH_DOMAIN_EVENTS`). Payloads carry ids and enums only, with no IP address. The actor is the user (or the impersonating admin), and `tenant.*` events carry the tenant.
-- **First admin (seeder):** `createFirstAdmin(db, { email, name?, password?, role? })` from `@strutvane/auth` runs on the seeder's own connection (`SeedContext.db`), so it works on every engine. It creates the account once (email verified, role `admin` by default). Without `password` it returns a generated `oneTimePassword` to show once; nothing is logged or written to a file. It refuses, changing nothing, with `FirstAdminError` codes `first_admin_exists` (re-seeding is safe), `email_taken` (an existing account is never promoted), `validation_failed` and `auth_tables_missing`:
+- **First admin (seeder):** `createFirstAdmin(db, { email, name?, password?, role? })` from `@strutvane/auth` runs on the seeder's own connection (`SeedContext.db`), so it works on every engine. It creates the account once (email verified, role `admin` by default). Without `password` it returns a generated `oneTimePassword` to show once; nothing is logged or written to a file. If it was never seen, set a new one with `node strut auth:user:password <email>`. It refuses, changing nothing, with `FirstAdminError` codes `first_admin_exists` (re-seeding is safe), `email_taken` (an existing account is never promoted), `validation_failed` and `auth_tables_missing`:
 
   ```ts
   // database/seeders/admin.seeder.ts
@@ -241,7 +241,7 @@ The provider connects to the app only through the framework kernel (container to
     },
   })
   ```
-- **Scripts and seeders:** `openIdentityAdmin()` from `@strutvane/auth/admin` builds the same engine from the project's `.env` and `config/`, and offers idempotent `ensureUser`, `ensureTenant` and `setMember`:
+- **Scripts and seeders:** `openIdentityAdmin()` from `@strutvane/auth/admin` builds the same engine from the project's `.env` and `config/`, and offers idempotent `ensureUser`, `ensureTenant` and `setMember`, plus `setPassword({ email, password })` (what `auth:user:password` runs):
 
   ```ts
   const idp = await openIdentityAdmin()
@@ -252,7 +252,19 @@ The provider connects to the app only through the framework kernel (container to
     await idp.close()
   }
   ```
-- **Commands:** `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email --name --password-env VAR` (the password comes from that environment variable, never a flag), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
+- **Commands:** `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email --name --password-env VAR` (the password comes from that environment variable, never a flag), `auth:user:password <email>` (below), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
+- **Set a password: `node strut auth:user:password <email>`** (or `--email <email>`). For an account that already exists, for example the first admin whose one-time password was never shown, or anyone locked out of a local app:
+
+  ```text
+  node strut auth:user:password admin@example.com                               # asks twice, nothing shown as you type
+  node strut auth:user:password admin@example.com --password-env ADMIN_PASSWORD # scripts and CI
+  ```
+
+  - **Where the password comes from:** `--password-env <VAR>` (the NAME of an environment variable) when given; otherwise, in a terminal, a hidden prompt asked twice (both must match); otherwise the command stops and says to use `--password-env`. The password is never a flag (shell history, process lists) and is never printed or returned.
+  - **Rules:** the same as sign-up and `auth:user:create` (`passwords.min` / `max`, and the app's breach check if it configures one). A refused password changes nothing and the message says why (`at least 12 characters`, …).
+  - **What changes with it:** every session of the account (remembered sign-ins too) and every personal access token is revoked, as are outstanding reset and email links and remembered devices, so other devices are signed out; a password lockout on the account is lifted; `auth.password.changed` is published with `via: 'system'` and the owner gets the `password-changed` mail (`via: 'system'`) listing what was removed. Passkeys and the authenticator app (TOTP) stay: the operator knows the new password too, so the second factor still has to stand behind it.
+  - **Exit codes:** 2 usage (no email, an empty variable, no terminal), 3 refused (unknown email, a refused password, the two entries differ, an app that keeps accounts in memory), 5 database unreachable, 130 cancelled (Ctrl+C).
+  - Native engine only (the deprecated Better Auth identity uses its password reset). There is no "must change at next sign-in" flag yet (forced password change, #29).
 
 ## Migrating from v1 (Better Auth → native)
 

@@ -15,9 +15,11 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Env } from '@strutvane/framework'
 import { createApp } from '@strutvane/framework/core'
+import { Connection, sqliteDriver } from '@strutvane/framework/database'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { loadAuthProject, openIdentityAdmin } from '../src/admin.ts'
 import commands, { type AuthCommandContext } from '../src/commands.ts'
+import { createFirstAdmin } from '../src/first-admin.ts'
 import {
   appDatabaseEnv,
   appDatabaseSettings,
@@ -25,6 +27,7 @@ import {
 } from '../src/identity/app-database.ts'
 import { createAppIdentity, IdentitySetupError } from '../src/identity/app-identity.ts'
 import { createAuthProvider } from '../src/provider.ts'
+import { browserRequest } from '../src/testing/helpers.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 import { writeSkeletonConfig } from './support/skeleton-config.ts'
 
@@ -171,6 +174,41 @@ describe('the app database from the skeleton config files (framework defineConfi
       expect(found.ok ? found.value?.name : undefined).toBe('Ada')
     } finally {
       await admin.close()
+    }
+  })
+
+  // Regression (2026-12-01 demo, create-strutvane 0.2.0-next.5 + auth 0.2.0-next.4): the seeder's
+  // first admin got a one-time password that was never shown, and the app pointed at a command
+  // that did not exist, so nobody could sign in. auth:user:password sets it on the same database.
+  test('the first admin with an unseen one-time password: auth:user:password, then sign-in works', async () => {
+    const root = skeletonApp('sqlite', { DB_CONNECTION: 'sqlite', APP_ENV: 'local' })
+    const file = join(root, 'database', 'database.sqlite')
+    sqliteWithAuthSchema(file).close()
+    // What the skeleton's seeder does: no password given, so a one-time one nobody sees.
+    const connection = new Connection(sqliteDriver(file))
+    try {
+      const admin = await createFirstAdmin(connection, { email: 'owner@acme.test' })
+      expect(admin.oneTimePassword).toBeDefined()
+    } finally {
+      await connection.close()
+    }
+    process.env['SV_SKELETON_PASSWORD'] = PASSWORD
+    const { ctx, lines } = cli(root, { 'password-env': 'SV_SKELETON_PASSWORD' })
+    const result = await command('auth:user:password').run({
+      ...ctx,
+      args: { email: 'owner@acme.test' },
+    })
+    expect(result?.exitCode, lines.join('\n')).toBeUndefined()
+    expect(lines.join('\n')).toMatch(/Password set for owner@acme\.test/)
+    const idp = await openIdentityAdmin({ root })
+    try {
+      const signedIn = await idp.engine.signIn(
+        { email: 'owner@acme.test', password: PASSWORD },
+        browserRequest('http://localhost:3000', { method: 'POST' }),
+      )
+      expect(signedIn.ok && signedIn.value.actor.roles).toEqual(['admin'])
+    } finally {
+      await idp.close()
     }
   })
 

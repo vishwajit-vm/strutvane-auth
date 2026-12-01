@@ -12,12 +12,15 @@
  * | first mailbox proof (#114)    | all      | all    | all            | removed              |
  * | change in settings            | others   | all    | all            | kept (option, below) |
  * | first password (passkey-only) | others   | all    | all            | always kept          |
+ * | set by an operator (system)   | all      | all    | all            | kept                 |
  *
  * A reset or a first mailbox proof shows only that someone holds the mailbox; nothing set up before
  * it can be trusted, so second factors go too. A change in settings comes from a signed-in user who
  * just proved the current password, so second factors stay unless the app sets
  * `passwords.keepSecondFactorsOnChange: false`. A passkey-only account setting its first password
- * proved itself WITH the passkey, so it never loses it.
+ * proved itself WITH the passkey, so it never loses it. An operator setting the password on the
+ * server (`node strut auth:user:password`) signs every device out, but keeps second factors: the
+ * new password is known to the operator too, so the second factor still has to stand behind it.
  *
  * Order: everything is revoked before the caller writes the new password (the store has no
  * transactions, so a failure part-way leaves fewer credentials, never a new password next to an
@@ -75,7 +78,7 @@ export function removedAnything(removed: RemovedCredentials): boolean {
  */
 export async function removeCredentials(
   deps: AuthDeps,
-  req: AuthRequest,
+  req: AuthRequest | undefined,
   user: UserRecord,
   options: RemoveCredentialsOptions,
 ): Promise<RemovedCredentials> {
@@ -84,7 +87,9 @@ export async function removeCredentials(
   await deps.store.deleteUserOneTime(user.id, 'password-reset')
   await deps.store.deleteUserOneTime(user.id, 'email-link')
   await deps.store.deleteUserOneTime(user.id, 'trusted-device')
-  req.cookies.clear(deviceCookie(deps))
+  // No request when an operator sets the password on the server (system service): no browser to
+  // clear a cookie in; the device rows above are what counts.
+  req?.cookies.clear(deviceCookie(deps))
   const sessions = await deps.store.deleteUserSessions(user.id, options.keepSession)
   const tokens = await deps.store.listTokens(user.id)
   await deps.store.deleteUserTokens(user.id)

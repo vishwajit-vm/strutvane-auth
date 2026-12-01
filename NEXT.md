@@ -1,4 +1,53 @@
-# NEXT: `fix/app-database-detection` (@strutvane/auth 0.2.0-next.4)
+# NEXT: `feat/user-password-command` (@strutvane/auth 0.2.0-next.5)
+
+Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole ecosystem is in the hub's `STATE.md`. Worktree: `C:\personal_projects\strutvane\packages\_work\auth-pw` (branch `feat/user-password-command`, made from `origin/main` d8447f7 = 0.2.0-next.4).
+
+## State on 2026-12-01 (read first)
+
+- **Version 0.2.0-next.5** (`changeset version`, pre mode `next`, patch); npm has up to 0.2.0-next.4 (checked 2026-12-01). Pushed as a feature branch only (main is PR-only; the coordinator opens the PR). No security fix in it: safe for the public remote.
+- **Why:** the 2026-12-01 demo (`npm create strutvane@latest`, create-strutvane 0.2.0-next.5, auth 0.2.0-next.4): the seeder's first admin gets a one-time password that is never shown, and the app tells the user `Set one with: node strut user:password admin@…`, a command that did not exist. Nobody could sign in.
+- **Built:** `node strut auth:user:password <email>` (or `--email`), `src/commands.ts` `createUserPasswordCommand`:
+  - password source in order: `--password-env <VAR>`; else a hidden prompt asked twice when stdin is a TTY (`src/hidden-prompt.ts`, raw mode, nothing echoed, always restored); else exit 2 naming `--password-env`. Never a flag, never printed or returned. `--no-interactive` never prompts.
+  - the account is looked up BEFORE the prompt (unknown email: exit 3, nothing asked).
+  - engine: `auth.system.setPassword({ userId, password })` (`src/engine/services/system.ts`): sign-up password rules first; revokes every session (remembered too), personal access token, reset/email link and remembered device (`removeCredentials`, its `req` is now optional), writes the hash last, lifts the password lockout, emits `password.changed` with the new `via: 'system'`, mails `password-changed` (`via: 'system'`). Keeps passkeys and TOTP.
+  - admin: `IdentityAdmin.setPassword({ email, password })` (`src/admin.ts`), refusals as `IdentityAdminError('validation_failed')` with `issues` and a catalog message (`src/command-messages.ts`).
+  - exit codes: 2 usage, 3 refused, 5 database, 130 Ctrl+C.
+- **The installer must print `node strut auth:user:password <email>`** (create-strutvane / skeleton seeder text still says `user:password`): not changed here (other repos).
+- **Findings, not changed:**
+  - there is no one-time / must-change flag in the engine (forced password change is deferred, #29), so nothing to clear;
+  - sign-up, `auth:user:create` and this command accept common passwords like `password1234` unless the app configures `passwordCheck` (the engine's default check is none), while `createFirstAdmin` refuses them with its own list. Same policy as sign-up, as asked; worth a decision.
+
+## Tests (all new; checked against the old code: with src/ swapped back to d8447f7, 30 of the 58 tests in the 4 unit files below failed, every new one)
+
+- `test/engine/system-password.test.ts` (memory, SQLite, PGlite): sets the password; signs out the browser AND a remembered session; revokes the token; keeps the passkey; old password refused, new one signs in; `password.changed` `via: 'system'`, no actor; mail lists what went; no secret in events, mail or logs. Refusals (too short, too long, breached via an injected check, missing, non-string) change nothing. Unknown/malformed ids: `not-found`. Lockout lifted.
+- `test/engine/recovery-credentials.test.ts`: new row "set by an operator": sessions and tokens removed, passkeys and TOTP kept.
+- `test/hidden-prompt.test.ts` (fake TTY): no echo, `\r` and `\n`, Backspace, escape sequences, Ctrl+C / Ctrl+D / end / error cancel, raw mode always restored, listeners removed, non-TTY refused, a failing `setRawMode` cleans up.
+- `test/user-password-command.test.ts` (skeleton `defineConfig` files, SQLite): `--password-env` (sessions + token revoked, sign-in with new password ok, old refused, nothing printed), `--email`, TTY prompt (asked twice, nothing echoed, terminal restored), mismatch (exit 3, nothing changed), empty entry (exit 3), Ctrl+C (130), too short / too long (exit 3, message names the bound), unknown email (exit 3, never prompted), usage (no email, empty variable, no TTY, `--no-interactive`: exit 2), memory app (exit 3), the help shape (no password flag).
+- `test/app-database.test.ts`: the demo, exactly: skeleton SQLite app, `createFirstAdmin` with an unseen one-time password, `auth:user:password`, then sign-in as `admin`.
+- `test/integration/skeleton-config.test.ts` (PostgreSQL 18): sign in, `auth:user:password`, the old session cookie no longer resolves an actor, old password 401, new password 200.
+
+## Results (2026-12-01, Windows 11, Node 24; agent-reported until the coordinator re-runs them)
+
+- `npm ci`: OK (on the worktree at d8447f7).
+- `npm run ci` 3× in a row: **green 3/3**, each 56 files / **1054 tests** passed; coverage statements 95.3 %, branches 90.47 %, functions 96.04 %, lines 96.71 %; lint: the one pre-existing info (`commands.ts` template literal); build OK. 225 s, 198 s, 142 s.
+- `npm run test:integration` (Docker, once): **7 files / 81 tests passed**; no `sv-auth-it-*` container left.
+- Not run: `npm run test:perf`, publint/attw (CI runs them).
+
+## Next
+
+1. Coordinator: re-run `npm ci` + `npm run ci` 3× and `npm run test:integration`; open the PR to auth `main` (release-enabled: merging stages 0.2.0-next.5; the lead approves on npm with 2FA).
+2. Skeleton / create-strutvane: print `node strut auth:user:password <email>` instead of `user:password`, and depend on auth 0.2.0-next.5.
+3. Decide whether sign-up (and so `auth:user:create` / `auth:user:password`) should refuse the common-password list by default, like `createFirstAdmin`.
+
+## How to verify
+
+```bash
+npm ci
+npm run ci                      # 3x in a row
+npm run test:integration        # Docker
+```
+
+## Previous branch: `fix/app-database-detection` (merged into main as d8447f7; released as 0.2.0-next.4)
 
 Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole ecosystem is in the hub's `STATE.md`. Worktree: `C:personal_projectsstrutvanepackages_workauth-db` (branch `fix/app-database-detection`, made from `origin/main` e147703 = 0.2.0-next.3).
 

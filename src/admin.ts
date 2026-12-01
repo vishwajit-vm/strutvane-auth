@@ -31,7 +31,9 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
+import { AuthError } from './engine/errors.ts'
 import {
   type AppDatabaseSection,
   createAppIdentity,
@@ -49,15 +51,46 @@ import { partitionRoles } from './policy/roles.ts'
 
 export { IdentitySetupError } from './identity/app-identity.ts'
 
-/** An engine refusal, with its stable code. */
+/** One field problem of an {@link IdentityAdminError} (`{ field: 'password', code: 'too_short' }`). */
+export interface IdentityAdminIssue {
+  readonly field: string
+  readonly code: string
+}
+
+/** An engine refusal, with its stable code (and, for a refused password, the field issues). */
 export class IdentityAdminError extends Error {
   override readonly name = 'IdentityAdminError'
   readonly code: IdentityErrorCode
-  constructor(code: IdentityErrorCode, message: string) {
+  readonly issues: readonly IdentityAdminIssue[]
+  constructor(
+    code: IdentityErrorCode,
+    message: string,
+    issues: readonly IdentityAdminIssue[] = [],
+  ) {
     super(`${message} (${code})`)
     this.code = code
+    this.issues = Object.freeze([...issues])
   }
 }
+
+/** What {@link IdentityAdmin.setPassword} did: counts only, never a secret. */
+export interface PasswordSetResult {
+  readonly userId: string
+  readonly email: string
+  /** Sessions signed out (remembered ones included). */
+  readonly sessionsRevoked: number
+  /** Personal access tokens revoked. */
+  readonly tokensRevoked: number
+}
+
+/** Password issue codes with a message of their own (anything else reads as `invalid`). */
+const PASSWORD_ISSUES = new Set<string>([
+  'required',
+  'too_short',
+  'too_long',
+  'compromised',
+  'check_unavailable',
+])
 
 /** The project settings auth needs, read from `.env` and `config/`. */
 export interface AuthProject {
@@ -175,6 +208,22 @@ export interface IdentityAdmin {
     readonly email: string
     readonly role: string
   }): Promise<void>
+  /**
+   * Set the password of an existing account (`node strut auth:user:password`), with the sign-up
+   * password rules. Signs out every session and revokes every personal access token of the
+   * account; passkeys and the authenticator app stay. Unknown email or a refused password: an
+   * {@link IdentityAdminError} (`validation_failed`, the message says how to fix it, `issues`
+   * names the password problem) and nothing changes. Native engine only.
+   *
+   * @example
+   * ```ts
+   * await idp.setPassword({ email: 'admin@acme.test', password: process.env.ADMIN_PASSWORD ?? '' })
+   * ```
+   */
+  setPassword(input: {
+    readonly email: string
+    readonly password: string
+  }): Promise<PasswordSetResult>
   close(): Promise<void>
 }
 
@@ -263,6 +312,52 @@ export async function openIdentityAdmin(
         await engine.addMemberAsSystem({ tenantId, userId: user.id, role: input.role }),
         `adding ${input.email} to ${input.tenant} as ${input.role}`,
       )
+    },
+    async setPassword(input) {
+      const native = identity.native
+      if (!native) throw new IdentitySetupError(passwordMessage('native_only'))
+      const user = await native.auth.system.findUserByEmail(input.email)
+      if (!user)
+        throw new IdentityAdminError(
+          'validation_failed',
+          passwordMessage('not_found', { email: input.email }),
+        )
+      let outcome: Awaited<ReturnType<typeof native.auth.system.setPassword>>
+      try {
+        outcome = await native.auth.system.setPassword({
+          userId: user.id,
+          password: input.password,
+        })
+      } catch (error) {
+        if (
+          error instanceof AuthError &&
+          (error.code === 'weak_password' || error.code === 'validation_failed')
+        ) {
+          const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
+          const first = issues.find((i) => PASSWORD_ISSUES.has(i.code))?.code ?? 'invalid'
+          const { min, max } = native.auth.config.passwords
+          throw new IdentityAdminError(
+            'validation_failed',
+            passwordMessage(first as PasswordCommandMessage, { min, max }),
+            issues,
+          )
+        }
+        throw error
+      }
+      // Deleted between the lookup and the write: the same answer as an unknown email.
+      if (outcome.status === 'not-found')
+        throw new IdentityAdminError(
+          'validation_failed',
+          passwordMessage('not_found', { email: input.email }),
+        )
+      // The owner's "password changed" mail is queued in the background: let it go out first.
+      await native.auth.idle()
+      return Object.freeze({
+        userId: user.id,
+        email: user.email,
+        sessionsRevoked: outcome.removed.sessions,
+        tokensRevoked: outcome.removed.personalAccessTokens.length,
+      })
     },
     close: () => identity.close(),
   }

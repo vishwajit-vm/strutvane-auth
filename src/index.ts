@@ -89,6 +89,7 @@ export type { PasskeyMode, PasskeyView } from './engine/services/passkeys.ts'
 export type { SessionView } from './engine/services/sessions.ts'
 export type {
   MembershipOutcome,
+  SetPasswordOutcome,
   SystemService,
   TeamMemberView,
 } from './engine/services/system.ts'
