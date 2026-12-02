@@ -113,22 +113,22 @@ const section = <T>(app: Application, name: string): T | undefined =>
 const envName = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value : undefined
 
-/** A prefix that already ends in an API version (`/api/v1`, `/api/v2`). */
-const VERSIONED = /\/v\d+$/
-
 /**
- * Where the API lives: `config/api.ts` `prefix` + `version`, by default `/api/v1` (the URL contract,
- * docs/05: the API under `/api/v1`, auth under `/api/v1/auth`). A prefix that already carries a
- * version (`prefix: '/api/v1'`) is used as it is, never `/api/v1/v1`; `version: ''` means none.
+ * Where the API lives: `config/api.ts` `prefix` + an optional `version` segment. By default that is
+ * `/api`, exactly like Laravel and like the framework's own routing default (`withRouting`
+ * `apiPrefix ?? '/api'`), so auth answers under `/api/auth` (decision of 2026-12-02: no `/v1`
+ * unless the app asks for one). An app that versions its API says so in `config/api.ts`, either in
+ * the prefix (`prefix: '/api/v1'`) or as `version: 'v1'`; nothing is ever added behind its back.
  *
  * @example
- * apiBase(undefined) // '/api/v1'
+ * apiBase(undefined) // '/api'
+ * apiBase({ prefix: '/api' }) // '/api'
  * apiBase({ prefix: '/api/v1' }) // '/api/v1'
- * apiBase({ prefix: '/api', version: '' }) // '/api'
+ * apiBase({ prefix: '/api', version: 'v1' }) // '/api/v1'
  */
 export function apiBase(api: { prefix?: string; version?: string } | undefined): string {
   const prefix = (api?.prefix ?? '/api').replace(/\/+$/, '')
-  const version = (api?.version ?? (VERSIONED.test(prefix) ? '' : 'v1')).replace(/^\/+|\/+$/g, '')
+  const version = (api?.version ?? '').replace(/^\/+|\/+$/g, '')
   return `/${prefix}/${version}`.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1')
 }
 
@@ -495,6 +495,8 @@ export function createAuthProvider(): Provider {
             // Team routes exist only with tenancy on, like TENANT_ROUTES: otherwise any signed-in
             // user could create a team and hold its owner role in an app that never scopes by it.
             withoutFeatures: tenancyOn ? [] : ['teams'],
+            // The engine sees paths without `base` (engineRoutes below); its pages need it back.
+            mountPath: base,
             onError: (route, error) =>
               logger.error('auth route failure', {
                 route,

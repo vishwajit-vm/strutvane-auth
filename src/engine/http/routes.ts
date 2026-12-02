@@ -96,10 +96,16 @@ function htmlPage(status: number, title: string, body: string): Response {
   })
 }
 
-/** The confirmation page for a verification link: one button that POSTs the same URL. */
-function verifyPage(request: Request): Response {
+/**
+ * The confirmation page for a verification link: one button that POSTs the same URL. The handler
+ * may see the path with its mount stripped (the app provider serves the engine under
+ * `{api}/auth` and passes `/email/verify/...`), so the form action puts `mountPath` back in front:
+ * without it the button posted to `/email/verify/...`, outside the auth API, and verification
+ * failed (VAPT run of 2026-12-02).
+ */
+function verifyPage(request: Request, mountPath: string): Response {
   const url = new URL(request.url)
-  const action = escapeHtml(`${url.pathname}${url.search}`)
+  const action = escapeHtml(`${mountPath}${url.pathname}${url.search}`)
   return htmlPage(
     200,
     'Confirm your email address',
@@ -113,7 +119,7 @@ function wantsHtml(request: Request): boolean {
   return accept.includes('text/html') && !accept.includes('application/json')
 }
 
-function routes(auth: Auth): readonly Route[] {
+function routes(auth: Auth, mountPath = ''): readonly Route[] {
   return [
     {
       method: 'GET',
@@ -180,7 +186,7 @@ function routes(auth: Auth): readonly Route[] {
       method: 'GET',
       path: '/email/verify/:id/:hash',
       feature: 'emailVerification',
-      handle: async ({ request }) => verifyPage(request),
+      handle: async ({ request }) => verifyPage(request, mountPath),
     },
     {
       method: 'POST',
@@ -518,6 +524,16 @@ export interface AuthHandlerOptions {
    * createAuthHandler(auth, { withoutFeatures: ['teams'] })
    */
   readonly withoutFeatures?: readonly (keyof AuthFeatures)[]
+  /**
+   * Where the handler is mounted when the caller strips that prefix before calling it (the app
+   * provider passes `{api}/auth`, for example `/api/auth`). Used for URLs the engine writes into
+   * its own pages, such as the email-verification form's action. Default `''` (the handler sees
+   * the full path, as with the `/node` and `/hono` adapters).
+   *
+   * @example
+   * createAuthHandler(auth, { mountPath: '/api/auth' })
+   */
+  readonly mountPath?: string
 }
 
 /**
@@ -535,7 +551,8 @@ export function createAuthHandler(
   options: AuthHandlerOptions = {},
 ): (request: Request, info: { readonly ip: string | undefined }) => Promise<Response> {
   const without = new Set(options.withoutFeatures ?? [])
-  const table = routes(auth).filter(
+  const mountPath = (options.mountPath ?? '').replace(/\/+$/, '')
+  const table = routes(auth, mountPath).filter(
     (r) => r.feature === undefined || (auth.config.features[r.feature] && !without.has(r.feature)),
   )
   const secure = auth.config.secureCookies
