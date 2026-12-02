@@ -36,7 +36,12 @@ async function projectWith(files: Record<string, string>): Promise<string> {
 }
 
 async function boot(
-  options: { auth?: Record<string, unknown>; tenancy?: Record<string, unknown> } = {},
+  options: {
+    auth?: Record<string, unknown>
+    tenancy?: Record<string, unknown>
+    /** `config/api.ts`; left out, the app has none and the API is the default `/api`. */
+    api?: Record<string, unknown>
+  } = {},
 ) {
   const root = await projectWith({ 'app/policies/invoice.policy.ts': POLICY })
   // Tests that sign up opt in to public registration (it is off by default). Passing a key as
@@ -51,7 +56,7 @@ async function boot(
   const app = createApp({
     config: {
       app: { root, url: 'http://localhost:3000' },
-      api: { prefix: '/api', version: 'v1' },
+      ...(options.api === undefined ? {} : { api: options.api }),
       auth,
       ...(options.tenancy ? { tenancy: options.tenancy } : {}),
     },
@@ -103,7 +108,7 @@ const cookieOf = (r: Response | undefined): string =>
 describe('@strutvane/auth/provider', () => {
   test('exports a ready provider; apiBase mirrors the framework rule', () => {
     expect(provider.name).toBe('@strutvane/auth')
-    expect(apiBase(undefined)).toBe('/api/v1')
+    expect(apiBase(undefined)).toBe('/api')
     expect(apiBase({ prefix: 'api/', version: '/v2' })).toBe('/api/v2')
   })
 
@@ -124,11 +129,11 @@ describe('@strutvane/auth/provider', () => {
 
   test('the seed admin signs in, gets the admin role, and is resolved on later requests', async () => {
     const { send } = await boot()
-    const bad = await send('POST', '/api/v1/auth/sign-in', {
+    const bad = await send('POST', '/api/auth/sign-in', {
       body: JSON.stringify({ email: 'admin@app.test', password: 'wrong-password-123' }),
     })
     expect(bad.response?.status).toBe(401)
-    const ok = await send('POST', '/api/v1/auth/sign-in', {
+    const ok = await send('POST', '/api/auth/sign-in', {
       body: JSON.stringify({ email: 'admin@app.test', password: ADMIN_PASSWORD }),
     })
     expect(ok.response?.status).toBe(200)
@@ -136,21 +141,21 @@ describe('@strutvane/auth/provider', () => {
     expect(cookie).toMatch(/^strutvane_session=/)
     expect(await ok.response?.json()).toMatchObject({ actor: { roles: ['admin'] } })
 
-    const me = await send('GET', '/api/v1/auth/me', { cookie })
+    const me = await send('GET', '/api/auth/me', { cookie })
     expect(await me.response?.json()).toMatchObject({ actor: { roles: ['admin'] } })
-    const resolved = await send('GET', '/api/v1/invoices', { cookie })
+    const resolved = await send('GET', '/api/invoices', { cookie })
     expect(resolved.response).toBeUndefined()
     expect(resolved.actor?.roles).toEqual(['admin'])
 
-    const out = await send('POST', '/api/v1/auth/sign-out', { cookie })
+    const out = await send('POST', '/api/auth/sign-out', { cookie })
     expect(out.response?.status).toBe(204)
-    expect((await send('GET', '/api/v1/auth/me', { cookie })).response?.status).toBe(401)
-    expect((await send('GET', '/api/v1/invoices', { cookie })).actor).toBeNull()
+    expect((await send('GET', '/api/auth/me', { cookie })).response?.status).toBe(401)
+    expect((await send('GET', '/api/invoices', { cookie })).actor).toBeNull()
   })
 
   test('sign-up gets defaultRoles (none unless configured) and can be turned off', async () => {
     const open = await boot({ auth: { defaultRoles: ['member'] } })
-    const up = await open.send('POST', '/api/v1/auth/sign-up', {
+    const up = await open.send('POST', '/api/auth/sign-up', {
       body: JSON.stringify({
         email: 'new@app.test',
         password: 'a-long-enough-password',
@@ -161,7 +166,7 @@ describe('@strutvane/auth/provider', () => {
     expect(await up.response?.json()).toMatchObject({ actor: { roles: ['member'] } })
 
     const closed = await boot({ auth: { registration: false } })
-    const refused = await closed.send('POST', '/api/v1/auth/sign-up', {
+    const refused = await closed.send('POST', '/api/auth/sign-up', {
       body: JSON.stringify({ email: 'x@app.test', password: 'a-long-enough-password', name: 'X' }),
     })
     expect(refused.response?.status).toBe(403)
@@ -170,7 +175,7 @@ describe('@strutvane/auth/provider', () => {
   test('refuses sign-up when config/auth.ts omits registration (deny by default)', async () => {
     const { app, send } = await boot({ auth: { registration: undefined } })
     expect(app.config('auth')).not.toHaveProperty('registration')
-    const refused = await send('POST', '/api/v1/auth/sign-up', {
+    const refused = await send('POST', '/api/auth/sign-up', {
       body: JSON.stringify({ email: 'x@app.test', password: 'a-long-enough-password', name: 'X' }),
     })
     expect(refused.response?.status).toBe(403)
@@ -180,7 +185,7 @@ describe('@strutvane/auth/provider', () => {
   test('without tenancy the tenant endpoints do not exist (no self-assigned tenant roles)', async () => {
     for (const tenancy of [undefined, { enabled: false }]) {
       const { send } = await boot(tenancy ? { tenancy } : {})
-      const up = await send('POST', '/api/v1/auth/sign-up', {
+      const up = await send('POST', '/api/auth/sign-up', {
         body: JSON.stringify({
           email: 'solo@app.test',
           password: 'a-long-enough-password',
@@ -189,19 +194,19 @@ describe('@strutvane/auth/provider', () => {
       })
       const cookie = cookieOf(up.response)
       expect(cookie).not.toBe('')
-      const created = await send('POST', '/api/v1/auth/tenants', {
+      const created = await send('POST', '/api/auth/tenants', {
         cookie,
         body: JSON.stringify({ name: 'Mine', slug: 'mine' }),
       })
       expect(created.response?.status).toBe(404)
-      expect((await send('GET', '/api/v1/auth/tenants', { cookie })).response?.status).toBe(404)
-      const switched = await send('POST', '/api/v1/auth/switch-tenant', {
+      expect((await send('GET', '/api/auth/tenants', { cookie })).response?.status).toBe(404)
+      const switched = await send('POST', '/api/auth/switch-tenant', {
         cookie,
         body: JSON.stringify({ tenantId: '0190a000-0000-7000-8000-00000000000b' }),
       })
       expect(switched.response?.status).toBe(404)
       // The session is untouched: still the same actor, holding no tenant role.
-      const me = await send('GET', '/api/v1/auth/me', { cookie })
+      const me = await send('GET', '/api/auth/me', { cookie })
       const body = (await me.response?.json()) as { actor: Record<string, unknown> }
       expect(body.actor).toMatchObject({ roles: [] })
       expect(body.actor).not.toHaveProperty('tenantId')
@@ -210,32 +215,32 @@ describe('@strutvane/auth/provider', () => {
 
   test('rejects malformed and oversized bodies and unknown auth routes', async () => {
     const { send } = await boot()
-    expect((await send('POST', '/api/v1/auth/sign-in', { body: '{' })).response?.status).toBe(400)
-    expect((await send('POST', '/api/v1/auth/sign-in', { body: '[1]' })).response?.status).toBe(400)
+    expect((await send('POST', '/api/auth/sign-in', { body: '{' })).response?.status).toBe(400)
+    expect((await send('POST', '/api/auth/sign-in', { body: '[1]' })).response?.status).toBe(400)
     const big = JSON.stringify({ email: 'a@b.test', password: 'x'.repeat(20_000) })
-    expect((await send('POST', '/api/v1/auth/sign-in', { body: big })).response?.status).toBe(413)
-    const lying = await send('POST', '/api/v1/auth/sign-in', {
+    expect((await send('POST', '/api/auth/sign-in', { body: big })).response?.status).toBe(413)
+    const lying = await send('POST', '/api/auth/sign-in', {
       body: '{}',
       headers: { 'content-length': '99999' },
     })
     expect(lying.response?.status).toBe(413)
-    expect((await send('GET', '/api/v1/auth/nope')).response?.status).toBe(404)
+    expect((await send('GET', '/api/auth/nope')).response?.status).toBe(404)
   })
 
   test('with tenancy on, a tenant header from a user is ignored; tenant endpoints work', async () => {
     const { send } = await boot({ tenancy: { enabled: true, strategy: 'shared' } })
-    const ok = await send('POST', '/api/v1/auth/sign-in', {
+    const ok = await send('POST', '/api/auth/sign-in', {
       body: JSON.stringify({ email: 'admin@app.test', password: ADMIN_PASSWORD }),
     })
     const cookie = cookieOf(ok.response)
-    const other = await send('GET', '/api/v1/invoices', {
+    const other = await send('GET', '/api/invoices', {
       cookie,
       headers: { 'x-tenant-id': '0190a000-0000-7000-8000-00000000000b' },
     })
     expect(other.response).toBeUndefined()
     expect(other.tenant).toBeUndefined()
 
-    const created = await send('POST', '/api/v1/auth/tenants', {
+    const created = await send('POST', '/api/auth/tenants', {
       cookie,
       body: JSON.stringify({ name: 'Acme', slug: 'acme' }),
     })
@@ -246,16 +251,16 @@ describe('@strutvane/auth/provider', () => {
     const ownerCookie = cookieOf(created.response)
     expect(ownerCookie).toMatch(/^strutvane_session=/)
     expect(ownerCookie).not.toBe(cookie)
-    expect((await send('GET', '/api/v1/auth/me', { cookie })).response?.status).toBe(401)
-    const dup = await send('POST', '/api/v1/auth/tenants', {
+    expect((await send('GET', '/api/auth/me', { cookie })).response?.status).toBe(401)
+    const dup = await send('POST', '/api/auth/tenants', {
       cookie: ownerCookie,
       body: JSON.stringify({ name: 'Acme', slug: 'acme' }),
     })
     expect(dup.response?.status).toBe(422)
-    const listed = await send('GET', '/api/v1/auth/tenants', { cookie: ownerCookie })
+    const listed = await send('GET', '/api/auth/tenants', { cookie: ownerCookie })
     expect(await listed.response?.json()).toMatchObject({ data: [{ slug: 'acme' }] })
-    expect((await send('GET', '/api/v1/auth/tenants')).response?.status).toBe(401)
-    const switched = await send('POST', '/api/v1/auth/switch-tenant', {
+    expect((await send('GET', '/api/auth/tenants')).response?.status).toBe(401)
+    const switched = await send('POST', '/api/auth/switch-tenant', {
       cookie: ownerCookie,
       body: JSON.stringify({ tenantId: tenant.tenantId }),
     })
@@ -264,10 +269,10 @@ describe('@strutvane/auth/provider', () => {
     })
     // Switching rotates the session (fixation defence): use the new cookie.
     const rotated = cookieOf(switched.response) || ownerCookie
-    const scoped = await send('GET', '/api/v1/invoices', { cookie: rotated })
+    const scoped = await send('GET', '/api/invoices', { cookie: rotated })
     expect(scoped.tenant?.id).toBe(tenant.tenantId)
     expect(scoped.actor?.roles).toEqual(['owner'])
-    const foreign = await send('POST', '/api/v1/auth/switch-tenant', {
+    const foreign = await send('POST', '/api/auth/switch-tenant', {
       cookie: rotated,
       body: JSON.stringify({ tenantId: '0190a000-0000-7000-8000-00000000000c' }),
     })
@@ -287,12 +292,30 @@ describe('@strutvane/auth/provider', () => {
     await expect(loadPolicies(named)).rejects.toThrow(/y\.policy\.ts/)
   })
 
-  test('AUTH-1: apiBase keeps a prefix that already has a version; version "" means none', () => {
+  test('apiBase: /api like Laravel; a version only when config/api.ts asks for one', () => {
+    expect(apiBase({})).toBe('/api')
+    expect(apiBase({ prefix: '/api' })).toBe('/api')
+    expect(apiBase({ prefix: '/api/' })).toBe('/api')
+    expect(apiBase({ prefix: '/api', version: '' })).toBe('/api')
     expect(apiBase({ prefix: '/api/v1' })).toBe('/api/v1')
     expect(apiBase({ prefix: '/api/v2/' })).toBe('/api/v2')
-    expect(apiBase({ prefix: '/api' })).toBe('/api/v1')
-    expect(apiBase({ prefix: '/api', version: '' })).toBe('/api')
+    expect(apiBase({ prefix: '/api', version: 'v1' })).toBe('/api/v1')
     expect(apiBase({ prefix: '/', version: '' })).toBe('/')
+  })
+
+  test('auth follows the configured API prefix: /api/auth by default, /api/v1/auth when asked', async () => {
+    const body = JSON.stringify({ email: 'admin@app.test', password: ADMIN_PASSWORD })
+    const plain = await boot()
+    expect((await plain.send('POST', '/api/auth/sign-in', { body })).response?.status).toBe(200)
+    // Not auth's path any more: the hook lets it through (the router's 404), never answers it.
+    expect((await plain.send('POST', '/api/v1/auth/sign-in', { body })).response).toBeUndefined()
+    for (const api of [{ prefix: '/api/v1' }, { prefix: '/api', version: 'v1' }]) {
+      const versioned = await boot({ api })
+      expect(
+        (await versioned.send('POST', '/api/v1/auth/sign-in', { body })).response?.status,
+      ).toBe(200)
+      expect((await versioned.send('POST', '/api/auth/sign-in', { body })).response).toBeUndefined()
+    }
   })
 
   test('AUTH-3: framework class policies (the skeleton style) load next to definePolicy ones', async () => {
@@ -417,7 +440,7 @@ describe('provider hardening (attack classes)', () => {
 
   test('anonymous request cannot select a tenant by header', async () => {
     const { send } = await boot({ tenancy: { enabled: true, strategy: 'shared' } })
-    const out = await send('GET', '/api/v1/invoices', {
+    const out = await send('GET', '/api/invoices', {
       headers: { 'x-tenant-id': '0190a000-0000-7000-8000-00000000000b' },
     })
     expect(out.response).toBeUndefined()
@@ -430,7 +453,7 @@ describe('provider hardening (attack classes)', () => {
     const statuses: number[] = []
     for (let i = 0; i < 11; i++) {
       // A different account each time: the per-account lockout (5 failures) must not be what trips.
-      const r = await send('POST', '/api/v1/auth/sign-in', {
+      const r = await send('POST', '/api/auth/sign-in', {
         body: signIn(undefined, `probe${i}@app.test`),
         clientAddress: '203.0.113.50',
         // A forged header must not rotate the key.
@@ -440,7 +463,7 @@ describe('provider hardening (attack classes)', () => {
     }
     expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true)
     expect(statuses[10]).toBe(429)
-    const other = await send('POST', '/api/v1/auth/sign-in', {
+    const other = await send('POST', '/api/auth/sign-in', {
       body: signIn(),
       clientAddress: '203.0.113.51',
     })
@@ -451,7 +474,7 @@ describe('provider hardening (attack classes)', () => {
     const { send } = await boot()
     let last = 0
     for (let i = 0; i < 11; i++)
-      last = (await send('POST', '/api/v1/auth/sign-in', { body: signIn() })).response?.status ?? 0
+      last = (await send('POST', '/api/auth/sign-in', { body: signIn() })).response?.status ?? 0
     expect(last).toBe(429)
   })
 
@@ -459,7 +482,7 @@ describe('provider hardening (attack classes)', () => {
     const { send } = await boot({
       auth: { seedAdmin: { email: 'boss@app.test', role: 'admin' } },
     })
-    const up = await send('POST', '/api/v1/auth/sign-up', {
+    const up = await send('POST', '/api/auth/sign-up', {
       body: JSON.stringify({
         email: 'boss@app.test',
         password: 'a-long-enough-password',
@@ -478,27 +501,27 @@ describe('provider hardening (attack classes)', () => {
 
   test('state-changing auth endpoints refuse cross-site requests', async () => {
     const { send } = await boot({ auth: { trustedOrigins: ['https://spa.example.com'] } })
-    const crossOrigin = await send('POST', '/api/v1/auth/sign-in', {
+    const crossOrigin = await send('POST', '/api/auth/sign-in', {
       body: signIn(ADMIN_PASSWORD),
       headers: { origin: 'https://evil.example' },
     })
     expect(crossOrigin.response?.status).toBe(403)
-    const nullOrigin = await send('POST', '/api/v1/auth/sign-up', {
+    const nullOrigin = await send('POST', '/api/auth/sign-up', {
       body: '{}',
       headers: { origin: 'null' },
     })
     expect(nullOrigin.response?.status).toBe(403)
-    const fetchSite = await send('POST', '/api/v1/auth/sign-out', {
+    const fetchSite = await send('POST', '/api/auth/sign-out', {
       headers: { 'sec-fetch-site': 'cross-site' },
     })
     expect(fetchSite.response?.status).toBe(403)
-    const trusted = await send('POST', '/api/v1/auth/sign-in', {
+    const trusted = await send('POST', '/api/auth/sign-in', {
       body: signIn(ADMIN_PASSWORD),
       headers: { origin: 'https://spa.example.com' },
     })
     expect(trusted.response?.status).toBe(200)
     // GET endpoints are not state-changing.
-    const me = await send('GET', '/api/v1/auth/me', { headers: { origin: 'https://evil.example' } })
+    const me = await send('GET', '/api/auth/me', { headers: { origin: 'https://evil.example' } })
     expect(me.response?.status).toBe(401)
     await expect(boot({ auth: { trustedOrigins: ['not a url'] } })).rejects.toThrow(
       /trusted origin/,
@@ -508,7 +531,7 @@ describe('provider hardening (attack classes)', () => {
   test('JSON endpoints require application/json (no text/plain form posts)', async () => {
     const { raw } = await boot()
     const form = await raw(
-      new Request('http://localhost:3000/api/v1/auth/sign-in', {
+      new Request('http://localhost:3000/api/auth/sign-in', {
         method: 'POST',
         headers: { 'content-type': 'text/plain' },
         body: signIn(ADMIN_PASSWORD),
@@ -516,7 +539,7 @@ describe('provider hardening (attack classes)', () => {
     )
     expect(form.response?.status).toBe(415)
     const charset = await raw(
-      new Request('http://localhost:3000/api/v1/auth/sign-in', {
+      new Request('http://localhost:3000/api/auth/sign-in', {
         method: 'POST',
         headers: { 'content-type': 'Application/JSON; charset=utf-8' },
         body: signIn(ADMIN_PASSWORD),
@@ -544,7 +567,7 @@ describe('provider hardening (attack classes)', () => {
       body,
       duplex: 'half',
     } as RequestInit
-    const out = await raw(new Request('http://localhost:3000/api/v1/auth/sign-in', init))
+    const out = await raw(new Request('http://localhost:3000/api/auth/sign-in', init))
     expect(out.response?.status).toBe(413)
     expect(cancelled).toBe(true)
     expect(produced).toBeLessThanOrEqual(16 * 1024 + 2 * 4096)
@@ -553,7 +576,7 @@ describe('provider hardening (attack classes)', () => {
   test('invalid UTF-8 and empty bodies are malformed requests', async () => {
     const { raw } = await boot()
     const bad = await raw(
-      new Request('http://localhost:3000/api/v1/auth/sign-in', {
+      new Request('http://localhost:3000/api/auth/sign-in', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]),
@@ -561,7 +584,7 @@ describe('provider hardening (attack classes)', () => {
     )
     expect(bad.response?.status).toBe(400)
     const empty = await raw(
-      new Request('http://localhost:3000/api/v1/auth/sign-in', {
+      new Request('http://localhost:3000/api/auth/sign-in', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
       }),
@@ -619,7 +642,7 @@ describe('role map from config/auth.ts', () => {
       auth: { roles },
       tenancy: { enabled: true, strategy: 'shared' },
     })
-    const signUp = await send('POST', '/api/v1/auth/sign-up', {
+    const signUp = await send('POST', '/api/auth/sign-up', {
       body: JSON.stringify({
         email: 'founder@app.test',
         password: 'founder-password-123',
@@ -627,7 +650,7 @@ describe('role map from config/auth.ts', () => {
       }),
     })
     expect(signUp.response?.status).toBe(201)
-    const created = await send('POST', '/api/v1/auth/tenants', {
+    const created = await send('POST', '/api/auth/tenants', {
       body: JSON.stringify({ name: 'Acme', slug: 'acme' }),
       cookie: cookieOf(signUp.response),
     })
@@ -636,7 +659,7 @@ describe('role map from config/auth.ts', () => {
     const tenantId = tenant.tenantId
     const ownerCookie = cookieOf(created.response)
     // Every request of the tenant creator resolves to `owner` in that tenant.
-    const request = await send('GET', '/api/v1/customers', { cookie: ownerCookie })
+    const request = await send('GET', '/api/customers', { cookie: ownerCookie })
     expect(request.actor).toMatchObject({ roles: ['owner'], tenantId })
     const actor = request.actor as Actor
     const permissions = app.make(PermissionProviderToken)
@@ -651,7 +674,7 @@ describe('role map from config/auth.ts', () => {
     const admin: Actor = { id: 'a', type: 'user', roles: ['admin'], attrs: {} }
     expect((await permissions.can(admin, 'customer.viewAny')).allowed).toBe(true)
     // A platform role can never be handed out inside the tenant.
-    const members = `/api/v1/auth/tenants/${tenantId}/members`
+    const members = `/api/auth/tenants/${tenantId}/members`
     const asAdmin = await send('POST', members, {
       cookie: ownerCookie,
       body: JSON.stringify({ email: 'admin@app.test', role: 'admin' }),

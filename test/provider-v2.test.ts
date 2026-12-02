@@ -312,7 +312,8 @@ describe('engineConfigFrom: config/auth.ts → engine settings', () => {
 })
 
 describe('AUTH-6: in-process test requests have no socket peer', () => {
-  /** Boot in an environment, then sign in once WITHOUT a client address (like app.handle()). */
+  /** Boot in an environment (no config/api.ts, so auth is at /api/auth), then sign in once WITHOUT a
+   * client address (like app.handle()). */
   async function signInWithoutPeer(env: string): Promise<string[]> {
     const root = await mkdtemp(join(tmpdir(), 'sv-auth-peer-'))
     dirs.push(root)
@@ -328,7 +329,7 @@ describe('AUTH-6: in-process test requests have no socket peer', () => {
     vi.spyOn(app.make(LoggerToken), 'warn').mockImplementation((message: unknown) => {
       warnings.push(String(message))
     })
-    const request = new Request('http://localhost:3000/api/v1/auth/sign-in', {
+    const request = new Request('http://localhost:3000/api/auth/sign-in', {
       method: 'POST',
       headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
       body: JSON.stringify({ email: 'admin@app.test', password: PASSWORD }),
