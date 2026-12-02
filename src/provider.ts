@@ -495,6 +495,8 @@ export function createAuthProvider(): Provider {
             // Team routes exist only with tenancy on, like TENANT_ROUTES: otherwise any signed-in
             // user could create a team and hold its owner role in an app that never scopes by it.
             withoutFeatures: tenancyOn ? [] : ['teams'],
+            // The engine sees paths without `base` (engineRoutes below); its pages need it back.
+            mountPath: base,
             onError: (route, error) =>
               logger.error('auth route failure', {
                 route,

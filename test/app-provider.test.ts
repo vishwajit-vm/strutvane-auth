@@ -318,6 +318,32 @@ describe('@strutvane/auth/provider', () => {
     }
   })
 
+  test('VAPT 2026-12-02: the email-verification page posts back under the auth API prefix', async () => {
+    for (const [api, base] of [
+      [undefined, '/api/auth'],
+      [{ prefix: '/api/v1' }, '/api/v1/auth'],
+    ] as const) {
+      const { send } = await boot({
+        auth: { features: { emailVerification: true } },
+        ...(api === undefined ? {} : { api }),
+      })
+      const link = `${base}/email/verify/u1/h1?expires=1&signature=s`
+      const page = await send('GET', link)
+      expect(page.response?.status).toBe(200)
+      const html = (await page.response?.text()) ?? ''
+      const action = /<form method="post" action="([^"]+)"/
+        .exec(html)?.[1]
+        ?.replaceAll('&amp;', '&')
+      // Before the fix the action was `/email/verify/...`: outside the auth API, so the button's
+      // POST never reached auth and verification failed.
+      expect(action).toBe(link)
+      const posted = await send('POST', action ?? '', {
+        headers: { accept: 'text/html', 'content-type': 'application/x-www-form-urlencoded' },
+      })
+      expect(posted.response).toBeDefined()
+    }
+  })
+
   test('AUTH-3: framework class policies (the skeleton style) load next to definePolicy ones', async () => {
     const root = await projectWith({
       // The skeleton's user policy, exactly as it ships (a class, framework-style).

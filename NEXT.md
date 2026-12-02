@@ -14,7 +14,16 @@ Laravel (tracking issue vishwajit-vm/strutvane-skeleton#5).
   `/api/auth`. Other suites keep an explicit `version: 'v1'` config and still pass.
 - README "URLs" and "Routes" say `/api/auth` by default. Changeset `api-prefix-laravel.md`
   (patch; pre mode untouched).
-- Gate `npm ci` + `npm run ci`: green, 56 files, 1055 tests, coverage 95.3/90.47/96.04/96.71.
+- **Also (coordinator, from a VAPT run on a fresh app):** the email-verification confirm page
+  posted WITHOUT the auth prefix. The provider strips `{api}/auth` before calling the engine
+  (`engineRoutes`), and `verifyPage()` built the form action from that stripped path
+  (`/email/verify/...`). Fix: `createAuthHandler({ mountPath })`, set by the provider to `base`;
+  the page's action is `${mountPath}${path}${query}`. Test in `app-provider.test.ts` ("VAPT
+  2026-12-02"), for `/api/auth` and `/api/v1/auth`; checked that it FAILS on the old code
+  (received `/email/verify/u1/h1?...`). Changeset `verify-page-mount-path.md`. The UI's own
+  verify screen already posts to `{auth}/email/verify/...` (ui `account-client.test.ts`).
+- Gate before the VAPT item: green, 56 files, 1055 tests, coverage 95.3/90.47/96.04/96.71.
+  Gate after it: green, 56 files, 1056 tests, coverage 95.3/90.47/96.04/96.71.
 - Next: merge, release in the next auth version. Generated apps don't wait for it: the installer
   writes `config/api.ts` `version: ''`, which published auth 0.2.0-next.3..5 also honours.
 
