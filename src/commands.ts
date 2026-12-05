@@ -10,8 +10,9 @@
  *   columns auth adds to the app's `users` table and auth's own tables, decision #2; files that are
  *   already there are left alone), applied by `node strut migrate`. The deprecated Better Auth
  *   adapter still gets `<timestamp>_auth_identity.sql` with only what is missing.
- * - `auth:user:create --email --name --password-env VAR`: an account (the password is read from an
- *   environment variable so it never lands in shell history or process listings).
+ * - `auth:user:create --email [--name] [--role R] [--verified] [--password-env VAR]`: an account
+ *   that can sign in (the password is asked hidden in a terminal or read from an environment
+ *   variable, so it never lands in shell history or process listings).
  * - `auth:user:password <email> [--password-env VAR]`: set an existing account's password (the
  *   first admin whose one-time password was never shown). Asked twice, hidden, in a terminal;
  *   from an environment variable otherwise; never a flag. Signs every device out.
@@ -64,7 +65,15 @@ export interface AuthCommand {
     Record<string, { readonly description?: string; readonly required?: boolean }>
   >
   readonly flags?: Readonly<
-    Record<string, { readonly type: 'boolean' | 'string'; readonly description?: string }>
+    Record<
+      string,
+      {
+        readonly type: 'boolean' | 'string'
+        readonly description?: string
+        /** A string flag that may be given more than once (the CLI hands over a list). */
+        readonly multiple?: boolean
+      }
+    >
   >
   readonly examples?: readonly string[]
   run(
@@ -73,6 +82,14 @@ export interface AuthCommand {
 }
 
 const BREAKPOINT = '--> statement-breakpoint'
+
+/** A repeatable string flag as a list (one value, several, or none), trimmed, empty ones dropped. */
+const list = (v: unknown): string[] =>
+  (Array.isArray(v) ? v : [v])
+    .filter((x): x is string => typeof x === 'string')
+    .map((x) => x.trim())
+    .filter((x) => x !== '')
+
 const str = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
 
@@ -272,47 +289,132 @@ const installCommand: AuthCommand = {
   },
 }
 
-const userCreateCommand: AuthCommand = {
-  name: 'auth:user:create',
-  description: 'Create an account (the password comes from an environment variable)',
-  flags: {
-    email: { type: 'string', description: 'Email address' },
-    name: { type: 'string', description: 'Display name' },
-    'password-env': {
-      type: 'string',
-      description:
-        'Name of the environment variable holding the password (never pass it as a flag)',
-    },
-  },
-  async run(ctx) {
-    const email = str(ctx.flags['email'])
-    const name = str(ctx.flags['name'])
-    const envName = str(ctx.flags['password-env'])
-    if (!email || !name || !envName)
-      return usage(
-        ctx,
-        'Usage: sv auth:user:create --email <email> --name <name> --password-env <VAR>',
-      )
-    const password = process.env[envName]
-    if (!password) return usage(ctx, `Environment variable ${envName} is empty or not set.`)
-    return guarded(ctx, async () => {
-      const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
-      try {
-        const existing = await idp.engine.findUserAsSystem({ email })
-        if (existing.ok && existing.value)
-          throw new IdentityAdminError('email_unavailable', `${email} already has an account`)
-        const user = await idp.ensureUser({ email, name, password })
-        ctx.out.success(`Created ${user.email} (${user.id})`)
-        return { data: { id: user.id, email: user.email } }
-      } finally {
-        await idp.close()
-      }
-    })
-  },
-}
-
 /** The real terminal, looked up only when a prompt is needed (never at import). */
 const processTerminal = (): PromptTerminal => ({ input: process.stdin, output: process.stderr })
+
+/** The name an account gets when `--name` is left out: the part of the email before the @. */
+export function defaultNameFor(email: string): string {
+  const local = email.slice(0, email.lastIndexOf('@')).trim()
+  return local === '' ? email : local.slice(0, 200)
+}
+
+/**
+ * `auth:user:create`: an account that can sign in when the operator says so (0.3 acceptance G-12,
+ * F-26). Built by a factory, like {@link createUserPasswordCommand}, so tests can hand it a fake
+ * terminal.
+ *
+ * - `--email` is the only required flag; `--name` defaults to the part before the @.
+ * - `--role <role>` (repeatable) gives global roles from config/auth.ts; an unknown role is
+ *   refused before anything is written.
+ * - `--verified` marks the address as confirmed. Without it, an app with email verification on
+ *   refuses the first sign-in until the mailed link is used (F-27): the command says so.
+ * - The password comes from `--password-env <VAR>` or, in a terminal, a hidden prompt asked twice;
+ *   never a flag, never printed. The sign-up rules apply (length, the common-password check).
+ *
+ * @example
+ * ```ts
+ * const command = createUserCreateCommand(() => ({ input: fakeStdin, output: fakeStderr }))
+ * await command.run(ctx)
+ * ```
+ */
+export function createUserCreateCommand(
+  terminal: () => PromptTerminal = processTerminal,
+): AuthCommand {
+  return {
+    name: 'auth:user:create',
+    description:
+      'Create an account (password asked in the terminal or read from an environment variable)',
+    details:
+      'Creates an account with the sign-up password rules. --role gives it a role from config/auth.ts (repeat it for several); --verified marks the email as confirmed, so email verification does not hold its first sign-in. The password is never a flag: in a terminal you are asked for it twice (nothing is shown); in scripts pass --password-env with the NAME of an environment variable that holds it. Exit codes: 2 usage, 3 refused (weak password, unknown role), 4 the email already has an account, 5 database unreachable, 130 cancelled.',
+    flags: {
+      email: { type: 'string', description: 'Email address' },
+      name: { type: 'string', description: 'Display name (default: the part before the @)' },
+      role: {
+        type: 'string',
+        multiple: true,
+        description: 'A role from config/auth.ts, such as admin (repeat for several)',
+      },
+      verified: {
+        type: 'boolean',
+        description: 'Mark the email address as confirmed (only when you know it is theirs)',
+      },
+      'password-env': {
+        type: 'string',
+        description:
+          'Name of the environment variable holding the password (never pass it as a flag)',
+      },
+    },
+    examples: [
+      'node strut auth:user:create --email ada@example.com --role admin --verified',
+      'node strut auth:user:create --email ci@example.com --name "CI bot" --password-env CI_PASSWORD',
+    ],
+    async run(ctx) {
+      const email = str(ctx.flags['email'])
+      if (!email) return usage(ctx, passwordMessage('create_usage'))
+      const name = str(ctx.flags['name']) ?? defaultNameFor(email)
+      const roles = list(ctx.flags['role'])
+      const verified = ctx.flags['verified'] === true
+      const envName = str(ctx.flags['password-env'])
+      let password: string | undefined
+      if (envName !== undefined) {
+        password = process.env[envName]
+        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
+      }
+      const io = password === undefined ? terminal() : undefined
+      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
+        return usage(ctx, passwordMessage('source_missing'))
+      return guarded(ctx, async () => {
+        const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+        try {
+          // Before the prompt: never make someone type a password for an address that is taken.
+          const existing = await idp.engine.findUserAsSystem({ email })
+          if (existing.ok && existing.value)
+            throw new IdentityAdminError(
+              'email_unavailable',
+              passwordMessage('create_taken', { email }),
+            )
+          let secret = password
+          if (secret === undefined && io) {
+            const first = await readHidden(passwordMessage('create_prompt_password', { email }), io)
+            if (first === '') {
+              ctx.out.warn(passwordMessage('prompt_empty'))
+              return { exitCode: 3 }
+            }
+            const again = await readHidden(passwordMessage('prompt_repeat'), io)
+            if (again !== first) {
+              ctx.out.warn(passwordMessage('prompt_mismatch'))
+              return { exitCode: 3 }
+            }
+            secret = first
+          }
+          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const user = await idp.createUser({ email, name, password: secret, roles, verified })
+          ctx.out.success(
+            passwordMessage('create_done', {
+              email: user.email,
+              id: user.id,
+              roles: user.roles.join(', ') || 'none',
+            }),
+          )
+          if (user.emailVerification && !user.verified)
+            ctx.out.warn(passwordMessage('create_unverified', { email: user.email }))
+          if (user.roles.length === 0 && user.availableRoles.length > 0)
+            ctx.out.info(
+              passwordMessage('create_no_role', {
+                email: user.email,
+                roles: user.availableRoles.join(', '),
+              }),
+            )
+          return {
+            data: { id: user.id, email: user.email, roles: user.roles, verified: user.verified },
+          }
+        } finally {
+          await idp.close()
+        }
+      })
+    },
+  }
+}
 
 /**
  * `auth:user:password`: set an existing account's password. Built by a factory so tests can hand
@@ -431,7 +533,10 @@ const tenantCreateCommand: AuthCommand = {
     const slug = str(ctx.flags['slug'])
     const owner = str(ctx.flags['owner'])
     if (!name || !slug || !owner)
-      return usage(ctx, 'Usage: sv tenant:create --name <name> --slug <slug> --owner <email>')
+      return usage(
+        ctx,
+        'Usage: node strut tenant:create --name <name> --slug <slug> --owner <email>',
+      )
     return guarded(ctx, async () => {
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
@@ -458,7 +563,10 @@ const memberAddCommand: AuthCommand = {
     const email = str(ctx.flags['email'])
     const role = str(ctx.flags['role'])
     if (!tenant || !email || !role)
-      return usage(ctx, 'Usage: sv tenant:member:add --tenant <slug> --email <email> --role <role>')
+      return usage(
+        ctx,
+        'Usage: node strut tenant:member:add --tenant <slug> --email <email> --role <role>',
+      )
     return guarded(ctx, async () => {
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
@@ -476,7 +584,7 @@ const memberAddCommand: AuthCommand = {
 const commands: readonly AuthCommand[] = Object.freeze([
   installCommand,
   migrationCommand,
-  userCreateCommand,
+  createUserCreateCommand(),
   createUserPasswordCommand(),
   tenantCreateCommand,
   memberAddCommand,

@@ -115,6 +115,13 @@ export interface AuthConfigInput {
      * keeps them either way.
      */
     readonly keepSecondFactorsOnChange?: boolean
+    /**
+     * Refuse common passwords (decision #142, after #61's NIST rules): the built-in offline list
+     * of the most used passwords and one-character repeats, checked wherever a password is set
+     * (sign-up, reset, change, `node strut auth:user:*`). Default `true`; `false` turns the check
+     * off. A `passwordCheck` passed to `createAuth()` (a breach service) replaces this one.
+     */
+    readonly rejectCommon?: boolean
   }
   readonly sessions?: {
     /** Idle timeout (default 120 minutes, Laravel's session lifetime). */
@@ -212,6 +219,8 @@ export interface AuthConfig {
     readonly max: number
     /** See {@link AuthConfigInput} `passwords.keepSecondFactorsOnChange`. */
     readonly keepSecondFactorsOnChange: boolean
+    /** See {@link AuthConfigInput} `passwords.rejectCommon`. */
+    readonly rejectCommon: boolean
   }
   readonly sessions: {
     readonly idleMs: number
@@ -482,6 +491,9 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
   const keep = input.passwords?.keepSecondFactorsOnChange
   if (keep !== undefined && typeof keep !== 'boolean')
     throw new TypeError('auth config: passwords.keepSecondFactorsOnChange must be true or false')
+  const rejectCommon = input.passwords?.rejectCommon
+  if (rejectCommon !== undefined && typeof rejectCommon !== 'boolean')
+    throw new TypeError('auth config: passwords.rejectCommon must be true or false')
   const recoveryCodes = input.twoFactor?.recoveryCodes ?? 10
   if (!Number.isInteger(recoveryCodes) || recoveryCodes < 8 || recoveryCodes > 10)
     throw new RangeError('auth config: twoFactor.recoveryCodes must be 8, 9 or 10')
@@ -518,6 +530,7 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
       min,
       max,
       keepSecondFactorsOnChange: keep ?? true,
+      rejectCommon: rejectCommon ?? true,
     },
     sessions: {
       idleMs: positive('sessions.idleMinutes', input.sessions?.idleMinutes ?? 120) * MINUTE,

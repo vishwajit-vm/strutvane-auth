@@ -1,6 +1,6 @@
 /**
  * `@strutvane/auth/admin`: manage accounts, tenants and memberships from scripts that run outside
- * the HTTP server (seeders, the `sv auth:*` / `sv tenant:*` commands, one-off maintenance).
+ * the HTTP server (seeders, the `node strut auth:*` / `node strut tenant:*` commands, one-off maintenance).
  *
  * ```ts
  * // database/seeders/demo.seeder.ts
@@ -81,6 +81,21 @@ export interface PasswordSetResult {
   readonly sessionsRevoked: number
   /** Personal access tokens revoked. */
   readonly tokensRevoked: number
+}
+
+/** What {@link IdentityAdmin.createUser} made: never a secret. */
+export interface UserCreateResult {
+  readonly id: string
+  readonly email: string
+  readonly name: string
+  /** The global roles the account holds now (sorted). */
+  readonly roles: readonly string[]
+  /** Whether the address was marked as confirmed. */
+  readonly verified: boolean
+  /** Whether the app has email verification on: an unconfirmed account cannot sign in then. */
+  readonly emailVerification: boolean
+  /** The app's global roles (config/auth.ts), so a caller can say which ones exist. */
+  readonly availableRoles: readonly string[]
 }
 
 /** Password issue codes with a message of their own (anything else reads as `invalid`). */
@@ -180,7 +195,7 @@ export async function loadAuthProject(root: string = process.cwd()): Promise<Aut
 
 /** Options for {@link openIdentityAdmin}. */
 export interface IdentityAdminOptions {
-  /** Project root. Default: the working directory (what `sv` and seeders run in). */
+  /** Project root. Default: the working directory (what `node strut` and seeders run in). */
   readonly root?: string
   /** Allow an in-memory engine (tests only: nothing outlives the process). */
   readonly allowMemory?: boolean
@@ -196,6 +211,26 @@ export interface IdentityAdmin {
     readonly name: string
     readonly password: string
   }): Promise<IdentityUser>
+  /**
+   * Create an account that can sign in straight away when the operator says so
+   * (`node strut auth:user:create`): global `roles` from config/auth.ts and `verified` (the
+   * address counts as confirmed, so email verification does not hold the first sign-in). Unlike
+   * {@link ensureUser} it refuses an email that already has an account (`email_unavailable`), and
+   * the sign-up password rules apply (the common-password check included). Everything is checked
+   * before anything is written. Native engine only when `roles` or `verified` are given.
+   *
+   * @example
+   * ```ts
+   * await idp.createUser({ email: 'ada@acme.test', name: 'Ada', password, roles: ['admin'], verified: true })
+   * ```
+   */
+  createUser(input: {
+    readonly email: string
+    readonly name: string
+    readonly password: string
+    readonly roles?: readonly string[]
+    readonly verified?: boolean
+  }): Promise<UserCreateResult>
   /** The tenant with this slug, created with `ownerEmail`'s account as owner when missing. */
   ensureTenant(input: {
     readonly name: string
@@ -230,6 +265,38 @@ export interface IdentityAdmin {
 const unwrap = <T>(result: IdentityResult<T>, what: string): T => {
   if (!result.ok) throw new IdentityAdminError(result.error.code, what)
   return result.value
+}
+
+/**
+ * An engine refusal of a password (or another field) as an {@link IdentityAdminError} whose
+ * message says how to fix it; anything else is returned unchanged, to be rethrown.
+ */
+function refusedPassword(
+  error: unknown,
+  limits: { readonly min: number; readonly max: number },
+): unknown {
+  if (
+    !(error instanceof AuthError) ||
+    (error.code !== 'weak_password' && error.code !== 'validation_failed')
+  )
+    return error
+  const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
+  const first = issues.find((i) => PASSWORD_ISSUES.has(i.code))?.code
+  const other = issues.find((i) => i.field !== 'password')
+  if (first === undefined && other !== undefined)
+    return new IdentityAdminError(
+      'validation_failed',
+      passwordMessage('field_invalid', { field: other.field }),
+      issues,
+    )
+  return new IdentityAdminError(
+    'validation_failed',
+    passwordMessage((first ?? 'invalid') as PasswordCommandMessage, {
+      min: limits.min,
+      max: limits.max,
+    }),
+    issues,
+  )
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -282,6 +349,71 @@ export async function openIdentityAdmin(
       if (found) return found
       return unwrap(await engine.createUserAsSystem(input), `creating ${input.email}`)
     },
+    async createUser(input) {
+      const native = identity.native
+      const wantsMore = (input.roles?.length ?? 0) > 0 || input.verified === true
+      if (!native) {
+        if (wantsMore) throw new IdentitySetupError(passwordMessage('create_native_only'))
+        const found = unwrap(await engine.findUserAsSystem({ email: input.email }), 'lookup')
+        if (found)
+          throw new IdentityAdminError(
+            'email_unavailable',
+            passwordMessage('create_taken', { email: input.email }),
+          )
+        const user = unwrap(await engine.createUserAsSystem(input), `creating ${input.email}`)
+        return Object.freeze({
+          id: user.id,
+          email: user.email,
+          name: input.name,
+          roles: Object.freeze([]),
+          verified: false,
+          emailVerification: false,
+          availableRoles: Object.freeze([]),
+        })
+      }
+      const config = native.auth.config
+      const unknown = (input.roles ?? []).filter((role) => !config.roles.includes(role))
+      if (unknown.length > 0)
+        throw new IdentityAdminError(
+          'validation_failed',
+          passwordMessage('create_unknown_role', {
+            role: unknown.join(', '),
+            roles: config.roles.join(', ') || '(none)',
+          }),
+          [{ field: 'roles', code: 'invalid' }],
+        )
+      if (await native.auth.system.findUserByEmail(input.email))
+        throw new IdentityAdminError(
+          'email_unavailable',
+          passwordMessage('create_taken', { email: input.email }),
+        )
+      let created: Awaited<ReturnType<typeof native.auth.system.createUser>>
+      try {
+        created = await native.auth.system.createUser({
+          email: input.email,
+          name: input.name,
+          password: input.password,
+          ...(input.roles && input.roles.length > 0 ? { roles: input.roles } : {}),
+          verified: input.verified === true,
+        })
+      } catch (error) {
+        if (error instanceof AuthError && error.code === 'email_taken')
+          throw new IdentityAdminError(
+            'email_unavailable',
+            passwordMessage('create_taken', { email: input.email }),
+          )
+        throw refusedPassword(error, config.passwords)
+      }
+      return Object.freeze({
+        id: created.id,
+        email: created.email,
+        name: created.name,
+        roles: Object.freeze([...(await native.auth.system.rolesOf(created.id))]),
+        verified: created.emailVerifiedAt !== null,
+        emailVerification: config.features.emailVerification,
+        availableRoles: Object.freeze([...config.roles]),
+      })
+    },
     async ensureTenant(input) {
       const found = unwrap(await engine.findTenantAsSystem({ slug: input.slug }), 'lookup')
       if (found) return found
@@ -329,20 +461,7 @@ export async function openIdentityAdmin(
           password: input.password,
         })
       } catch (error) {
-        if (
-          error instanceof AuthError &&
-          (error.code === 'weak_password' || error.code === 'validation_failed')
-        ) {
-          const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
-          const first = issues.find((i) => PASSWORD_ISSUES.has(i.code))?.code ?? 'invalid'
-          const { min, max } = native.auth.config.passwords
-          throw new IdentityAdminError(
-            'validation_failed',
-            passwordMessage(first as PasswordCommandMessage, { min, max }),
-            issues,
-          )
-        }
-        throw error
+        throw refusedPassword(error, native.auth.config.passwords)
       }
       // Deleted between the lookup and the write: the same answer as an unknown email.
       if (outcome.status === 'not-found')
