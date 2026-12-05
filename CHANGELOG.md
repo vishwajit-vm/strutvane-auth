@@ -1,5 +1,21 @@
 # @strutvane/auth
 
+## 0.3.0
+
+### Minor Changes
+
+- Works with `@strutvane/framework` 0.3 (peer and `strutvane.compat` `^0.3.0`). Versions are plain 0.x from now on (0.3.0, 0.3.1, …), no more `-next.N` pre-releases. Upgrading from 0.2: register `config/auth.ts` in `config/index.ts` (`auth: defineConfig(() => authSettings)`), or the boot stops with `auth_config_not_loaded` and that fix.
+
+### Patch Changes
+
+- 8e2f3b5: Auth follows the app's API prefix and no longer adds `/v1` on its own: with no `version` in `config/api.ts` the endpoints are under `/api/auth/*`, like Laravel and the framework's routing default (`withRouting` `apiPrefix ?? '/api'`). An app that versions its API keeps `/api/v1/auth/*` by saying so (`prefix: '/api/v1'` or `version: 'v1'`). Before, `config/api.ts` `{ prefix: '/api' }` (or no file at all) put auth at `/api/v1/auth` while the app's API was at `/api`, so the UI's sign-in got 404s.
+- App wiring and API tokens:
+  
+  - The provider stops the boot with `auth_config_not_loaded` (and the fix) when the app has a `config/auth.ts` that `config/index.ts` never registered, instead of running with the package defaults. Teams are read like the framework's ORM reads them (the config tree's `tenancy`, else `config/tenancy.ts`), so the two always agree.
+  - Personal access tokens (`Authorization: Bearer svp_…`) now authenticate every route, not only `{api}/auth/api/me`. A bearer request never falls back to the session cookie. The token's abilities ride on the actor (`attrs.tokenAbilities`) as a ceiling that `PermissionProviderToken` applies on top of policies and roles. A token limited to some abilities is refused on app routes with 403 `insufficient_token_ability` until the framework's policy gate can apply abilities; tokens with every ability (`*`, the default) act as their user.
+  - Rate limits count their keys in order and stop at the first refusal: an attempt the per-IP limit already refused no longer counts against the per-account limit.
+- ee11a67: The email-verification confirm page (`GET {api}/auth/email/verify/:id/:hash`) now posts back under the auth API prefix. The app provider serves the engine with its base stripped, so the page's form action was `/email/verify/...`, outside the auth API, and verification failed (found on a fresh app, 2026-12-02). `createAuthHandler` takes a new `mountPath` option (default `''`), which the provider sets to `{api}/auth`.
+
 ## 0.2.0-next.5
 
 ### Patch Changes

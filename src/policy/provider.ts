@@ -14,6 +14,11 @@
  * decided by the role map alone; its schema (needed for `own` grants and the in-tenant wildcard
  * bound) comes from `options.schemas`, and is otherwise unknown, so those fail closed.
  *
+ * A personal access token's actor (`attrs.tokenAbilities`, see token-abilities.ts) is held to its
+ * abilities as a CEILING on top of everything above: an action is allowed only when the rules
+ * allow it AND one of those patterns covers it (`*`, `invoice.*`, `invoice.view`). An empty list
+ * allows nothing. Other actors (browser sessions) are decided by the rules alone.
+ *
  * @module
  */
 import type {
@@ -24,7 +29,9 @@ import type {
   QueryFilter,
   ResourceRef,
 } from '@strutvane/framework/contracts'
+import { abilityGranted } from '../engine/services/tokens.ts'
 import { PolicyDefinitionError } from '../errors.ts'
+import { tokenAbilitiesOf } from '../token-abilities.ts'
 import { FALSE } from './filter.ts'
 import { definePolicy, type Explanation, type ExtraGrant, type Policy } from './policy.ts'
 import { compileRoleMap, type RoleLayer, type RoleMapConfig } from './roles.ts'
@@ -119,6 +126,10 @@ export function createPermissionProvider(
     const [, type = '', name = ''] = match
     if (resourceType !== undefined && resourceType !== type)
       return { reason: 'default-deny:resource-mismatch' }
+    // A token's abilities bound what its rules may allow (Sanctum: policy AND tokenCan).
+    const abilities = tokenAbilitiesOf(actor)
+    if (abilities !== undefined && !abilityGranted(abilities, action))
+      return { reason: 'default-deny:token-ability' }
     const policy = byResource.get(type)
     const grants = layer.grantsFor(actor, type, name, policy?.schema ?? schemas.get(type))
     if (policy) return { policy, name, grants }

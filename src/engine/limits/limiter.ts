@@ -6,7 +6,11 @@
  * This uses the standard sliding-window counter: the previous window's count, weighted by how much
  * of it still overlaps, plus the current window's count. Two counters per key, O(1).
  *
- * Every attempt counts, including refused ones, so hammering a limited key keeps it limited.
+ * Every attempt counts on the keys it reaches, including refused ones, so hammering a limited key
+ * keeps it limited. Keys are counted IN ORDER and counting stops at the first key that refuses:
+ * callers list the caller's own key first (the client IP), then the shared one (the account). An
+ * attempt the IP limit already refused never reaches the account's counter, so a client that is
+ * itself limited cannot keep pushing someone else's account into its limit.
  *
  * @module
  */
@@ -18,7 +22,8 @@ import type { CounterStore } from '../ports/counter-store.ts'
 export type LimitCheck = readonly [key: string, rule: RateRule]
 
 /**
- * Counts hits on several keys at once; the worst key decides.
+ * Counts hits on several keys, in order; the first key over its limit decides, and the keys after
+ * it are not counted for this attempt.
  *
  * @example
  * ```ts
@@ -27,7 +32,10 @@ export type LimitCheck = readonly [key: string, rule: RateRule]
  * ```
  */
 export interface Limiter {
-  /** Count one hit on every key; resolve the seconds to wait if any key is over its limit. */
+  /**
+   * Count one hit on each key in order, stopping at the first key that is over its limit; resolve
+   * the seconds to wait for that key, or `undefined` when every key allowed the attempt.
+   */
   hit(checks: readonly LimitCheck[]): Promise<number | undefined>
 }
 
@@ -55,12 +63,12 @@ export function createLimiter(counters: CounterStore, clock: Clock): Limiter {
   }
   return {
     async hit(checks) {
-      let worst: number | undefined
       for (const check of checks) {
         const retry = await one(check)
-        if (retry !== undefined) worst = Math.max(worst ?? 0, retry)
+        // Stop here: a refused attempt must not count against the keys after this one.
+        if (retry !== undefined) return retry
       }
-      return worst
+      return undefined
     },
   }
 }

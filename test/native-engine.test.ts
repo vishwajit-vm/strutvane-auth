@@ -246,6 +246,35 @@ describe('native engine specifics', () => {
     expect((await store_.hit('a', 10_000)).count).toBe(1)
   })
 
+  it('checkRateLimits stops at the first refusing key: a refused attempt never reaches the next one', async () => {
+    const store_ = memoryRateLimitStore({ now: () => 0 })
+    const ip = { windowSeconds: 60, max: 2 }
+    const account = { windowSeconds: 60, max: 3 }
+    for (let i = 0; i < 2; i++)
+      expect(
+        await checkRateLimits(store_, [
+          ['ip:a', ip],
+          ['acct:v', account],
+        ]),
+      ).toEqual({ limited: false })
+    for (let i = 0; i < 10; i++)
+      expect(
+        (
+          await checkRateLimits(store_, [
+            ['ip:a', ip],
+            ['acct:v', account],
+          ])
+        ).limited,
+      ).toBe(true)
+    // The account was charged twice, so its owner (another address) still gets through.
+    expect(
+      await checkRateLimits(store_, [
+        ['ip:b', ip],
+        ['acct:v', account],
+      ]),
+    ).toEqual({ limited: false })
+  })
+
   it('a proxy chain resolves the real client for rate limiting', async () => {
     const engine = createNativeEngine({
       config: { features: { registration: true, teams: true } },

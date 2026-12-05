@@ -48,6 +48,12 @@ export interface TokenAuthentication {
   readonly token: TokenView
   /** Does the token carry `ability`? (The policy must ALSO allow it.) */
   can(ability: string): boolean
+  /**
+   * The patterns this token may use NOW: its own abilities narrowed by the app's current allowed
+   * patterns ({@link intersectAbilities}). `can(x)` is exactly `abilityGranted(effective, x)`. The
+   * provider puts this list on the actor (`Actor.permissions`) as the token's ceiling.
+   */
+  readonly effective: readonly string[]
 }
 
 /** Personal access token operations (feature `tokens`). */
@@ -91,6 +97,26 @@ export function abilityGranted(abilities: readonly string[], ability: string): b
   return abilities.some(
     (a) => a === '*' || a === ability || (a.endsWith('.*') && ability.startsWith(a.slice(0, -1))),
   )
+}
+
+/**
+ * The patterns two ability lists both grant, as one list: `abilityGranted(result, x)` is true
+ * exactly when `abilityGranted(a, x) && abilityGranted(b, x)`. For each pair the narrower pattern
+ * wins (`*` with `post.*` is `post.*`; `post.*` with `post.view` is `post.view`); unrelated
+ * patterns (`post.view` with `user.*`) give nothing.
+ *
+ * @example
+ * intersectAbilities(['*'], ['post.*', 'user.view']) // ['post.*', 'user.view']
+ * intersectAbilities(['post.view'], ['user.*'])       // []
+ */
+export function intersectAbilities(a: readonly string[], b: readonly string[]): string[] {
+  const out = new Set<string>()
+  for (const x of a)
+    for (const y of b) {
+      if (abilityGranted([x], y)) out.add(y)
+      else if (abilityGranted([y], x)) out.add(x)
+    }
+  return [...out]
 }
 
 const view = (t: TokenRecord): TokenView => ({
@@ -211,7 +237,8 @@ export function tokenService(deps: AuthDeps): TokenService {
       // narrows tokens issued before it, instead of grandfathering them.
       const can = (ability: string): boolean =>
         abilityGranted(record.abilities, ability) && abilityGranted(tokens.abilities, ability)
-      return Object.freeze({ user, token, can })
+      const effective = Object.freeze(intersectAbilities(record.abilities, tokens.abilities))
+      return Object.freeze({ user, token, can, effective })
     },
   }
 }

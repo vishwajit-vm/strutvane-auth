@@ -39,6 +39,7 @@ export const AUTH_ERRORS: readonly ErrorDefinition[] = Object.freeze(
       ['tenant_required', 400, 'No tenant could be determined for this request'],
       ['malformed_request', 400, 'Malformed request'],
       ['unsupported_media_type', 415, 'Unsupported media type'],
+      ['insufficient_token_ability', 403, 'This API token cannot be used for this request'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/auth' }),

@@ -1,3 +1,61 @@
+# fix/vapt-config-auth: @strutvane/auth 0.3.0 (2026-12-05)
+
+On top of `fix/api-prefix-laravel` (PR #12, included). Version **0.3.0**: changesets left pre mode
+(decision #137, plain 0.x); peer, dev and `strutvane.compat` on framework `^0.3.0` / `0.3.0`
+(published 2026-12-05).
+
+- **Config loading** (`src/app-config.ts`): the provider stops the boot with
+  `auth_config_not_loaded` (and the fix) when `config/auth.ts` exists but `app.settings.auth` is
+  undefined; tenancy is read like the framework's ORM reads it (config tree, else
+  `config/tenancy.ts`). Upgrade note in the changeset.
+- **Personal access tokens on every route** (`src/identity/native.ts`, `src/token-abilities.ts`,
+  `src/policy/provider.ts`): `Authorization: Bearer svp_…` authenticates as the token's user and
+  never falls back to the cookie; abilities ride in `attrs.tokenAbilities` as a ceiling; tokens
+  narrowed to some abilities get 403 `insufficient_token_ability` on app routes until the
+  framework gate reads abilities.
+- **Rate limits count in order** (`src/engine/limits/limiter.ts`, `src/identity/rate-limit.ts`):
+  the first refusing key stops the count, so the per-IP refusal never reaches the per-account key.
+- Mail: auth itself is unchanged; the skeleton now binds `AuthMailerToken`
+  (`app/providers/auth-mail.provider.ts`).
+- Tests: `test/app-config.test.ts`, `test/token-actor.test.ts`, `test/engine/limit-order.test.ts`,
+  additions in `primitives`, `native-engine`, `packaging` (0.3 ranges). With `src/` swapped back to
+  ee11a67, 15 of the 86 tests in the five touched suites failed (every new one).
+- Gate 2026-12-05 (Windows, Node 24, framework 0.3.0 from npm): `npm ci`, then `npm run ci` 3×:
+  **1080 passed** each run, coverage 95.31 / 90.59 / 96.07 / 96.70, build OK;
+  `npm run test:integration` **81/81**. The installer's real-package e2e
+  (create-strutvane `test/auth-features.e2e.test.ts`) passed on this branch's 0.3.0 tarball.
+- Left: merge after framework 0.3.0 (done); merging stages auth 0.3.0. The designs need 0.3.0
+  releases (peer `@strutvane/ui ^0.3.0`) before UI apps install on the 0.3 train.
+
+# fix/api-prefix-laravel: auth follows the app's API prefix, `/api/auth` by default (2026-12-02)
+
+Decision of the lead (2026-12-02): generated apps serve their API under `/api`, exactly like
+Laravel (tracking issue vishwajit-vm/strutvane-skeleton#5).
+
+- Found: auth did not hard-code `/api/v1`, but `apiBase()` (`src/provider.ts`) appended `v1`
+  whenever `config/api.ts` named no `version` (and the prefix had none), so an app on `/api`
+  (or with no `config/api.ts`) got auth at `/api/v1/auth`: the UI's sign-in got 404s.
+- Fix: `version` defaults to none. `apiBase(undefined)` and `{ prefix: '/api' }` → `/api`;
+  `{ prefix: '/api/v1' }` and `{ prefix: '/api', version: 'v1' }` → `/api/v1`.
+- Tests: `test/app-provider.test.ts` now boots with NO `config/api.ts` (paths `/api/auth/*`), plus
+  a test that auth answers at `/api/auth` by default and at `/api/v1/auth` only when configured
+  (and never at the other one). `test/provider-v2.test.ts` AUTH-6 (no `config/api.ts`) moved to
+  `/api/auth`. Other suites keep an explicit `version: 'v1'` config and still pass.
+- README "URLs" and "Routes" say `/api/auth` by default. Changeset `api-prefix-laravel.md`
+  (patch; pre mode untouched).
+- **Also (coordinator, from a VAPT run on a fresh app):** the email-verification confirm page
+  posted WITHOUT the auth prefix. The provider strips `{api}/auth` before calling the engine
+  (`engineRoutes`), and `verifyPage()` built the form action from that stripped path
+  (`/email/verify/...`). Fix: `createAuthHandler({ mountPath })`, set by the provider to `base`;
+  the page's action is `${mountPath}${path}${query}`. Test in `app-provider.test.ts` ("VAPT
+  2026-12-02"), for `/api/auth` and `/api/v1/auth`; checked that it FAILS on the old code
+  (received `/email/verify/u1/h1?...`). Changeset `verify-page-mount-path.md`. The UI's own
+  verify screen already posts to `{auth}/email/verify/...` (ui `account-client.test.ts`).
+- Gate before the VAPT item: green, 56 files, 1055 tests, coverage 95.3/90.47/96.04/96.71.
+  Gate after it: green, 56 files, 1056 tests, coverage 95.3/90.47/96.04/96.71.
+- Next: merge, release in the next auth version. Generated apps don't wait for it: the installer
+  writes `config/api.ts` `version: ''`, which published auth 0.2.0-next.3..5 also honours.
+
 # NEXT: `feat/user-password-command` (@strutvane/auth 0.2.0-next.5)
 
 Branch progress for the next session (HANDOFF §2 rule 5). Status of the whole ecosystem is in the hub's `STATE.md`. Worktree: `C:\personal_projects\strutvane\packages\_work\auth-pw` (branch `feat/user-password-command`, made from `origin/main` d8447f7 = 0.2.0-next.4).
