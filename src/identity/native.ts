@@ -45,6 +45,7 @@ import { memoryAuthStore, memoryCounterStore } from '../engine/store/memory.ts'
 import { isUserId } from '../engine/tokens/formats.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
+import { TOKEN_ABILITIES_ATTR } from '../token-abilities.ts'
 import {
   type ActorAttributes,
   type Authentication,
@@ -151,6 +152,8 @@ export interface MemberInvitation {
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OWNER_ROLE = TEAM_OWNER_ROLE
+/** `Authorization: Bearer …` (the scheme is case-insensitive, RFC 6750). */
+const BEARER = /^\s*bearer(\s|$)/i
 
 /** Engine error → contract code. Anything not listed is unexpected (`internal_error`). */
 const CODE_MAP: Partial<Record<AuthErrorCode, IdentityErrorCode>> = {
@@ -394,6 +397,38 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     }
   }
 
+  /**
+   * The actor of a personal access token (`Authorization: Bearer svp_…`): the token's user with
+   * their platform roles, acting outside any team, with the token's effective abilities in
+   * `attrs.tokenAbilities` (see token-abilities.ts). That list is a CEILING, never a grant: auth's
+   * PermissionProvider allows an action only when the policy or role map allows it AND an ability
+   * covers it (Sanctum's `policy AND tokenCan`). `null` for a missing, malformed, expired or
+   * revoked token.
+   */
+  const tokenActor = async (authorization: string): Promise<Actor | null> => {
+    const token = await auth.tokens.authenticate(authorization)
+    if (!token) return null
+    const roles = await globalRolesFor({
+      id: token.user.id,
+      email: token.user.email,
+      roles: await auth.system.rolesOf(token.user.id),
+    })
+    const extra = options.actorAttributes
+      ? await options.actorAttributes({ userId: token.user.id, tenantId: undefined })
+      : {}
+    return Object.freeze({
+      id: token.user.id,
+      type: 'user' as const,
+      // Set last, so an app's actorAttributes can never replace the token's ceiling.
+      attrs: Object.freeze({
+        ...extra,
+        emailVerified: token.user.emailVerifiedAt !== null,
+        [TOKEN_ABILITIES_ATTR]: Object.freeze([...token.effective]),
+      }),
+      roles: Object.freeze([...roles]),
+    })
+  }
+
   const signedInActor = async (req: AuthRequest): Promise<{ readonly actor: Actor }> => {
     const actor = await actorFor(req)
     if (!actor) throw new AuthError('unauthenticated')
@@ -409,6 +444,18 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     ownerRole: OWNER_ROLE,
 
     async authenticate(request): Promise<Authentication> {
+      // A bearer request is a token request ONLY: it never falls back to the session cookie and
+      // never touches cookies, so a junk or revoked token next to a stolen cookie gets nobody
+      // (the framework's own session lookup follows the same rule).
+      const authorization = request.headers.get('authorization')
+      if (authorization !== null && BEARER.test(authorization)) {
+        try {
+          return { actor: await tokenActor(authorization), headers: new Headers() }
+        } catch (error) {
+          report('authenticate', error)
+          return { actor: null, headers: new Headers() }
+        }
+      }
       const ctx = context(request)
       try {
         return { actor: await actorFor(ctx.req), headers: ctx.headers() }

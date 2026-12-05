@@ -1,3 +1,32 @@
+# fix/vapt-config-auth: @strutvane/auth 0.3.0 (2026-12-05)
+
+On top of `fix/api-prefix-laravel` (PR #12, included). Version **0.3.0**: changesets left pre mode
+(decision #137, plain 0.x); peer, dev and `strutvane.compat` on framework `^0.3.0` / `0.3.0`
+(published 2026-12-05).
+
+- **Config loading** (`src/app-config.ts`): the provider stops the boot with
+  `auth_config_not_loaded` (and the fix) when `config/auth.ts` exists but `app.settings.auth` is
+  undefined; tenancy is read like the framework's ORM reads it (config tree, else
+  `config/tenancy.ts`). Upgrade note in the changeset.
+- **Personal access tokens on every route** (`src/identity/native.ts`, `src/token-abilities.ts`,
+  `src/policy/provider.ts`): `Authorization: Bearer svp_…` authenticates as the token's user and
+  never falls back to the cookie; abilities ride in `attrs.tokenAbilities` as a ceiling; tokens
+  narrowed to some abilities get 403 `insufficient_token_ability` on app routes until the
+  framework gate reads abilities.
+- **Rate limits count in order** (`src/engine/limits/limiter.ts`, `src/identity/rate-limit.ts`):
+  the first refusing key stops the count, so the per-IP refusal never reaches the per-account key.
+- Mail: auth itself is unchanged; the skeleton now binds `AuthMailerToken`
+  (`app/providers/auth-mail.provider.ts`).
+- Tests: `test/app-config.test.ts`, `test/token-actor.test.ts`, `test/engine/limit-order.test.ts`,
+  additions in `primitives`, `native-engine`, `packaging` (0.3 ranges). With `src/` swapped back to
+  ee11a67, 15 of the 86 tests in the five touched suites failed (every new one).
+- Gate 2026-12-05 (Windows, Node 24, framework 0.3.0 from npm): `npm ci`, then `npm run ci` 3×:
+  **1080 passed** each run, coverage 95.31 / 90.59 / 96.07 / 96.70, build OK;
+  `npm run test:integration` **81/81**. The installer's real-package e2e
+  (create-strutvane `test/auth-features.e2e.test.ts`) passed on this branch's 0.3.0 tarball.
+- Left: merge after framework 0.3.0 (done); merging stages auth 0.3.0. The designs need 0.3.0
+  releases (peer `@strutvane/ui ^0.3.0`) before UI apps install on the 0.3 train.
+
 # fix/api-prefix-laravel: auth follows the app's API prefix, `/api/auth` by default (2026-12-02)
 
 Decision of the lead (2026-12-02): generated apps serve their API under `/api`, exactly like

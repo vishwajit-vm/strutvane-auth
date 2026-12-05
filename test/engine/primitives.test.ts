@@ -314,20 +314,26 @@ describe('rate limiting', () => {
     clock.advance(60_000)
     expect(await limiter.hit([['k', rule]])).toBeUndefined()
   })
-  it('the worst key decides and every key is counted', async () => {
+  it('keys are counted in order; the first key over its limit decides and stops the count', async () => {
     const clock = manualClock(START)
-    const limiter = createLimiter(memoryCounterStore(clock), clock)
-    for (let i = 0; i < 3; i++)
-      await limiter.hit([
-        ['a', { max: 3, windowSeconds: 60 }],
-        ['b', { max: 100, windowSeconds: 60 }],
-      ])
+    const counters = memoryCounterStore(clock)
+    const limiter = createLimiter(counters, clock)
+    const checks = [
+      ['a', { max: 3, windowSeconds: 60 }],
+      ['b', { max: 5, windowSeconds: 60 }],
+    ] as const
+    for (let i = 0; i < 3; i++) expect(await limiter.hit(checks)).toBeUndefined()
+    // `a` is over now: these attempts are refused and must never reach `b`.
+    for (let i = 0; i < 20; i++) expect(await limiter.hit(checks)).toBeGreaterThan(0)
+    // `b` was counted 3 times only, so another caller with its own first key still gets through.
     expect(
       await limiter.hit([
-        ['a', { max: 3, windowSeconds: 60 }],
-        ['b', { max: 100, windowSeconds: 60 }],
+        ['c', { max: 3, windowSeconds: 60 }],
+        ['b', { max: 5, windowSeconds: 60 }],
       ]),
-    ).toBeGreaterThan(0)
+    ).toBeUndefined()
+    // ...and a later key over its limit still refuses (the account limit is not weakened).
+    expect(await limiter.hit([['b', { max: 3, windowSeconds: 60 }]])).toBeGreaterThan(0)
   })
   it('lockout backs off exponentially and resets on success', async () => {
     const clock = manualClock(START)

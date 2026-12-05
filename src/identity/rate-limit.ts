@@ -107,17 +107,22 @@ export type RateLimitResult =
   | { readonly limited: false }
   | { readonly limited: true; readonly retryAfterSeconds: number }
 
-/** A check against several (key, rule) pairs; every key is counted, the worst one decides. */
+/**
+ * A check against several (key, rule) pairs, counted IN ORDER: the first key over its limit
+ * decides, and the keys after it are not counted for this attempt. Callers list the client's own
+ * key (its IP) before the shared one (the account), so a client the IP limit already refused can't
+ * keep pushing someone else's account into its limit.
+ */
 export async function checkRateLimits(
   store: RateLimitStore,
   checks: readonly (readonly [key: string, rule: RateLimitRule])[],
 ): Promise<RateLimitResult> {
-  let retry = 0
   for (const [key, rule] of checks) {
     const { count, resetInMs } = await store.hit(key, rule.windowSeconds * 1000)
-    if (count > rule.max) retry = Math.max(retry, Math.max(1, Math.ceil(resetInMs / 1000)))
+    if (count > rule.max)
+      return { limited: true, retryAfterSeconds: Math.max(1, Math.ceil(resetInMs / 1000)) }
   }
-  return retry > 0 ? { limited: true, retryAfterSeconds: retry } : { limited: false }
+  return { limited: false }
 }
 
 /** Normalise an email for lookups and limits: trimmed, lower-cased. */

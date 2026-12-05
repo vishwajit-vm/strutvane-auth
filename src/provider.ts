@@ -67,6 +67,7 @@ import {
   StrutvaneError,
   UnauthenticatedError,
 } from '@strutvane/framework/core'
+import { assertAuthConfigLoaded, projectRoot, tenancySettings } from './app-config.ts'
 import type { AuthConfig } from './config.ts'
 import { createAuthHandler } from './engine/http/routes.ts'
 import type { AuthMailer } from './engine/ports/mailer.ts'
@@ -88,6 +89,7 @@ import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
 import { headerResolver, sessionResolver } from './tenancy/resolver.ts'
+import { tokenAbilitiesOf } from './token-abilities.ts'
 import { AuthMailerToken } from './tokens.ts'
 import { registerUserDeletion } from './user-deletion.ts'
 
@@ -360,8 +362,16 @@ export function createAuthProvider(): Provider {
       }
       const root = section<{ root?: string }>(app, 'app')?.root ?? process.cwd()
       const appUrl = section<{ url?: string }>(app, 'app')?.url ?? 'http://localhost:3000'
-      const cfg = section<AppAuthConfig>(app, 'auth') ?? {}
-      const tenancy = section<AppTenancyConfig>(app, 'tenancy')
+      const loadedAuth = section<AppAuthConfig>(app, 'auth')
+      // A config/auth.ts the app never registered stops the boot (fail closed) instead
+      // of running with the package defaults.
+      const appRoot = projectRoot(app, root)
+      assertAuthConfigLoaded(loadedAuth, appRoot)
+      const cfg = loadedAuth ?? {}
+      // The framework's rule (config tree, else config/tenancy.ts), so auth and the ORM agree.
+      const tenancy = (await tenancySettings(section(app, 'tenancy'), appRoot)) as
+        | AppTenancyConfig
+        | undefined
       const logger = app.make(LoggerToken)
       // The role map is compiled (and validated) before the policies load, so a typo in
       // config/auth.ts fails the boot with a clear message.
@@ -645,6 +655,18 @@ export function createAuthProvider(): Provider {
             ...tenancyOptions,
           })
           if (!outcome.ok) return answer(outcome.response)
+          // A token limited to some abilities (`invoice.view`) is refused on the app's own routes:
+          // their authorization (the framework's policy gate, ResourceController) knows nothing
+          // of token abilities yet, so it could not hold the token to them. Refusing is the
+          // fail-closed answer; a token with every ability (`*`) acts as its user.
+          const abilities = tokenAbilitiesOf(outcome.state.actor)
+          if (abilities !== undefined && !abilities.includes('*'))
+            return answer(
+              problemResponse(
+                new StrutvaneError('insufficient_token_ability', { status: 403 }),
+                outcome.state.headers,
+              ),
+            )
           return {
             ...p,
             actor: outcome.state.actor,
