@@ -158,6 +158,10 @@ export default {
     teams: false,
     impersonation: false,
   },
+  passwords: {
+    // Refuse the most common passwords (decision #142). false turns the check off.
+    rejectCommon: true,
+  },
 }
 `
 

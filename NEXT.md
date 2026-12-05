@@ -1,3 +1,24 @@
+# fix/0.3.x-acceptance: @strutvane/auth 0.3.1 (2026-12-06)
+
+From the 0.3 acceptance run (hub `packages/_work/_acceptance/ACCEPTANCE-2026-12-05-0.3.md`).
+
+- **G-12 / F-26 `auth:user:create`** (`src/commands.ts` `createUserCreateCommand`, `src/admin.ts`
+  `IdentityAdmin.createUser`): `--role <role>` (repeatable; unknown roles refused before any write,
+  exit 3), `--verified`, `--name` optional (defaults to the part before the @), a hidden prompt
+  (asked twice) when `--password-env` is not given, a taken email refused before the prompt
+  (exit 4); notes after creation when the account is unverified or has no role. Usage text says
+  `node strut`, never `sv` (the tenant commands too).
+- **Decision #142** (`src/engine/config.ts`, `src/engine/auth.ts`, `src/install.ts`):
+  `passwords.rejectCommon` (default `true`) runs `commonPasswordCheck` wherever a password is set
+  unless the app passes its own `passwordCheck`; `false` turns it off; a non-boolean stops the boot.
+  `TEST_PASSWORD` (`src/testing/helpers.ts`) changed: the old one is on the common list.
+- Tests: `test/user-create-command.test.ts` (11), `test/engine/common-passwords.test.ts` (5). With
+  `src/` back at 346b1d2, 14 of the 16 failed.
+- Gate 2026-12-06 (Windows, Node 24, framework 0.3.0 from npm): `npm ci`, `npm run ci` 3x:
+  **1096 passed** each run, coverage 95.15 / 90.49 / 96.1 / 96.54, build OK.
+- Version: patch (0.3.1), not minor: the additions are optional, and apps depend on `^0.3.0`,
+  which would never take a 0.4.0.
+
 # fix/vapt-config-auth: @strutvane/auth 0.3.0 (2026-12-05)
 
 On top of `fix/api-prefix-laravel` (PR #12, included). Version **0.3.0**: changesets left pre mode

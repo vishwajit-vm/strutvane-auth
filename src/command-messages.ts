@@ -1,5 +1,6 @@
 /**
- * The English catalog for `node strut auth:user:password` and the admin API's password setter.
+ * The English catalog for `node strut auth:user:password`, `node strut auth:user:create` and the
+ * admin API's password setter and account creation.
  *
  * Why a catalog: messages are looked up by a stable key and filled with named values, never
  * written inline (RFC-0003), so a later translation or the framework's catalogs can replace the
@@ -29,6 +30,15 @@ export type PasswordCommandMessage =
   | 'invalid'
   | 'native_only'
   | 'done'
+  | 'field_invalid'
+  | 'create_usage'
+  | 'create_prompt_password'
+  | 'create_taken'
+  | 'create_unknown_role'
+  | 'create_native_only'
+  | 'create_done'
+  | 'create_unverified'
+  | 'create_no_role'
 
 /** Every message of the password commands, keyed by a stable, lowercase snake_case code. */
 export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, string>> =
@@ -44,7 +54,7 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     prompt_mismatch: 'The two passwords do not match. Nothing was changed; run the command again.',
     prompt_aborted: 'Cancelled. Nothing was changed.',
     not_found:
-      'No account has the email {email}. Nothing was changed. Create one with: node strut auth:user:create --email {email} --name <name> --password-env <VAR>',
+      'No account has the email {email}. Nothing was changed. Create one with: node strut auth:user:create --email {email}',
     required: 'A password is required. Nothing was changed.',
     too_short: 'The password must be at least {min} characters. Nothing was changed.',
     too_long: 'The password must be at most {max} characters. Nothing was changed.',
@@ -54,6 +64,21 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     invalid: 'The password was refused by the password rules. Nothing was changed.',
     native_only:
       'Setting a password from the command line needs the native identity engine. With the deprecated Better Auth identity (identity: "better-auth" in config/auth.ts), use its password reset instead.',
+    field_invalid: 'The {field} is not valid. Nothing was changed.',
+    create_usage:
+      'Usage: node strut auth:user:create --email <email> [--name <name>] [--role <role>] [--verified] [--password-env <VAR>]. Without --password-env you are asked for the password in the terminal; --name defaults to the part of the email before the @.',
+    create_prompt_password: 'Password for the new account {email}: ',
+    create_taken:
+      '{email} already has an account. Nothing was changed. To set its password: node strut auth:user:password {email}',
+    create_unknown_role:
+      'Unknown role: {role}. The roles of this app (config/auth.ts) are: {roles}. Nothing was changed.',
+    create_native_only:
+      'Giving a role or marking the email as confirmed from the command line needs the native identity engine. With the deprecated Better Auth identity (identity: "better-auth" in config/auth.ts), leave out --role and --verified.',
+    create_done: 'Created {email} ({id}). Roles: {roles}.',
+    create_unverified:
+      'Email verification is on, so {email} must confirm the address before signing in. Pass --verified to mark it confirmed now (only when you know the address is theirs).',
+    create_no_role:
+      'No role given, so {email} can sign in but every action is denied until a policy or a role allows it. Give one with --role (this app has: {roles}).',
     done: 'Password set for {email}. Signed out {sessions} session(s) and revoked {tokens} personal access token(s). Sign in with the new password.',
   })
 

@@ -71,7 +71,7 @@ export function testEmail(label: string): string {
   return `${label}-${randomBytes(5).toString('hex')}@example.com`
 }
 
-export const TEST_PASSWORD = 'correct horse battery staple'
+export const TEST_PASSWORD = 'an uncommon test passphrase 8' // trufflehog:ignore
 export const TEST_NEW_PASSWORD = 'an even longer new passphrase'
 
 /** Parse one `Set-Cookie` header into its name and lower-cased attributes. */

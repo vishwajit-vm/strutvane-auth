@@ -18,7 +18,7 @@ import { createKeyRing } from './crypto/keys.ts'
 import { createLimiter } from './limits/limiter.ts'
 import { createLockout } from './limits/lockout.ts'
 import { createScryptHasher, type PasswordHasher } from './password/hasher.ts'
-import type { PasswordCheck } from './password/rules.ts'
+import { commonPasswordCheck, type PasswordCheck } from './password/rules.ts'
 import { type Clock, systemClock } from './ports/clock.ts'
 import type { AuthRequest } from './ports/cookies.ts'
 import type { CounterStore } from './ports/counter-store.ts'
@@ -50,7 +50,10 @@ export interface AuthPorts {
   readonly clock?: Clock
   readonly logger?: AuthLogger
   readonly hasher?: PasswordHasher
-  /** Optional breached/common-password check (`commonPasswordCheck`, `rangeBreachCheck`). */
+  /**
+   * Breached/common-password check (`rangeBreachCheck`, your own). Default: the built-in
+   * `commonPasswordCheck` while `config.passwords.rejectCommon` is on (the default, #142).
+   */
   readonly passwordCheck?: PasswordCheck
   /** Refuse passwords when the check cannot run (default: allow, with a warning). */
   readonly passwordCheckOnUnknown?: 'open' | 'closed'
@@ -134,7 +137,11 @@ export function createAuth(ports: AuthPorts): Auth {
     events: ports.events,
     logger: ports.logger,
     hasher: ports.hasher ?? createScryptHasher(),
-    passwordCheck: ports.passwordCheck,
+    // Decision #142: common passwords are refused unless the app turned it off; an app's own
+    // check (a breach service) replaces the built-in list.
+    passwordCheck:
+      ports.passwordCheck ??
+      (ports.config.passwords.rejectCommon ? commonPasswordCheck : undefined),
     passwordCheckOnUnknown: ports.passwordCheckOnUnknown ?? 'open',
     limiter: createLimiter(ports.counters, clock),
     lockout: createLockout(ports.counters, clock, ports.config.lockout),
