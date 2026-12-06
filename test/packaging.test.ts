@@ -50,14 +50,15 @@ describe('packaging: one kernel', () => {
   it('peer-depends on the merged framework and never bundles or pins its own copy', () => {
     expect(pkg.dependencies?.[FRAMEWORK]).toBeUndefined()
     const range = pkg.peerDependencies?.[FRAMEWORK]
-    // CONSISTENCY #128/#137: the 0.3 core train, plain 0.x (0.2 brought lowercase error codes #123
-    // and the `field` member on validation issues #69, which this package relies on).
-    expect(range).toBe('^0.3.0')
+    // CONSISTENCY #128/#137: the 0.4 core train, plain 0.x (0.2 brought lowercase error codes #123
+    // and the `field` member on validation issues #69, which this package relies on). 0.4 is a new
+    // line: its CLI refuses an add-on whose compat range doesn't accept 0.4 (exit 7).
+    expect(range).toBe('^0.4.0')
     // The dev copy we test against is the framework new apps get (npm `latest`), so tests see
     // what apps run (the 2026-11-30 skeleton regression passed here on an older copy); the compat
     // range matches the peer.
-    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.3.0')
-    expect(pkg.strutvane?.compat).toBe('^0.3.0')
+    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.4.0')
+    expect(pkg.strutvane?.compat).toBe('^0.4.0')
   })
 
   it('depends on no other product package', () => {
