@@ -1,3 +1,16 @@
+# feat/framework-0.4: @strutvane/auth for the 0.4 core train (2026-12-06)
+
+- Peer, dev dependency and `strutvane.compat`: `^0.4.0` / `0.4.0` / `^0.4.0`
+  (`test/packaging.test.ts`). Changeset `framework-0-4.md` (minor, 0.4.0). README and CLAUDE.md
+  say 0.4.
+- Gate against a local `npm pack` of framework 0.4.0 (framework main 44a8ed5, content e9129fa),
+  installed with `--no-save`, `STRUTVANE_TEST_DOCKER=off`: nothing in auth broke. Its tables are
+  all `internal` and it uses no ORM relations or includes, so the allow-list, the include cap and
+  the pivot-write rule don't reach it. `test:integration` (Docker) was not run locally.
+- `package-lock.json` still locks framework 0.3.0: 0.4.0 isn't on npm yet, so CI is red until it
+  is. After the lead approves framework 0.4.0: `npm install`, commit the lockfile, re-run the gate.
+- Merge order: framework 0.4.0 live → ui → designs → auth → skeleton → installer re-vendor.
+
 # fix/0.3.x-acceptance: @strutvane/auth 0.3.1 (2026-12-06)
 
 From the 0.3 acceptance run (hub `packages/_work/_acceptance/ACCEPTANCE-2026-12-05-0.3.md`).
