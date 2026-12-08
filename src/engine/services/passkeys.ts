@@ -20,20 +20,16 @@
  * @module
  */
 import { createHmac } from 'node:crypto'
+import type * as WebAuthn from '@simplewebauthn/server'
 import type {
   AuthenticationResponseJSON,
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server'
-import {
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-  verifyAuthenticationResponse,
-  verifyRegistrationResponse,
-} from '@simplewebauthn/server'
 import type { PasskeyConfig } from '../config.ts'
 import { type AuthDeps, cookieName, emit, requireFeature } from '../core/deps.ts'
+import { lazy } from '../core/lazy.ts'
 import {
   assertNotImpersonating,
   readSession,
@@ -137,6 +133,20 @@ function isCredentialJson(
   )
 }
 
+/**
+ * `@simplewebauthn/server`, loaded on first use.
+ *
+ * Why lazy: importing it (and the x509/asn1 stack it pulls in) took 0.2–0.5 s on every
+ * `node strut` command and server boot, also in apps that never use passkeys
+ * (strutvane-framework#35). Every caller is already async, so the first passkey request pays the
+ * cost once. A failed import rejects that request and the next request tries again
+ * (see {@link lazy}).
+ *
+ * @example
+ * const { generateRegistrationOptions } = await webauthn()
+ */
+const webauthn: () => Promise<typeof WebAuthn> = lazy(() => import('@simplewebauthn/server'))
+
 /** Build the {@link PasskeyService}. */
 export function passkeyService(deps: AuthDeps): PasskeyService {
   const nonceCookie = cookieName(deps, 'webauthn')
@@ -196,6 +206,7 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
       requireRecentConfirmation(deps, active)
       const { user } = active
       const existing = await deps.store.listPasskeys(user.id)
+      const { generateRegistrationOptions } = await webauthn()
       const options = await generateRegistrationOptions({
         rpName: rp().rpName,
         rpID: rp().rpId,
@@ -224,7 +235,8 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         throw new AuthError('validation_failed', {
           issues: [{ field: 'response', code: 'invalid' }],
         })
-      let verified: Awaited<ReturnType<typeof verifyRegistrationResponse>>
+      const { verifyRegistrationResponse } = await webauthn()
+      let verified: Awaited<ReturnType<typeof WebAuthn.verifyRegistrationResponse>>
       try {
         verified = await verifyRegistrationResponse({
           response: input.response as unknown as RegistrationResponseJSON,
@@ -274,6 +286,7 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         throw new AuthError('validation_failed', { issues: [{ field: 'mode', code: 'invalid' }] })
       }
       const allow = userId === null ? [] : await deps.store.listPasskeys(userId)
+      const { generateAuthenticationOptions } = await webauthn()
       const options = await generateAuthenticationOptions({
         rpID: rp().rpId,
         allowCredentials: allow.map((p) => ({ id: p.credentialId, transports: [...p.transports] })),
@@ -305,7 +318,8 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         handle !== Buffer.from(userHandle(passkey.userId)).toString('base64url')
       )
         throw new AuthError('invalid_code')
-      let verified: Awaited<ReturnType<typeof verifyAuthenticationResponse>>
+      const { verifyAuthenticationResponse } = await webauthn()
+      let verified: Awaited<ReturnType<typeof WebAuthn.verifyAuthenticationResponse>>
       try {
         verified = await verifyAuthenticationResponse({
           response,
