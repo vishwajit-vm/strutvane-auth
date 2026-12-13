@@ -1,0 +1,730 @@
+/**
+ * A MySQL and MariaDB {@link AuthStore} and {@link CounterStore} on the framework's ORM
+ * `Connection` (`@strutvane/framework/database`), the connection the app, `node strut migrate`
+ * and the seeders use.
+ *
+ * Why on the framework's `Connection` and not a driver of its own: the framework already opens
+ * MySQL-family pools with the settings that matter (UTC, a strict `sql_mode`, utf8mb4, JSON as
+ * text, big integers that never round, MariaDB detected from the server), reads `.env` and
+ * `config/database.ts` the way the app does, and closes the pool on shutdown. Auth reusing it means
+ * one pool for the app and one place where the connection settings come from.
+ *
+ * The tables are the app's migrations (decision #2): the app's own `users` table plus auth's
+ * migrations (`node strut auth:migration`, then `node strut migrate`). Nothing here creates or
+ * alters a table.
+ *
+ * MySQL has no `RETURNING` (MariaDB has it for INSERT and DELETE only), and it refuses an
+ * `UPDATE` whose condition reads the same table (error 1093). So the atomic operations of the
+ * store contract are written the one way every MySQL and MariaDB version runs:
+ * - single-use secrets: a transaction that locks the row (`SELECT … FOR UPDATE`) and deletes it;
+ *   a second caller waits for the lock, then finds no row;
+ * - the TOTP step and the passkey counter: a conditional `UPDATE` (one statement);
+ * - "another owner remains": a transaction that locks every member row of the team first, so two
+ *   owners demoting each other at once are serialised (CONSISTENCY #117);
+ * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
+ *
+ * **Exact comparisons.** A MySQL or MariaDB text column usually has a case- and accent-insensitive
+ * collation (`utf8mb4_0900_ai_ci`), where `'ACME' = 'acme'` and `'é' = 'e'`. Secrets, emails,
+ * slugs and ids must match byte for byte (review F-08), so every text equality in a `WHERE` also
+ * compares the binary values ({@link exact}); the plain comparison next to it keeps the index in
+ * use. Counter keys are stored as a SHA-256 digest, so no collation can merge two keys.
+ *
+ * Every value is bound, never interpolated; identifiers are fixed names quoted by `sql.id`.
+ *
+ * @module
+ */
+import { createHash } from 'node:crypto'
+import { type Connection, type SqlFragment, sql } from '@strutvane/framework/database'
+import { TEAM_OWNER_ROLE } from '../config.ts'
+import type { Clock } from '../ports/clock.ts'
+import { systemClock } from '../ports/clock.ts'
+import type { CounterStore } from '../ports/counter-store.ts'
+import type {
+  AuthStore,
+  InvitationRecord,
+  MemberRecord,
+  OneTimeRecord,
+  PasskeyRecord,
+  SessionRecord,
+  TeamRecord,
+  TokenRecord,
+  UserRecord,
+} from '../ports/store.ts'
+import { credentialKey } from './credential-key.ts'
+import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
+
+/** The part of the framework's `Connection` the store uses (the app's, or one auth opened). */
+export type MysqlConnectionLike = Pick<Connection, 'run' | 'transaction' | 'grammar'>
+
+type Row = Readonly<Record<string, unknown>>
+
+function str(row: Row, key: string): string {
+  const v = row[key]
+  if (typeof v !== 'string') throw new TypeError(`mysql store: column ${key} is not text`)
+  return v
+}
+function strOrNull(row: Row, key: string): string | null {
+  const v = row[key]
+  return v === null || v === undefined ? null : str(row, key)
+}
+/**
+ * A BIGINT, INT or TINYINT column as a number. mysql2 (as the framework configures it) returns
+ * numbers, and a string only beyond 2^53, which no epoch-millisecond time reaches: refuse it.
+ */
+function num(row: Row, key: string): number {
+  const v = row[key]
+  if (typeof v === 'number' && Number.isFinite(v)) return v
+  if (typeof v === 'bigint') return Number(v)
+  throw new TypeError(`mysql store: column ${key} is not a number`)
+}
+function numOrNull(row: Row, key: string): number | null {
+  const v = row[key]
+  return v === null || v === undefined ? null : num(row, key)
+}
+/** A JSON column (the framework asks mysql2 for JSON as text, so every server answers alike). */
+function json(row: Row, key: string): unknown {
+  return JSON.parse(str(row, key))
+}
+function strings(row: Row, key: string): readonly string[] {
+  const parsed = json(row, key)
+  return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+}
+function record(row: Row, key: string): Readonly<Record<string, string>> {
+  const parsed = json(row, key)
+  const out: Record<string, string> = {}
+  if (typeof parsed === 'object' && parsed !== null)
+    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string') out[k] = v
+  return out
+}
+const bool = (row: Row, key: string): boolean => num(row, key) === 1
+
+/** Exactly one of `allowed`, or a TypeError: an unknown value is never mapped to a default. */
+function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): T {
+  const v = str(row, key)
+  const found = allowed.find((a) => a === v)
+  if (found === undefined) throw new TypeError(`mysql store: column ${key} has an unknown value`)
+  return found
+}
+
+const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
+const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
+
+const toUser = (r: Row): UserRecord => ({
+  id: userIdFrom(r['id'], 'id'),
+  email: str(r, 'email'),
+  name: str(r, 'name'),
+  passwordHash: strOrNull(r, 'password'),
+  emailVerifiedAt: fromTimestamp(r['email_verified_at'], 'email_verified_at'),
+  twoFactorSecret: strOrNull(r, 'two_factor_secret'),
+  twoFactorConfirmedAt: fromTimestamp(r['two_factor_confirmed_at'], 'two_factor_confirmed_at'),
+  twoFactorLastStep: numOrNull(r, 'two_factor_last_step'),
+  currentTeamId: strOrNull(r, 'current_team_id'),
+  // Rows the app inserted without timestamps have none; the engine only displays it.
+  createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+})
+
+const toSession = (r: Row): SessionRecord => ({
+  digest: str(r, 'id'),
+  userId: str(r, 'user_id'),
+  // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
+  state: oneOf(r, 'state', SESSION_STATES),
+  method: oneOf(r, 'method', SESSION_METHODS),
+  createdAt: num(r, 'created_at'),
+  lastSeenAt: num(r, 'last_activity'),
+  expiresAt: num(r, 'expires_at'),
+  idleMs: num(r, 'idle_ms'),
+  remember: bool(r, 'remember'),
+  passwordConfirmedAt: numOrNull(r, 'password_confirmed_at'),
+  impersonatorId: strOrNull(r, 'impersonator_id'),
+  ip: strOrNull(r, 'ip_address'),
+  userAgent: strOrNull(r, 'user_agent'),
+})
+
+const toOneTime = (r: Row): OneTimeRecord => ({
+  digest: str(r, 'digest'),
+  purpose: str(r, 'purpose') as OneTimeRecord['purpose'],
+  userId: strOrNull(r, 'user_id'),
+  payload: record(r, 'payload'),
+  createdAt: num(r, 'created_at'),
+  expiresAt: num(r, 'expires_at'),
+})
+
+const toPasskey = (r: Row): PasskeyRecord => ({
+  id: str(r, 'id'),
+  userId: str(r, 'user_id'),
+  name: str(r, 'name'),
+  credentialId: str(r, 'credential_id'),
+  publicKey: str(r, 'public_key'),
+  counter: num(r, 'counter'),
+  transports: strings(r, 'transports'),
+  backedUp: bool(r, 'backed_up'),
+  createdAt: num(r, 'created_at'),
+  lastUsedAt: numOrNull(r, 'last_used_at'),
+})
+
+const toToken = (r: Row): TokenRecord => ({
+  id: str(r, 'id'),
+  userId: str(r, 'user_id'),
+  name: str(r, 'name'),
+  digest: str(r, 'token'),
+  abilities: strings(r, 'abilities'),
+  createdAt: num(r, 'created_at'),
+  lastUsedAt: numOrNull(r, 'last_used_at'),
+  expiresAt: numOrNull(r, 'expires_at'),
+})
+
+const toTeam = (r: Row): TeamRecord => ({
+  id: str(r, 'id'),
+  name: str(r, 'name'),
+  slug: strOrNull(r, 'slug'),
+  personal: bool(r, 'personal'),
+  createdAt: num(r, 'created_at'),
+})
+
+const toMember = (r: Row): MemberRecord => ({
+  teamId: str(r, 'team_id'),
+  userId: str(r, 'user_id'),
+  role: str(r, 'role'),
+})
+
+const toInvitation = (r: Row): InvitationRecord => ({
+  id: str(r, 'id'),
+  teamId: str(r, 'team_id'),
+  email: str(r, 'email'),
+  role: str(r, 'role'),
+  digest: str(r, 'code'),
+  invitedBy: str(r, 'invited_by'),
+  createdAt: num(r, 'created_at'),
+  expiresAt: num(r, 'expires_at'),
+})
+
+/**
+ * Epoch milliseconds → the DATETIME text the framework's ORM writes on MySQL and MariaDB
+ * (`YYYY-MM-DD HH:MM:SS.sss`, UTC; the connection runs in UTC). An ISO string with `T` and `Z` is
+ * refused by a strict `sql_mode`.
+ *
+ * @example
+ * mysqlTimestamp(0) // '1970-01-01 00:00:00.000'
+ */
+export function mysqlTimestamp(ms: number | null): string | null {
+  if (ms === null) return null
+  const iso = new Date(ms).toISOString()
+  return `${iso.slice(0, 10)} ${iso.slice(11, 23)}`
+}
+
+/** `column = value`, byte for byte whatever the column's collation (see the module docs). */
+const exact = (column: string, value: string): SqlFragment =>
+  sql`(${sql.id(column)} = ${value} AND CAST(${sql.id(column)} AS BINARY) = CAST(${value} AS BINARY))`
+
+/** Several conditions joined with AND. */
+const all = (...conditions: readonly SqlFragment[]): SqlFragment => sql.join(conditions, ' AND ')
+
+/** Column names `updateUser` / `updateSession` / `updatePasskey` may write, by patch key. */
+const USER_COLUMNS: Readonly<Record<string, string>> = {
+  name: 'name',
+  passwordHash: 'password',
+  emailVerifiedAt: 'email_verified_at',
+  twoFactorSecret: 'two_factor_secret',
+  twoFactorConfirmedAt: 'two_factor_confirmed_at',
+  twoFactorLastStep: 'two_factor_last_step',
+  currentTeamId: 'current_team_id',
+}
+/** Patch keys whose users-table column is a DATETIME. */
+const USER_TIMESTAMPS: ReadonlySet<string> = new Set(['emailVerifiedAt', 'twoFactorConfirmedAt'])
+const SESSION_COLUMNS: Readonly<Record<string, string>> = {
+  lastSeenAt: 'last_activity',
+  passwordConfirmedAt: 'password_confirmed_at',
+}
+const PASSKEY_COLUMNS: Readonly<Record<string, string>> = {
+  name: 'name',
+  counter: 'counter',
+  lastUsedAt: 'last_used_at',
+  backedUp: 'backed_up',
+}
+
+/**
+ * `a = ?, b = ?` from a patch through a fixed column map (keys never come from input), or
+ * `undefined` when nothing in the patch is writable.
+ */
+function setClause(
+  patch: object,
+  columns: Readonly<Record<string, string>>,
+  timestamps: ReadonlySet<string> = new Set(),
+): SqlFragment | undefined {
+  const parts: SqlFragment[] = []
+  for (const [key, value] of Object.entries(patch)) {
+    const column = columns[key]
+    if (column === undefined || value === undefined) continue
+    const bound =
+      typeof value === 'boolean'
+        ? value
+          ? 1
+          : 0
+        : timestamps.has(key) && (typeof value === 'number' || value === null)
+          ? mysqlTimestamp(value)
+          : value
+    parts.push(sql`${sql.id(column)} = ${bound}`)
+  }
+  return parts.length === 0 ? undefined : sql.join(parts, ', ')
+}
+
+/** Was this a unique-key violation (anywhere in the cause chain)? */
+function isDuplicate(db: MysqlConnectionLike, error: unknown): boolean {
+  for (let e: unknown = error, depth = 0; e !== undefined && e !== null && depth < 5; depth++) {
+    if (db.grammar.isUniqueViolation(e)) return true
+    e = (e as { cause?: unknown }).cause
+  }
+  return false
+}
+
+/**
+ * An {@link AuthStore} on a MySQL or MariaDB `Connection` of the framework. The tables must
+ * exist: the app's migrations create them (`node strut migrate`).
+ *
+ * @example
+ * ```ts
+ * const store = mysqlAuthStore(app.make(DatabaseConnectionToken))
+ * ```
+ */
+export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
+  const rows = async (fragment: SqlFragment): Promise<readonly Row[]> =>
+    (await db.run(fragment)).rows
+  const first = async (fragment: SqlFragment): Promise<Row | undefined> => (await rows(fragment))[0]
+  const run = async (fragment: SqlFragment): Promise<number> =>
+    (await db.run(fragment)).rowsAffected
+  const id = sql.id
+
+  /** Lock the row matching `where` in `table`, delete it and hand it back (single use). */
+  const take = (table: string, where: SqlFragment): Promise<Row | undefined> =>
+    db.transaction(async () => {
+      const row = await first(sql`SELECT * FROM ${id(table)} WHERE ${where} FOR UPDATE`)
+      if (row === undefined) return undefined
+      return (await run(sql`DELETE FROM ${id(table)} WHERE ${where}`)) === 1 ? row : undefined
+    })
+
+  const findUser = async (key: string): Promise<UserRecord | undefined> => {
+    const row = await first(sql`SELECT * FROM ${id('users')} WHERE ${id('id')} = ${key}`)
+    return row ? toUser(row) : undefined
+  }
+
+  return {
+    async createUser(u) {
+      // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
+      // only by the in-memory store. The email's unique index makes a taken address a no-op.
+      const createdAt = mysqlTimestamp(u.createdAt)
+      let inserted: { readonly insertId?: number | string }
+      try {
+        inserted = await db.run(
+          sql`INSERT INTO ${id('users')} (${id('email')}, ${id('name')}, ${id('password')}, ${id('email_verified_at')},
+               ${id('two_factor_secret')}, ${id('two_factor_confirmed_at')}, ${id('two_factor_last_step')},
+               ${id('current_team_id')}, ${id('created_at')}, ${id('updated_at')})
+              VALUES (${u.email}, ${u.name}, ${u.passwordHash}, ${mysqlTimestamp(u.emailVerifiedAt)},
+               ${u.twoFactorSecret}, ${mysqlTimestamp(u.twoFactorConfirmedAt)}, ${u.twoFactorLastStep},
+               ${u.currentTeamId}, ${createdAt}, ${createdAt})`,
+        )
+      } catch (error) {
+        if (isDuplicate(db, error)) return undefined
+        throw error
+      }
+      const key = inserted.insertId === undefined ? undefined : userKey(String(inserted.insertId))
+      if (key !== undefined) return findUser(key)
+      const row = await first(sql`SELECT * FROM ${id('users')} WHERE ${exact('email', u.email)}`)
+      return row ? toUser(row) : undefined
+    },
+    async findUserById(userId) {
+      const key = userKey(userId)
+      return key === undefined ? undefined : findUser(key)
+    },
+    async findUserByEmail(email) {
+      const row = await first(sql`SELECT * FROM ${id('users')} WHERE ${exact('email', email)}`)
+      return row ? toUser(row) : undefined
+    },
+    async updateUser(userId, patch) {
+      const key = userKey(userId)
+      const set = setClause(patch, USER_COLUMNS, USER_TIMESTAMPS)
+      if (key === undefined || set === undefined) return
+      await run(
+        sql`UPDATE ${id('users')} SET ${set}, ${id('updated_at')} = ${mysqlTimestamp(Date.now())} WHERE ${id('id')} = ${key}`,
+      )
+    },
+    async advanceTotpStep(userId, step) {
+      const key = userKey(userId)
+      if (key === undefined) return false
+      return (
+        (await run(
+          sql`UPDATE ${id('users')} SET ${id('two_factor_last_step')} = ${step}
+              WHERE ${id('id')} = ${key} AND (${id('two_factor_last_step')} IS NULL OR ${id('two_factor_last_step')} < ${step})`,
+        )) === 1
+      )
+    },
+    async listUserRoles(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return []
+      const found = await rows(
+        sql`SELECT ${id('role')} FROM ${id('user_roles')} WHERE ${id('user_id')} = ${key}`,
+      )
+      // Sorted here, not by ORDER BY: the column's collation would order 'B' and 'a' its own way.
+      return found.map((r) => str(r, 'role')).sort()
+    },
+    async setUserRoles(userId, roles) {
+      const key = userKey(userId)
+      if (key === undefined) throw new TypeError('mysql store: not a users table id')
+      await db.transaction(async () => {
+        await run(sql`DELETE FROM ${id('user_roles')} WHERE ${id('user_id')} = ${key}`)
+        for (const role of new Set(roles))
+          await run(
+            sql`INSERT INTO ${id('user_roles')} (${id('user_id')}, ${id('role')}) VALUES (${key}, ${role})`,
+          )
+      })
+    },
+
+    async createSession(s) {
+      await run(
+        sql`INSERT INTO ${id('auth_sessions')} (${id('id')}, ${id('user_id')}, ${id('state')}, ${id('method')},
+             ${id('created_at')}, ${id('last_activity')}, ${id('expires_at')}, ${id('idle_ms')}, ${id('remember')},
+             ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')})
+            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${s.method}, ${s.createdAt}, ${s.lastSeenAt},
+             ${s.expiresAt}, ${s.idleMs}, ${s.remember ? 1 : 0}, ${s.passwordConfirmedAt},
+             ${s.impersonatorId}, ${s.ip}, ${s.userAgent})`,
+      )
+    },
+    async findSession(digest) {
+      const row = await first(
+        sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('id', digest)}`,
+      )
+      return row ? toSession(row) : undefined
+    },
+    async updateSession(digest, patch) {
+      const set = setClause(patch, SESSION_COLUMNS)
+      if (set !== undefined)
+        await run(sql`UPDATE ${id('auth_sessions')} SET ${set} WHERE ${exact('id', digest)}`)
+    },
+    async deleteSession(digest) {
+      await run(sql`DELETE FROM ${id('auth_sessions')} WHERE ${exact('id', digest)}`)
+    },
+    async deleteUserSessions(userId, exceptDigest) {
+      const owner = exact('user_id', userId)
+      return run(
+        exceptDigest === undefined
+          ? sql`DELETE FROM ${id('auth_sessions')} WHERE ${owner}`
+          : sql`DELETE FROM ${id('auth_sessions')} WHERE ${owner} AND NOT ${exact('id', exceptDigest)}`,
+      )
+    },
+    async listUserSessions(userId) {
+      return (
+        await rows(
+          sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('user_id', userId)} ORDER BY ${id('seq')}`,
+        )
+      ).map(toSession)
+    },
+
+    async putOneTime(r) {
+      // REPLACE: a record with the same purpose and digest is overwritten, like SQLite's
+      // INSERT OR REPLACE (the unique key is (purpose, digest)).
+      await run(
+        sql`REPLACE INTO ${id('auth_one_time_tokens')} (${id('digest')}, ${id('purpose')}, ${id('user_id')}, ${id('payload')}, ${id('created_at')}, ${id('expires_at')})
+            VALUES (${r.digest}, ${r.purpose}, ${r.userId}, ${JSON.stringify(r.payload)}, ${r.createdAt}, ${r.expiresAt})`,
+      )
+    },
+    async findOneTime(digest, purpose) {
+      const row = await first(
+        sql`SELECT * FROM ${id('auth_one_time_tokens')} WHERE ${all(exact('digest', digest), exact('purpose', purpose))}`,
+      )
+      return row ? toOneTime(row) : undefined
+    },
+    async consumeOneTime(digest, purpose) {
+      const row = await take(
+        'auth_one_time_tokens',
+        all(exact('digest', digest), exact('purpose', purpose)),
+      )
+      return row ? toOneTime(row) : undefined
+    },
+    async deleteUserOneTime(userId, purpose) {
+      await run(
+        sql`DELETE FROM ${id('auth_one_time_tokens')} WHERE ${all(exact('user_id', userId), exact('purpose', purpose))}`,
+      )
+    },
+
+    async replaceRecoveryCodes(userId, digests) {
+      await db.transaction(async () => {
+        await run(
+          sql`DELETE FROM ${id('two_factor_recovery_codes')} WHERE ${exact('user_id', userId)}`,
+        )
+        for (const d of digests)
+          await run(
+            sql`INSERT INTO ${id('two_factor_recovery_codes')} (${id('user_id')}, ${id('digest')}) VALUES (${userId}, ${d})`,
+          )
+      })
+    },
+    async consumeRecoveryCode(userId, digest) {
+      return (
+        (await run(
+          sql`DELETE FROM ${id('two_factor_recovery_codes')} WHERE ${all(exact('user_id', userId), exact('digest', digest))}`,
+        )) === 1
+      )
+    },
+    async countRecoveryCodes(userId) {
+      const row = await first(
+        sql`SELECT COUNT(*) AS ${id('n')} FROM ${id('two_factor_recovery_codes')} WHERE ${exact('user_id', userId)}`,
+      )
+      return row ? num(row, 'n') : 0
+    },
+
+    async addPasskey(p) {
+      await run(
+        sql`INSERT INTO ${id('passkeys')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('credential_id')}, ${id('credential_key')},
+             ${id('public_key')}, ${id('counter')}, ${id('transports')}, ${id('backed_up')}, ${id('created_at')}, ${id('last_used_at')})
+            VALUES (${p.id}, ${p.userId}, ${p.name}, ${p.credentialId}, ${credentialKey(p.credentialId)}, ${p.publicKey},
+             ${p.counter}, ${JSON.stringify(p.transports)}, ${p.backedUp ? 1 : 0}, ${p.createdAt}, ${p.lastUsedAt})`,
+      )
+    },
+    async findPasskeyByCredentialId(credentialId) {
+      // credential_id is TEXT (up to 1,023 bytes); credential_key (its digest) is the indexed column.
+      const row = await first(
+        sql`SELECT * FROM ${id('passkeys')} WHERE ${exact('credential_key', credentialKey(credentialId))}
+            AND CAST(${id('credential_id')} AS BINARY) = CAST(${credentialId} AS BINARY)`,
+      )
+      return row ? toPasskey(row) : undefined
+    },
+    async listPasskeys(userId) {
+      return (
+        await rows(
+          sql`SELECT * FROM ${id('passkeys')} WHERE ${exact('user_id', userId)} ORDER BY ${id('created_at')}, ${id('seq')}`,
+        )
+      ).map(toPasskey)
+    },
+    async updatePasskey(passkeyId, patch) {
+      const set = setClause(patch, PASSKEY_COLUMNS)
+      if (set !== undefined)
+        await run(sql`UPDATE ${id('passkeys')} SET ${set} WHERE ${exact('id', passkeyId)}`)
+    },
+    async advancePasskeyCounter(passkeyId, expected, patch) {
+      return (
+        (await run(
+          sql`UPDATE ${id('passkeys')} SET ${id('counter')} = ${patch.counter}, ${id('last_used_at')} = ${patch.lastUsedAt},
+               ${id('backed_up')} = ${patch.backedUp ? 1 : 0}
+              WHERE ${exact('id', passkeyId)} AND ${id('counter')} = ${expected}`,
+        )) === 1
+      )
+    },
+    async deletePasskey(userId, passkeyId) {
+      return (
+        (await run(
+          sql`DELETE FROM ${id('passkeys')} WHERE ${all(exact('id', passkeyId), exact('user_id', userId))}`,
+        )) === 1
+      )
+    },
+
+    async addToken(t) {
+      await run(
+        sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
+            VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+             ${t.lastUsedAt}, ${t.expiresAt})`,
+      )
+    },
+    async findTokenByDigest(digest) {
+      const row = await first(
+        sql`SELECT * FROM ${id('personal_access_tokens')} WHERE ${exact('token', digest)}`,
+      )
+      return row ? toToken(row) : undefined
+    },
+    async listTokens(userId) {
+      return (
+        await rows(
+          sql`SELECT * FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)} ORDER BY ${id('created_at')}, ${id('seq')}`,
+        )
+      ).map(toToken)
+    },
+    async touchToken(tokenId, at) {
+      await run(
+        sql`UPDATE ${id('personal_access_tokens')} SET ${id('last_used_at')} = ${at} WHERE ${exact('id', tokenId)}`,
+      )
+    },
+    async deleteToken(userId, tokenId) {
+      return (
+        (await run(
+          sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('id', tokenId), exact('user_id', userId))}`,
+        )) === 1
+      )
+    },
+    async deleteUserTokens(userId) {
+      return run(sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)}`)
+    },
+
+    async createTeam(team, owner) {
+      // A taken id or slug makes the whole transaction roll back: nothing is created.
+      try {
+        await db.transaction(async () => {
+          await run(
+            sql`INSERT INTO ${id('teams')} (${id('id')}, ${id('name')}, ${id('slug')}, ${id('personal')}, ${id('created_at')})
+                VALUES (${team.id}, ${team.name}, ${team.slug}, ${team.personal ? 1 : 0}, ${team.createdAt})`,
+          )
+          await run(
+            sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')})
+                VALUES (${owner.teamId}, ${owner.userId}, ${owner.role})`,
+          )
+        })
+        return true
+      } catch (error) {
+        if (isDuplicate(db, error)) return false
+        throw error
+      }
+    },
+    async findTeam(teamId) {
+      const row = await first(sql`SELECT * FROM ${id('teams')} WHERE ${exact('id', teamId)}`)
+      return row ? toTeam(row) : undefined
+    },
+    async findTeamBySlug(slug) {
+      const row = await first(sql`SELECT * FROM ${id('teams')} WHERE ${exact('slug', slug)}`)
+      return row ? toTeam(row) : undefined
+    },
+    async findMember(teamId, userId) {
+      const row = await first(
+        sql`SELECT * FROM ${id('team_members')} WHERE ${all(exact('team_id', teamId), exact('user_id', userId))}`,
+      )
+      return row ? toMember(row) : undefined
+    },
+    async listMembers(teamId) {
+      const found = await rows(
+        sql`SELECT * FROM ${id('team_members')} WHERE ${exact('team_id', teamId)}`,
+      )
+      return found.map(toMember).sort((a, b) => (a.userId < b.userId ? -1 : 1))
+    },
+    async listUserTeams(userId) {
+      const found = await rows(
+        sql`SELECT * FROM ${id('team_members')} WHERE ${exact('user_id', userId)}`,
+      )
+      return found.map(toMember).sort((a, b) => (a.teamId < b.teamId ? -1 : 1))
+    },
+    async putMember(m) {
+      await run(
+        sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')}) VALUES (${m.teamId}, ${m.userId}, ${m.role})
+            ON DUPLICATE KEY UPDATE ${id('role')} = ${m.role}`,
+      )
+    },
+    async removeMember(teamId, userId) {
+      await run(
+        sql`DELETE FROM ${id('team_members')} WHERE ${all(exact('team_id', teamId), exact('user_id', userId))}`,
+      )
+    },
+    async renameTeamRole(from, to) {
+      return db.transaction(
+        async () =>
+          (await run(
+            sql`UPDATE ${id('team_members')} SET ${id('role')} = ${to} WHERE ${exact('role', from)}`,
+          )) +
+          (await run(
+            sql`UPDATE ${id('team_invitations')} SET ${id('role')} = ${to} WHERE ${exact('role', from)}`,
+          )),
+      )
+    },
+    async changeMemberRole(teamId, userId, role) {
+      // Lock every member row of the team first: a concurrent change on the same team waits here,
+      // then sees this one's result, so two owners can't demote each other at once (#117).
+      return db.transaction(async () => {
+        const members = (
+          await rows(
+            sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
+          )
+        ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+        const member = members.find((m) => m.userId === userId)
+        if (member === undefined) return 'not-found'
+        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+          return 'last-admin'
+        const where = all(exact('team_id', teamId), exact('user_id', userId))
+        await run(
+          role === null
+            ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
+            : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
+        )
+        return 'ok'
+      })
+    },
+    async addInvitation(i) {
+      await run(
+        sql`INSERT INTO ${id('team_invitations')} (${id('id')}, ${id('team_id')}, ${id('email')}, ${id('role')}, ${id('code')},
+             ${id('invited_by')}, ${id('created_at')}, ${id('expires_at')})
+            VALUES (${i.id}, ${i.teamId}, ${i.email}, ${i.role}, ${i.digest}, ${i.invitedBy}, ${i.createdAt}, ${i.expiresAt})`,
+      )
+    },
+    async findInvitationByDigest(digest) {
+      const row = await first(
+        sql`SELECT * FROM ${id('team_invitations')} WHERE ${exact('code', digest)}`,
+      )
+      return row ? toInvitation(row) : undefined
+    },
+    async listInvitations(teamId) {
+      return (
+        await rows(
+          sql`SELECT * FROM ${id('team_invitations')} WHERE ${exact('team_id', teamId)} ORDER BY ${id('created_at')}, ${id('seq')}`,
+        )
+      ).map(toInvitation)
+    },
+    async consumeInvitation(invitationId) {
+      const row = await take('team_invitations', exact('id', invitationId))
+      return row ? toInvitation(row) : undefined
+    },
+  }
+}
+
+/**
+ * The stored form of a counter key: its SHA-256 (hex). A case- or accent-insensitive collation
+ * could otherwise merge two different keys into one limit (`login:email:josé@…` and
+ * `login:email:jose@…`), and long keys would not fit the indexed column.
+ */
+const counterKey = (key: string): string => createHash('sha256').update(key).digest('hex')
+
+/**
+ * A shared {@link CounterStore} on MySQL or MariaDB: every app instance on the database shares the
+ * limits. `auth_counters` comes from auth's migration.
+ */
+export function mysqlCounterStore(
+  db: MysqlConnectionLike,
+  clock: Clock = systemClock,
+): CounterStore {
+  const id = sql.id
+  const table = id('auth_counters')
+  const read = async (key: string, now: number | undefined): Promise<number | undefined> => {
+    const row = (
+      await db.run(
+        now === undefined
+          ? sql`SELECT ${id('value')} FROM ${table} WHERE ${id('key')} = ${key}`
+          : sql`SELECT ${id('value')} FROM ${table} WHERE ${id('key')} = ${key} AND ${id('expires_at')} > ${now}`,
+      )
+    ).rows[0]
+    return row ? num(row, 'value') : undefined
+  }
+  return {
+    async increment(key, ttlMs) {
+      const k = counterKey(key)
+      const now = clock.now()
+      // MySQL applies the assignments left to right: `value` reads the OLD `expires_at`, and so
+      // does `expires_at` itself, so both see whether the window had ended.
+      return db.transaction(async () => {
+        await db.run(
+          sql`INSERT INTO ${table} (${id('key')}, ${id('value')}, ${id('expires_at')}) VALUES (${k}, 1, ${now + ttlMs})
+              ON DUPLICATE KEY UPDATE
+                ${id('value')} = IF(${id('expires_at')} <= ${now}, 1, ${id('value')} + 1),
+                ${id('expires_at')} = IF(${id('expires_at')} <= ${now}, ${now + ttlMs}, ${id('expires_at')})`,
+        )
+        // The row is locked by this transaction's write: the read sees exactly its own result.
+        return (await read(k, undefined)) ?? 1
+      })
+    },
+    async get(key) {
+      return read(counterKey(key), clock.now())
+    },
+    async set(key, value, ttlMs) {
+      const expires = clock.now() + ttlMs
+      await db.run(
+        sql`INSERT INTO ${table} (${id('key')}, ${id('value')}, ${id('expires_at')}) VALUES (${counterKey(key)}, ${value}, ${expires})
+            ON DUPLICATE KEY UPDATE ${id('value')} = ${value}, ${id('expires_at')} = ${expires}`,
+      )
+    },
+    async delete(key) {
+      await db.run(sql`DELETE FROM ${table} WHERE ${id('key')} = ${counterKey(key)}`)
+    },
+  }
+}

@@ -350,7 +350,7 @@ describe('AUTH-6: in-process test requests have no socket peer', () => {
   })
 
   test('any other environment still warns (a real server must pass the socket peer)', async () => {
-    const warnings = await signInWithoutPeer('production')
+    const warnings = await signInWithoutPeer('staging')
     expect(warnings.some((w) => w.includes('without a client address'))).toBe(true)
   })
 })

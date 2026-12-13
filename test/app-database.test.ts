@@ -13,7 +13,7 @@ import { type AddressInfo, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Env } from '@strutvane/framework'
+import { Application, defineConfig, Env } from '@strutvane/framework'
 import { createApp } from '@strutvane/framework/core'
 import { Connection, sqliteDriver } from '@strutvane/framework/database'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
@@ -23,6 +23,7 @@ import { createFirstAdmin } from '../src/first-admin.ts'
 import {
   appDatabaseEnv,
   appDatabaseSettings,
+  DATABASE_ENV_KEYS,
   poolOptionsFromSettings,
 } from '../src/identity/app-database.ts'
 import { createAppIdentity, IdentitySetupError } from '../src/identity/app-identity.ts'
@@ -410,5 +411,89 @@ describe('the app database from the skeleton config files (framework defineConfi
     const root = skeletonApp('sqlite', { DB_CONNECTION: 'oracle' })
     await expect(loadAuthProject(root)).rejects.toThrow(/DB_CONNECTION/)
     await expect(loadAuthProject(root)).rejects.toBeInstanceOf(IdentitySetupError)
+  })
+})
+
+// Acceptance 2026-12-13 N-02: on PostgreSQL with a password, the app never booted. The framework
+// reads `.env` without copying it into `process.env`, and auth read DB_PASSWORD from
+// `process.env` alone, so its pool connected without a password. The class: every DB_* value the
+// framework connects with must reach auth's connection, through the framework's own `app.env()`.
+describe('N-02: auth connects with the environment the framework booted with', () => {
+  test("DATABASE_ENV_KEYS lists every key the framework's databaseSettings reads", async () => {
+    const { databaseSettings } = await import('@strutvane/framework/database')
+    const read = new Set<string>()
+    const recording = (values: Record<string, string>): Record<string, string> =>
+      new Proxy(values, {
+        get(target, key) {
+          if (typeof key === 'string') read.add(key)
+          return Reflect.get(target, key)
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (typeof key === 'string') read.add(key)
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+        has(target, key) {
+          if (typeof key === 'string') read.add(key)
+          return Reflect.has(target, key)
+        },
+      })
+    const root = mkdtempSync(join(tmpdir(), 'sv-auth-keys-'))
+    dirs.push(root)
+    const shapes: Record<string, string>[] = [
+      {
+        APP_ENV: 'production',
+        DB_CONNECTION: 'pgsql',
+        DB_HOST: 'db.internal',
+        DB_SSLMODE: 'require',
+      },
+      { APP_ENV: 'local', DB_CONNECTION: 'mysql', DB_URL: 'mysql://u:p@127.0.0.1:3306/app' }, // trufflehog:ignore
+      { APP_ENV: 'local', DB_CONNECTION: 'mariadb', DB_SOCKET: '/tmp/mysql.sock' },
+      { APP_ENV: 'local', DB_CONNECTION: 'sqlite', DB_DATABASE: 'app.sqlite' },
+    ]
+    for (const shape of shapes) {
+      try {
+        databaseSettings(recording(shape), root)
+      } catch {
+        // A refused shape still shows which keys were read.
+      }
+    }
+    const missing = [...read].filter(
+      (k) => /^(?:DB_|APP_)/.test(k) && !DATABASE_ENV_KEYS.includes(k),
+    )
+    expect(missing).toEqual([])
+    expect(read.has('DB_PASSWORD')).toBe(true)
+  })
+
+  test('a framework Application whose DB_* values are only in .env: auth reads them there', async () => {
+    // DB_URL (a secret: never in the config tree) contradicts DB_CONNECTION on purpose, so the
+    // framework's reader refuses it at auth's boot without any server: proof that the value in
+    // .env reached auth although process.env does not hold it.
+    const root = skeletonApp('pgsql', {
+      APP_ENV: 'local',
+      APP_URL: 'http://localhost:3000',
+      DB_URL: 'mysql://root@127.0.0.1:1/app',
+    })
+    expect(process.env['DB_URL']).toBeUndefined()
+    type Definition = ReturnType<typeof defineConfig>
+    const load = async (name: string): Promise<Definition> =>
+      (
+        (await import(pathToFileURL(join(root, 'config', `${name}.ts`)).href)) as {
+          default: Definition
+        }
+      ).default
+    const app = Application.configure({ basePath: root })
+      .withConfig({
+        app: await load('app'),
+        database: await load('database'),
+        auth: defineConfig(() => ({})),
+      })
+      .withProviders([createAuthProvider()])
+      .create()
+    try {
+      await expect(app.boot()).rejects.toThrow(/the database settings are not valid: DB_URL/)
+      expect(process.env['DB_URL']).toBeUndefined()
+    } finally {
+      await app.shutdown().catch(() => undefined)
+    }
   })
 })

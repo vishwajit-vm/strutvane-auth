@@ -326,7 +326,7 @@ export async function openIdentityAdmin(
   if (identity.driver === 'memory' && options.allowMemory !== true) {
     await identity.close()
     throw new IdentitySetupError(
-      `This app keeps accounts in memory, so changes made here would be lost. Configure PostgreSQL or SQLite in config/database.ts (and keep session.driver unset or "database").${warnings.length ? ` (${warnings.join('; ')})` : ''}`,
+      `This app keeps accounts in memory, so changes made here would be lost. Configure the database in config/database.ts and .env (MySQL, MariaDB, PostgreSQL or SQLite), and keep session.driver unset or "database".${warnings.length ? ` (${warnings.join('; ')})` : ''}`,
     )
   }
   const engine = identity.engine

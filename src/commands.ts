@@ -211,7 +211,7 @@ const migrationCommand: AuthCommand = {
       try {
         if (identity.driver !== 'database' || !identity.compileMigrations)
           throw new IdentitySetupError(
-            'Persistent identity needs PostgreSQL or SQLite (config/database.ts).',
+            'The deprecated Better Auth adapter needs PostgreSQL (config/database.ts).',
           )
         const dir = project.migrationsDirectory
         const written = existsSync(dir)
@@ -236,7 +236,8 @@ const migrationCommand: AuthCommand = {
         const file = toMigrationFile(
           sql === '' ? rateLimits : `${sql};\n${rateLimits}`,
           now,
-          identity.dialect ?? 'postgres',
+          // The deprecated Better Auth adapter runs on PostgreSQL only (checked when it is created).
+          identity.dialect === 'sqlite' ? 'sqlite' : 'postgres',
         )
         if (!file) return { data: { written: null } }
         mkdirSync(dir, { recursive: true })

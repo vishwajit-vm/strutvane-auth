@@ -6,18 +6,30 @@
  * |---|---|---|---|
  * | `native` (default) | `database` (default when a database is configured) | PostgreSQL | native engine, PostgreSQL store: on the framework's `Database` when it is bound (one pool for the app), else a small pool of its own |
  * | `native` | `database` | SQLite | native engine, SQLite store on the same database file (`node:sqlite`) |
- * | `native` | `database` | anything else (MySQL) | native engine in memory, with a warning: the MySQL store waits for the framework ORM |
- * | `native` | `memory` | any | native engine in memory: development and tests |
+ * | `native` | `database` | MySQL or MariaDB | native engine, MySQL store on the framework's ORM `Connection`: the app's own (`DatabaseConnectionToken`) when it is bound, else one opened from the same settings |
+ * | `native` | `memory` (asked for explicitly) | any | native engine in memory: tests. Refused in production |
+ * | `native` | unset | none configured at all | native engine in memory with a warning, outside production only (a unit test's bare app) |
  * | `better-auth` | `database` | PostgreSQL | **deprecated** Better Auth adapter (ADR-0023) |
  *
  * The tables are the app's migrations (decision #2): its own `users` table, auth's columns on it
  * and auth's tables (`node strut auth:migration` copies the migrations, `node strut migrate` runs
  * them). Nothing here creates or alters a table.
  *
+ * **Never a silent in-memory store.** Once a database is configured, auth runs on it or stops the
+ * boot with the fix (acceptance N-03: a MySQL app used to fall back to memory, so nobody could sign
+ * in, even in production). In production nothing is kept in memory, not even when asked for.
+ *
+ * **Where the connection settings come from.** The flat `config/database.ts` is resolved by the
+ * framework's own reader with the environment the app booted with (`env`: the provider passes the
+ * framework's merged process environment + `.env`), never from `process.env` alone (acceptance
+ * N-02: `DB_PASSWORD` lives in `.env`, which the framework does not copy into `process.env`).
+ *
  * Failure scenarios (each stops the boot with the fix in the message, fail closed):
+ * - a database engine auth has no store for, or a session driver that is not built;
+ * - an in-memory store in production, or no database at all in production;
  * - a persistent store without `APP_KEY` (every digest and signature derives from it);
  * - an auth table or an auth column of `users` does not exist yet (run the migrations);
- * - `pg` (or, for Better Auth, `better-auth`) is not installed;
+ * - `pg` / `mysql2` (or, for Better Auth, `better-auth`) is not installed;
  * - the database accepts no connection within 10 s.
  *
  * Pools and files this module opens are closed by {@link AppIdentity.close}; a failed boot closes
@@ -27,11 +39,13 @@
  */
 import { isAbsolute, resolve } from 'node:path'
 import type { Logger } from '@strutvane/framework/contracts'
+import type { DatabaseSettings } from '@strutvane/framework/database'
 import type { AuthConfig } from '../config.ts'
 import { PLATFORM_ADMIN_ROLE, TEAM_OWNER_ROLE } from '../engine/config.ts'
 import type { AuthEventSink } from '../engine/ports/events.ts'
 import type { AuthMailer } from '../engine/ports/mailer.ts'
 import type { AuthStore } from '../engine/ports/store.ts'
+import type { MysqlConnectionLike } from '../engine/store/mysql.ts'
 import {
   type FrameworkDatabaseLike,
   frameworkDatabaseClient,
@@ -41,7 +55,12 @@ import {
   postgresAuthStore,
   postgresCounterStore,
 } from '../engine/store/postgres.ts'
-import { appDatabaseSettings, CONNECT_TIMEOUT_MS, poolOptionsFromSettings } from './app-database.ts'
+import {
+  appDatabaseSettings,
+  CONNECT_TIMEOUT_MS,
+  type EnvRecord,
+  poolOptionsFromSettings,
+} from './app-database.ts'
 import type { GlobalRoles, IdentityEngine, PasswordResetDelivery } from './engine.ts'
 import { IdentitySetupError } from './identity-setup-error.ts'
 import {
@@ -58,6 +77,14 @@ export interface AppDatabaseSection {
   readonly default?: string
   /** The database name, or the SQLite file relative to the project root (skeleton shape). */
   readonly database?: unknown
+  /** The other keys of the skeleton's flat shape (read by the framework's `databaseSettings`). */
+  readonly host?: unknown
+  readonly port?: unknown
+  readonly username?: unknown
+  readonly socket?: unknown
+  readonly sslmode?: unknown
+  readonly ssl_ca?: unknown
+  readonly test_database?: unknown
   readonly connection?: Readonly<Record<string, unknown>>
 }
 
@@ -68,6 +95,17 @@ export interface AppIdentityOptions {
   readonly database?: AppDatabaseSection | undefined
   /** The framework's `Database` (`DatabaseToken`), shared when it is PostgreSQL. */
   readonly frameworkDatabase?: FrameworkDatabaseLike | undefined
+  /**
+   * The app's ORM connection (`DatabaseConnectionToken`), shared when the app runs on MySQL or
+   * MariaDB. A function, so it is only resolved when it is used.
+   */
+  readonly frameworkConnection?: (() => MysqlConnectionLike) | undefined
+  /**
+   * The environment the database settings come from: the app's merged process environment and
+   * `.env`, as the framework loaded it (`DB_PASSWORD`, `DB_URL`, … are read here, not from the
+   * config file). Default: `process.env` (the CLI loads `.env` into it first).
+   */
+  readonly env?: EnvRecord | undefined
   /** The project root (relative SQLite file names resolve against it). Default: the cwd. */
   readonly root?: string
   /**
@@ -101,7 +139,7 @@ export interface AppIdentity {
   /** `database` (persistent) or `memory`. */
   readonly driver: 'database' | 'memory'
   /** The SQL dialect of a persistent store. */
-  readonly dialect?: 'postgres' | 'sqlite'
+  readonly dialect?: 'postgres' | 'sqlite' | 'mysql'
   /** The SQL that creates the missing tables (the deprecated Better Auth adapter only). */
   compileMigrations?(): Promise<string>
   /** Whether any auth table or auth column of `users` is missing (persistent driver only). */
@@ -182,6 +220,7 @@ function flatSettings(options: AppIdentityOptions) {
   return appDatabaseSettings(options.database, {
     root: options.root ?? process.cwd(),
     environment: options.environment ?? process.env['APP_ENV'],
+    ...(options.env === undefined ? {} : { env: options.env }),
     // A section without an engine gets it from the framework's bound `Database`.
     engine:
       driverOf(options.database) === undefined ? options.frameworkDatabase?.dialect : undefined,
@@ -293,7 +332,6 @@ type NativeFactory = (extra?: Partial<NativeEngineOptions>) => NativeIdentityEng
 export async function createAppIdentity(options: AppIdentityOptions): Promise<AppIdentity> {
   const { auth, logger } = options
   if (auth.identity === 'better-auth') return betterAuthIdentity(options)
-  const configured = auth.session?.driver ?? (options.database ? 'database' : 'memory')
   const native: NativeFactory = (extra = {}) =>
     createNativeEngine({
       baseURL: options.appUrl,
@@ -316,25 +354,140 @@ export async function createAppIdentity(options: AppIdentityOptions): Promise<Ap
     const engine = native()
     return { engine, native: engine, driver: 'memory', close: async () => undefined }
   }
-  if (configured !== 'database') {
-    if (configured !== 'memory')
-      logger.warn(
-        `auth: session driver "${configured}" is not built yet; accounts and sessions are kept in memory and lost on restart`,
-      )
+  const requested = auth.session?.driver
+  const production = isProduction(options.environment ?? process.env['APP_ENV'])
+  if (requested === 'memory') {
+    if (production) throw new IdentitySetupError(MEMORY_IN_PRODUCTION)
     return memory()
   }
-  const driver = driverOf(options.database) ?? options.frameworkDatabase?.dialect
-  if (isPostgresName(driver)) return postgresIdentity(options, native)
-  if (driver === 'sqlite') return sqliteIdentity(options, native)
-  logger.warn(
-    `auth: persistent sign-in supports PostgreSQL and SQLite today (the ${driver ?? 'configured'} store waits for the framework ORM); accounts and sessions are kept in memory and lost on restart`,
+  if (requested !== undefined && requested !== 'database')
+    throw new IdentitySetupError(
+      `config/auth.ts: session driver "${requested}" is not built. Remove session.driver (or set it to "database") to keep accounts in the app's database.`,
+    )
+  // A database is configured by the app's config/database.ts (or a bound framework `Database`).
+  // The framework's default connection alone is not one: it exists in every app, even without a
+  // config/database.ts, and points at a MySQL server nobody set up.
+  const configured = options.database !== undefined || options.frameworkDatabase !== undefined
+  if (!configured) {
+    if (requested === 'database' || production)
+      throw new IdentitySetupError(
+        'config/database.ts: no database is configured, so accounts and sessions would be kept in memory and lost on restart. Configure the database (DB_CONNECTION and the other DB_* keys in .env), then run `node strut auth:migration` and `node strut migrate`.',
+      )
+    logger.warn(
+      'auth: no database is configured; accounts and sessions are kept in memory and lost on restart (refused in production)',
+    )
+    return memory()
+  }
+  const settings =
+    options.database !== undefined && isFlatShape(options.database)
+      ? await flatSettings(options)
+      : undefined
+  const engine = engineName(
+    settings?.connection ??
+      driverOf(options.database) ??
+      options.frameworkDatabase?.dialect ??
+      options.frameworkConnection?.().grammar.dialect,
   )
-  return memory()
+  if (engine === 'postgres') return postgresIdentity(options, native, settings)
+  if (engine === 'sqlite') return sqliteIdentity(options, native, settings)
+  if (engine === 'mysql') return mysqlIdentity(options, native, settings)
+  throw new IdentitySetupError(
+    `config/database.ts: auth keeps accounts in MySQL, MariaDB, PostgreSQL or SQLite, not in "${engine ?? 'an unnamed engine'}". Set DB_CONNECTION to mysql, mariadb, pgsql or sqlite.`,
+  )
+}
+
+const MEMORY_IN_PRODUCTION =
+  'config/auth.ts: session.driver "memory" keeps accounts and sessions in memory, which is refused in production (they would be lost on every restart, and each server would have its own). Remove session.driver to keep them in the app\'s database.'
+
+/** Is this `APP_ENV` production? */
+const isProduction = (environment: string | undefined): boolean =>
+  environment?.trim().toLowerCase() === 'production'
+
+/** The engine family of a driver or dialect name, or the name itself when auth has no store for it. */
+function engineName(name: string | undefined): string | undefined {
+  if (isPostgresName(name)) return 'postgres'
+  if (name === 'mysql' || name === 'mariadb') return 'mysql'
+  return name
+}
+
+async function mysqlIdentity(
+  options: AppIdentityOptions,
+  native: NativeFactory,
+  resolved: DatabaseSettings | undefined,
+): Promise<AppIdentity> {
+  const appKey = requireAppKey(options)
+  const shared = options.frameworkConnection?.()
+  let connection: MysqlConnectionLike
+  let close: () => Promise<void> = async () => undefined
+  if (shared !== undefined && isMysqlDialect(shared.grammar.dialect)) {
+    // The app's own connection: one pool, the settings the framework resolved from `.env`.
+    connection = shared
+  } else {
+    if (resolved === undefined)
+      throw new IdentitySetupError(
+        'config/database.ts: MySQL and MariaDB are read from the flat config/database.ts (default, host, port, database, username; DB_PASSWORD / DB_URL in .env), not from a `connection` object. Use the shape `node strut install:auth` and new apps have.',
+      )
+    const { openDatabase } = await import('@strutvane/framework/database')
+    const opened = await importOrExplain(
+      () => openDatabase(resolved),
+      'mysql2',
+      'Install it: npm install mysql2 (it is the MySQL and MariaDB driver).',
+    )
+    connection = opened
+    close = () => opened.close()
+  }
+  try {
+    const tablesMissing = async (): Promise<boolean> => {
+      try {
+        await connection.run(await schemaProbe())
+        return false
+      } catch (error) {
+        if (isMissingSchemaError(error)) return true
+        throw error
+      }
+    }
+    if (options.verifyTables !== false && (await tablesMissing()))
+      throw new IdentitySetupError(MIGRATIONS_HINT)
+    const { mysqlAuthStore, mysqlCounterStore } = await import('../engine/store/mysql.ts')
+    const store = mysqlAuthStore(connection)
+    if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
+    const engine = native({ appKey, store, counters: mysqlCounterStore(connection) })
+    return { engine, native: engine, driver: 'database', dialect: 'mysql', tablesMissing, close }
+  } catch (error) {
+    await close().catch(() => undefined)
+    throw error
+  }
+}
+
+const isMysqlDialect = (dialect: string): boolean => dialect === 'mysql' || dialect === 'mariadb'
+
+/** {@link SCHEMA_PROBE} as an ORM fragment (identifiers quoted for the engine). */
+async function schemaProbe() {
+  const { sql } = await import('@strutvane/framework/database')
+  return sql`SELECT ${sql.join(
+    USER_COLUMNS.map((c) => sql`${sql.id('users')}.${sql.id(c)}`),
+    ', ',
+  )} FROM ${sql.join(
+    NATIVE_TABLES.map((t) => sql.id(t)),
+    ', ',
+  )} LIMIT 0`
+}
+
+/** A missing table or column, as MySQL and MariaDB report it (anywhere in the cause chain). */
+function isMissingSchemaError(error: unknown): boolean {
+  for (let e: unknown = error, depth = 0; e instanceof Error && depth < 5; depth++) {
+    const { code, errno } = e as { code?: unknown; errno?: unknown }
+    if (code === 'ER_NO_SUCH_TABLE' || code === 'ER_BAD_FIELD_ERROR') return true
+    if (errno === 1146 || errno === 1054) return true
+    e = (e as { cause?: unknown }).cause
+  }
+  return false
 }
 
 async function postgresIdentity(
   options: AppIdentityOptions,
   native: NativeFactory,
+  resolved: DatabaseSettings | undefined,
 ): Promise<AppIdentity> {
   const appKey = requireAppKey(options)
   let client: PostgresClient
@@ -349,9 +502,11 @@ async function postgresIdentity(
     )
     const Pool = (pg.default ?? pg).Pool
     const pool = new Pool(
-      isFlatShape(options.database)
-        ? poolOptionsFromSettings(await flatSettings(options))
-        : poolOptionsFrom(options.database),
+      resolved !== undefined
+        ? poolOptionsFromSettings(resolved)
+        : isFlatShape(options.database)
+          ? poolOptionsFromSettings(await flatSettings(options))
+          : poolOptionsFrom(options.database),
     )
     // An idle client losing its connection must not crash the process.
     pool.on('error', (error: Error) =>
@@ -393,10 +548,11 @@ async function postgresIdentity(
 async function sqliteIdentity(
   options: AppIdentityOptions,
   native: NativeFactory,
+  resolved: DatabaseSettings | undefined,
 ): Promise<AppIdentity> {
   const appKey = requireAppKey(options)
   const file = isFlatShape(options.database)
-    ? sqliteFile((await flatSettings(options)).filename)
+    ? sqliteFile((resolved ?? (await flatSettings(options))).filename)
     : sqliteFileFrom(options.database, options.root ?? process.cwd())
   if (file === undefined)
     throw new IdentitySetupError(

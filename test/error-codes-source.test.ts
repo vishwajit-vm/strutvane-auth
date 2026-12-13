@@ -53,6 +53,9 @@ const NOT_OURS: ReadonlySet<string> = new Set([
   // Node's own module-resolution error codes, compared when probing an optional peer.
   'identity/app-identity.ts:ERR_MODULE_NOT_FOUND',
   'identity/app-identity.ts:MODULE_NOT_FOUND',
+  // mysql2's error codes for a missing table or column (MySQL and MariaDB), compared at boot.
+  'identity/app-identity.ts:ER_NO_SUCH_TABLE',
+  'identity/app-identity.ts:ER_BAD_FIELD_ERROR',
   // A Node process-warning code (`process.emitWarning`), uppercase by Node convention like the
   // framework's `STRUTVANE_UPPERCASE_ERROR_CODE`; it never reaches a client.
   'identity/better-auth.ts:STRUTVANE_AUTH_BETTER_AUTH',

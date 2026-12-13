@@ -1,5 +1,17 @@
 # @strutvane/auth
 
+## 0.5.1
+
+### Patch Changes
+
+- Sign-in works on every database the installer offers, and never silently keeps accounts in memory (acceptance 2026-12-13, N-02 and N-03).
+  
+  - **MySQL and MariaDB (N-03).** The native engine now keeps accounts, sessions, tokens, passkeys, teams and rate-limit counters in MySQL and MariaDB, on the same tables `node strut auth:migration` copies, through the framework's own ORM connection (the app's `DatabaseConnectionToken` when it is bound, so there is one pool). Before, a MySQL app (the installer's default) kept accounts in memory with only a warning, so nobody could sign in, even in production. Text compares byte for byte whatever the column collation, and the single-use, last-owner and counter operations are atomic under parallel connections.
+  - **Never in memory by accident.** Once a database is configured, auth runs on it or stops the boot with the fix: an engine it has no store for, a session driver that isn't built, missing tables or an unreachable server. In production nothing is kept in memory, not even with `session: { driver: 'memory' }`, and an app with no database at all is refused. In-memory identity remains for tests that ask for it.
+  - **A password kept only in `.env` (N-02).** Auth read `DB_PASSWORD` (and every other `DB_*` key) from `process.env`, which the framework's `Application` does not fill from `.env`, so PostgreSQL apps with a password failed to boot (`doctor`, `dev`, `build`, `start`). The provider now passes the environment the app booted with (`app.env()`: the process environment over `.env`) to the framework's own database reader.
+  - **Filtering resources that have no auth policy.** With the role map alone (`admin: ['*']`), `filterableFields(admin, 'projects')` was empty although `can(admin, 'projects.viewAny')` was allowed, so admins saw no chart metrics and could not filter or sort. The provider now reads the readable fields of the app's generated `.strutvane/resources.json`: a role that may view the resource gets every non-hidden field, anyone else none. New `createPermissionProvider` option `resourceFields`.
+  - The deprecated Better Auth adapter's warning no longer says it is removed "no earlier than 0.3".
+
 ## 0.5.0
 
 ### Minor Changes

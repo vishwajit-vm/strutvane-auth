@@ -43,7 +43,7 @@ export type SocialProviderConfig = Readonly<Record<string, string | undefined>>
 export interface AuthConfig {
   /**
    * The identity engine. `native` (the default, ADR-0023) is Strutvane's own engine. `better-auth`
-   * is the v1 adapter, **deprecated**: it logs a warning and is removed no earlier than 0.3.
+   * is the v1 adapter, **deprecated**: it logs a warning and will be removed in a later minor release.
    */
   readonly identity?: 'native' | 'better-auth'
   /**
