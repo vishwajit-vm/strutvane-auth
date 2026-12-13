@@ -4,7 +4,7 @@
 
 **Enterprise authentication and authorization for TypeScript apps: Strutvane's own identity engine (passwords, email links, 2FA, passkeys, API tokens, teams, impersonation), RBAC/ABAC compiled to SQL, multi-tenancy with row-level security and audit.**
 
-[![Status: 0.3](https://img.shields.io/badge/status-0.3-orange)](https://github.com/vishwajit-vm/strutvane/blob/main/docs/14-roadmap.md)
+[![npm](https://img.shields.io/npm/v/@strutvane/auth)](https://www.npmjs.com/package/@strutvane/auth)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Part of Strutvane](https://img.shields.io/badge/ecosystem-Strutvane-1f3a5f)](https://github.com/vishwajit-vm/strutvane)
@@ -12,13 +12,13 @@
 </div>
 
 > [!NOTE]
-> **Status: `0.3` (plain 0.x versions: still changing before 1.0): the native identity engine ([ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md)), authorization, tenancy and audit are implemented, tested and on npm.** It follows [ADR-0007](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0007-tenancy-rls-enforcement-rules.md) (tenancy) and [ADR-0008](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0008-policy-predicates-two-valued-semantics.md) (policy semantics). Coming from v1? See [Migrating from v1](#migrating-from-v1-better-auth--native).
+> **Status: released on npm in plain 0.x versions (0.5.0, 0.5.1, …), on the 0.5 core train with `@strutvane/framework` 0.5; the API can still change before 1.0. The native identity engine ([ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md)), authorization, tenancy and audit are implemented, tested and on npm.** It follows [ADR-0007](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0007-tenancy-rls-enforcement-rules.md) (tenancy) and [ADR-0008](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0008-policy-predicates-two-valued-semantics.md) (policy semantics). Coming from v1? See [Migrating from v1](#migrating-from-v1-better-auth--native).
 
 ## What it is
 
 Strutvane Auth is part of **[Strutvane](https://github.com/vishwajit-vm/strutvane)**, a TypeScript framework and package ecosystem for building enterprise B2B applications. It works **standalone** in any Node app, or **integrated** with `@strutvane/framework`, which talks to it only through the contracts `PermissionProvider` (so the two never import each other).
 
-It peer-depends on [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) (`^0.4.0`, the 0.4 core train), so an app has exactly one kernel. Its one runtime dependency is `@simplewebauthn/server` (MIT), for passkeys. `pg`, Hono, Vitest and `better-auth` (for the deprecated adapter) are optional peers, used only by the subpaths that need them. It needs Node.js 24.3 or newer.
+It peer-depends on [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) (`^0.5.0`, the 0.5 core train), so an app has exactly one kernel. Its one runtime dependency is `@simplewebauthn/server` (MIT), for passkeys. `pg`, Hono, Vitest and `better-auth` (for the deprecated adapter) are optional peers, used only by the subpaths that need them. It needs Node.js 24.3 or newer.
 
 ## What's inside
 
@@ -28,7 +28,7 @@ It peer-depends on [`@strutvane/framework`](https://github.com/vishwajit-vm/stru
 | `@strutvane/auth/sql` | `compileToSql`: a policy or UI filter → a parameterised, two-valued, NULL-safe Postgres `WHERE` fragment. |
 | `@strutvane/auth/postgres` | The PostgreSQL identity store (`postgresAuthStore`, `postgresCounterStore`, `pgPoolClient`, `pgliteClient`, `frameworkDatabaseClient`), `withTenant`, RESTRICTIVE row-level-security and role migration SQL, `tenancyAudit` and the `findSessionSet` lint. |
 | `@strutvane/auth/sqlite` | The SQLite identity store on `node:sqlite`. |
-| `@strutvane/auth/better-auth` | **Deprecated** (ADR-0023): the v1 Better Auth adapter (needs `better-auth` and `pg`), removed no earlier than 0.3. |
+| `@strutvane/auth/better-auth` | **Deprecated** (ADR-0023): the v1 Better Auth adapter (needs `better-auth` and `pg`), to be removed in a later release. |
 | `@strutvane/auth/hono`, `@strutvane/auth/node` | Auth middleware for Hono, and for `node:http` / Express (connect-style). |
 | `@strutvane/auth/testing` | The identity-engine contract suite (run it against any engine) and test helpers. |
 | `@strutvane/auth/provider`, `/admin`, `/commands` | The Strutvane app provider, the seeder API and the CLI commands. |
@@ -201,7 +201,15 @@ Per-IP rate limits need the socket peer address (`attachRequestMeta`, done by th
 
 ## In a Strutvane app
 
-The app lists the provider in `bootstrap/providers.ts` (`import auth from '@strutvane/auth/provider'`, then `auth` in the list). An app created with sign-in has it already (the skeleton writes it); for any other app run `node strut install:auth`: it registers the provider, copies the migrations and writes `config/auth.ts` when there is none, and running it again changes nothing. With a framework older than 0.2.0-next.2 (no app patcher) it prints the two lines to add instead of editing the file. Then `node strut migrate`.
+The app lists the provider in `bootstrap/providers.ts` (`import auth from '@strutvane/auth/provider'`, then `auth` in the list). An app created with sign-in has it already (the skeleton writes it); for any other app:
+
+```bash
+node strut add auth        # installs @strutvane/auth with the app's package manager and checks it fits the framework
+node strut install:auth    # registers the provider, copies the migrations, writes config/auth.ts if missing
+node strut migrate
+```
+
+`install:auth` is auth's own command, so it also works when the package was installed some other way (`npm install @strutvane/auth`); running it again changes nothing. `node strut add auth` does not run it for you yet, because auth ships it as a command rather than as a `strutvane.installer`.
 
 The provider connects to the app only through the framework kernel (container tokens, hooks, events), never by importing another product package:
 
@@ -219,7 +227,7 @@ The provider connects to the app only through the framework kernel (container to
   - the v1 endpoints, kept so existing clients keep working: `POST /sign-up` (only with `registration`), `/sign-in`, `/sign-out`, `GET /me`, and with tenancy `POST|GET /tenants`, `POST /switch-tenant` and the member endpoints `GET|POST /tenants/:id/members`, `DELETE /tenants/:id/members/:userId`.
 
   Unsafe requests must come from the app's own origin (on top of the framework's CSRF check), bodies must be `application/json` and are cut off at 16 KiB, and failures are RFC 9457 problems.
-- **Tenants are teams.** A tenant's creator is its `owner`, held inside that tenant only (`owner` is never a platform role, and `admin` never a tenant role). The last owner can be neither removed nor demoted: the guard is one atomic store operation. Teams created before 0.2.0-next.2 held `admin`; a persistent store moves them to `owner` on boot.
+- **Tenants are teams.** A tenant's creator is its `owner`, held inside that tenant only (`owner` is never a platform role, and `admin` never a tenant role). The last owner can be neither removed nor demoted: the guard is one atomic store operation. Teams created by early 0.2 pre-releases held `admin`; a persistent store moves them to `owner` on boot.
 - **Seed admin:** the `seedAdmin` account is created once at boot, and its role (`seedAdmin.role`, default `admin`) is stored with the account (`user_roles`). Self-registered users get `defaultRoles`.
 - **Mail:** bind a mailer under `AuthMailerToken` (`{ send(mail) }`); an app created with sign-in binds one (`app/providers/auth-mail.provider.ts`). Without one, mails are dropped with a warning that names only the mail kind, never the link.
 - **API tokens** (`apiTokens` on): `Authorization: Bearer svp_…` authenticates every route as the token's user, with their platform roles, outside any team. A bearer request never falls back to the session cookie: a missing, wrong, expired or revoked token is an anonymous request. The token's abilities travel with the actor (`attrs.tokenAbilities`) as a ceiling: `PermissionProviderToken` allows an action only when the policy or role map allows it AND an ability covers it (`*`, `invoice.*`, `invoice.view`; Sanctum's `policy AND tokenCan`). The framework's own policy gate (`ResourceController`, class policies) does not read token abilities yet, so a token limited to some abilities is refused on the app's routes with 403 `insufficient_token_ability` (fail closed); a token with every ability (`*`, the default) works everywhere its user may go. The auth API's own `GET {api}/auth/api/me` answers for any valid token.
@@ -254,7 +262,7 @@ The provider connects to the app only through the framework kernel (container to
     await idp.close()
   }
   ```
-- **Commands:** `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email <email> [--name] [--role <role>]… [--verified] [--password-env VAR]` (an account that can sign in: `--role` gives it roles from `config/auth.ts`, an unknown one is refused before anything is written; `--verified` marks the email as confirmed, so email verification does not hold its first sign-in, and without it the command says so; `--name` defaults to the part before the @; the password is asked twice, hidden, in a terminal or read from that environment variable, never a flag), `auth:user:password <email>` (below), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
+- **Commands:** `node strut add auth` installs the package; then `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email <email> [--name] [--role <role>]… [--verified] [--password-env VAR]` (an account that can sign in: `--role` gives it roles from `config/auth.ts`, an unknown one is refused before anything is written; `--verified` marks the email as confirmed, so email verification does not hold its first sign-in, and without it the command says so; `--name` defaults to the part before the @; the password is asked twice, hidden, in a terminal or read from that environment variable, never a flag), `auth:user:password <email>` (below), `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role`.
 - **Set a password: `node strut auth:user:password <email>`** (or `--email <email>`). For an account that already exists, for example the first admin whose one-time password was never shown, or anyone locked out of a local app:
 
   ```text
@@ -270,7 +278,7 @@ The provider connects to the app only through the framework kernel (container to
 
 ## Migrating from v1 (Better Auth → native)
 
-Version 0.2 makes the native engine the default ([ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md)). The Better Auth adapter still exists, deprecated, at `@strutvane/auth/better-auth`. It prints one `DeprecationWarning` (code `STRUTVANE_AUTH_BETTER_AUTH`) and will be removed no earlier than 0.3. These v1 findings remain open on it: raw session and reset tokens in the database, a `__Secure-` (not `__Host-`) cookie, no session rotation on tenant switch, `trustedOrigins` not passed through, and `session.idleMinutes` ignored.
+Version 0.2 makes the native engine the default ([ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md)). The Better Auth adapter still exists, deprecated, at `@strutvane/auth/better-auth`. It prints one `DeprecationWarning` (code `STRUTVANE_AUTH_BETTER_AUTH`) and will be removed in a later release. These v1 findings remain open on it: raw session and reset tokens in the database, a `__Secure-` (not `__Host-`) cookie, no session rotation on tenant switch, `trustedOrigins` not passed through, and `session.idleMinutes` ignored.
 
 To move an app:
 
@@ -296,16 +304,19 @@ To move an app:
 - **Untrusted filters are bounded**: node count, depth, list length and string length are capped before any work is done.
 - **Rate limits can't be bypassed with a forged `X-Forwarded-For`.** The client IP comes from the socket peer and only trusted proxies are believed. Sign-in is limited per IP (IPv6 per `/64`) and per account. Requests without a known IP share one fallback bucket instead of skipping the limit. Keys are counted in order and counting stops at the first refusal, so an attempt the IP limit already refused never counts against the account (or its lockout): one limited client can't keep someone else's account locked. The in-memory store evicts expired windows first and never evicts per-account counters before per-IP ones.
 - **Sessions:** the cookie holds a random id and the database holds only its keyed digest. A new session on every sign-in (no fixation) and on every privilege change (team creation and switch). Idle (2 h) and absolute (12 h) timeouts, and server-side revocation. A password reset (and the first mailbox proof of a never-verified account) revokes every session, token and outstanding link and removes passkeys and TOTP. Common passwords (the built-in offline list, ignoring case and spaces, and one-character repeats) are refused wherever a password is set, by default (decision #142); `passwords: { rejectCommon: false }` in `config/auth.ts` turns that off, and a `passwordCheck` given to `createAuth()` (for example `rangeBreachCheck`) replaces it. A password change in settings revokes other sessions and tokens and keeps passkeys and TOTP unless `passwords.keepSecondFactorsOnChange: false`. Reset, email-link and sign-up requests do the same work for unknown accounts and answer the same. Deleting a user removes its auth rows in the same transaction (`deleteUserAuthRows` for code that deletes users directly). Every cookie feature needs an https `appUrl` outside local development. On https, cookies are `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`.
+- **Cross-origin requests are refused by default.** The state-changing auth endpoints accept an `Origin` only when it is the app URL, the request's own origin or one in `auth.trustedOrigins`. That list covers sign-in and the other calls made before a session exists. Every later write carries the session cookie, so the framework's CSRF check (which runs first) also needs its token and, since framework 0.5, an `Origin` the framework trusts. A front end on another origin goes in both lists: `trustedOrigins` in `config/auth.ts`, and `.withMiddleware((m) => m.validateCsrfTokens({ origins: ['https://spa.example.com'] }))` in `bootstrap/app.ts`. Otherwise it can sign in but gets 419 `csrf_token_mismatch` on its next write ([`test/csrf-origins.test.ts`](test/csrf-origins.test.ts)).
 - **Audit records redact** passwords, tokens and secrets (plus any fields you name), keeping only the fact that they changed.
 - Attack-style tests (IDOR, role tampering, cross-tenant CRUD, header spoofing, SQL injection, session fixation, hostile filters) run on every CI build. See [`test/vapt.test.ts`](test/vapt.test.ts) and [`test/security-regressions.test.ts`](test/security-regressions.test.ts).
 
 ## Not built yet
 
-- Screens (login, 2FA challenge, settings) and the `add auth` installer. Also: email change, and the `tokens:prune` and `auth:clear-resets` commands.
+- Screens beyond what `@strutvane/ui` draws: ui has sign-in, email verification, forgot and reset password and the password re-prompt; the two-factor challenge, account settings (sessions, passkeys, API tokens, two-factor setup) and team management have no screens yet. Also: email change, and the `tokens:prune` and `auth:clear-resets` commands.
+- A `strutvane.installer`, so that `node strut add auth` also does what `install:auth` does.
 - Hashing and signing through the framework's `Hash` and keyring, and `APP_PREVIOUS_KEYS` (key rotation without signing everyone out). The framework doesn't provide these yet, so the engine uses its own scrypt hasher and HKDF key ring behind the same ports.
 - A forced password change for generated admin passwords (CONSISTENCY #29), and impersonation by the `impersonate` ability instead of the `admin` role (#70).
 - The ORM-backed store and a MySQL store (both wait for the framework ORM).
-- OIDC/SAML SSO, SCIM and social login (the `sso` and `social-login` add-ons).
+- OIDC/SAML SSO and SCIM (the planned `sso` add-on).
+- Social sign-in through auth itself. [`@strutvane/social-login`](https://github.com/vishwajit-vm/strutvane-social-login) exists as its own add-on, but auth doesn't provide the `SocialAccounts` contract it asks for yet, so the app writes that small adapter over its identity tables (see that package's README).
 - Schema-per-tenant and database-per-tenant strategies (only `shared` + RLS is implemented).
 
 ## Installation
@@ -340,11 +351,12 @@ Shared configs (`tsconfig.base.json`, `biome.base.json`, `vitest.shared.ts`, CI 
 | [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) | Backend & database core, kernel, contracts, CLI and devkit |
 | [`@strutvane/auth`](https://github.com/vishwajit-vm/strutvane-auth) | Authentication, authorization, tenancy, audit (this repo) |
 | [`@strutvane/ui`](https://github.com/vishwajit-vm/strutvane-ui) | Metadata-driven frontend |
-| [`@strutvane/logs`](https://github.com/vishwajit-vm/strutvane-logs) | Zero-config logging + built-in log viewer (default) |
+| [`@strutvane/log-viewer`](https://github.com/vishwajit-vm/strutvane-log-viewer) | The log viewer UI (logging itself is built into the framework) |
 | [`create-strutvane`](https://github.com/vishwajit-vm/create-strutvane) | Project starter |
 
 ## Documentation
 
+- **Strutvane docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
 - **Package specification:** [07-package-auth.md](https://github.com/vishwajit-vm/strutvane/blob/main/docs/07-package-auth.md)
 - **Decisions:** [ADR-0007](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0007-tenancy-rls-enforcement-rules.md) (tenancy), [ADR-0008](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0008-policy-predicates-two-valued-semantics.md) (policy semantics), [ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md) (native identity engine)
 - **Ecosystem blueprint:** [strutvane/docs](https://github.com/vishwajit-vm/strutvane/tree/main/docs), starting with the [executive summary](https://github.com/vishwajit-vm/strutvane/blob/main/docs/00-executive-summary.md)

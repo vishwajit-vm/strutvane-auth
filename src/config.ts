@@ -120,6 +120,12 @@ export interface AuthConfig {
    * Extra origins allowed to call the state-changing auth endpoints (e.g. a SPA served from
    * another origin: `['https://app.example.com']`). The app URL and the request's own origin are
    * always allowed.
+   *
+   * This list decides sign-in, sign-up and the other calls made before a session exists. Once
+   * signed in, every write carries the session cookie, and framework 0.5+ refuses a
+   * cookie-carrying write whose `Origin` is not one of its own trusted CSRF origins (419
+   * `csrf_token_mismatch`), before auth sees it. So list a cross-origin front end there too,
+   * in `bootstrap/app.ts`: `.withMiddleware((m) => m.validateCsrfTokens({ origins: [...] }))`.
    */
   readonly trustedOrigins?: readonly string[]
   /**
