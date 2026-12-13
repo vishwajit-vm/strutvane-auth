@@ -50,8 +50,10 @@ export interface StrutvanePermissionProvider extends PermissionProvider {
   /**
    * The fields `actor` may filter, sort and search `resourceType` on: exactly the fields the
    * policy lets them read (`Policy.filterableFields`), so a hidden field cannot be inferred one
-   * comparison at a time. A resource without a policy uses its `options.schemas` entry (no field
-   * rules: every column); an unknown resource returns an empty set (fail closed).
+   * comparison at a time. A resource without a policy is decided by the role map alone: an actor
+   * whose roles may view it (`viewAny` or `view`) gets every field of its `options.schemas` entry,
+   * else of its `options.resourceFields` entry (no field rules); anyone else, and every unknown
+   * resource, gets an empty set (fail closed).
    */
   filterableFields(actor: Actor | null, resourceType: string): Promise<ReadonlySet<string>>
 }
@@ -65,6 +67,13 @@ export interface PermissionProviderOptions {
    * the in-tenant wildcard bound to them. Resources with a policy use the policy's schema.
    */
   readonly schemas?: Readonly<Record<string, ModelSchema>>
+  /**
+   * The readable field names of resources that have neither a policy nor a schema here: in an app,
+   * the non-hidden fields of `.strutvane/resources.json` (see `resource-fields.ts`). Only
+   * {@link StrutvanePermissionProvider.filterableFields} reads them, for an actor whose roles may
+   * view the resource; they grant nothing by themselves.
+   */
+  readonly resourceFields?: Readonly<Record<string, readonly string[]>>
 }
 
 const isLayer = (v: RoleMapConfig | RoleLayer): v is RoleLayer =>
@@ -96,6 +105,9 @@ export function createPermissionProvider(
   const schemas = new Map<string, ModelSchema>()
   for (const [resource, schema] of Object.entries(options.schemas ?? {}))
     schemas.set(resource, defineSchema(schema))
+  const resourceFields = new Map<string, readonly string[]>()
+  for (const [resource, fields] of Object.entries(options.resourceFields ?? {}))
+    resourceFields.set(resource, Object.freeze([...fields]))
 
   /**
    * An empty policy for a resource that only the role map grants: the same combination engine
@@ -166,12 +178,20 @@ export function createPermissionProvider(
       actor: Actor | null,
       resourceType: string,
     ): Promise<ReadonlySet<string>> {
-      const policy =
-        typeof resourceType !== 'string'
-          ? undefined
-          : (byResource.get(resourceType) ??
-            (schemas.has(resourceType) ? roleOnlyPolicy(resourceType) : undefined))
-      return Object.freeze(new Set(policy ? policy.filterableFields(actor) : []))
+      if (typeof resourceType !== 'string') return Object.freeze(new Set<string>())
+      const policy = byResource.get(resourceType)
+      if (policy) return Object.freeze(new Set(policy.filterableFields(actor)))
+      // Role-only: readable only for an actor whose roles grant viewing the resource (token
+      // abilities included; a row-conditional grant such as `own` counts, its rows are filtered
+      // by `filterFor`), so no one learns values through filters on a resource they can't list.
+      const views = ['viewAny', 'view'].some(
+        (name) => !('reason' in resolve(actor, `${resourceType}.${name}`, resourceType)),
+      )
+      if (!views) return Object.freeze(new Set<string>())
+      const fields = schemas.has(resourceType)
+        ? roleOnlyPolicy(resourceType).filterableFields(actor)
+        : (resourceFields.get(resourceType) ?? [])
+      return Object.freeze(new Set(fields))
     },
     async filterFor(
       actor: Actor | null,

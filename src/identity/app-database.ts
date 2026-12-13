@@ -3,7 +3,9 @@
  *
  * Why this exists: the skeleton's `config/database.ts` (framework 0.2) is flat (`default`, `host`,
  * `port`, `database`, `username`, `socket`, `sslmode`, `ssl_ca`, `test_database`) and holds no
- * secret: `DB_PASSWORD` and `DB_URL` are read from the environment when a connection opens. Auth
+ * secret: `DB_PASSWORD` and `DB_URL` are read from the environment when a connection opens: the
+ * environment the app booted with (process environment + `.env`, passed in as `env`), which is not
+ * `process.env` inside a running app (acceptance N-02). Auth
  * opens its own small pool (PostgreSQL) or the same file (SQLite), so it must resolve exactly the
  * database the framework, `node strut migrate` and the seeders use. Rather than re-implement those
  * rules (URL parsing, TLS modes, production refusals, the test database), this hands the same
@@ -43,6 +45,35 @@ const CONFIG_KEYS: readonly (readonly [string, string])[] = [
   ['socket', 'DB_SOCKET'],
   ['sslmode', 'DB_SSLMODE'],
   ['ssl_ca', 'DB_SSL_CA'],
+]
+
+/**
+ * Every environment key the framework's `databaseSettings` reads for the default connection
+ * (framework 0.5), plus `APP_ENV` and `APP_KEY`. The provider copies these from the framework's
+ * loaded environment (`app.env(name)`: process environment + `.env`), so auth connects with exactly
+ * the values the app does; `test/app-database.test.ts` checks the list against the framework.
+ */
+export const DATABASE_ENV_KEYS: readonly string[] = [
+  'APP_ENV',
+  'APP_KEY',
+  'DB_CONNECTION',
+  'DB_URL',
+  'DB_HOST',
+  'DB_PORT',
+  'DB_DATABASE',
+  'DB_USERNAME',
+  'DB_PASSWORD',
+  'DB_SOCKET',
+  'DB_SSLMODE',
+  'DB_SSL_CA',
+  'DB_UNSAFE_NO_TLS',
+  'DB_UNSAFE_PRIVILEGED_ROLE',
+  'DB_STATEMENT_TIMEOUT_MS',
+  'DB_QUERY_CANCEL',
+  'DB_MAX_CANCELS',
+  'DB_MIGRATION_URL',
+  'DB_MIGRATION_USERNAME',
+  'DB_MIGRATION_PASSWORD',
 ]
 
 /** How long a pool waits for a database connection before failing (fail closed). */

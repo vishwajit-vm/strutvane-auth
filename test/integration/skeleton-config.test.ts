@@ -11,7 +11,7 @@ import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Env } from '@strutvane/framework'
+import { Application, defineConfig, Env } from '@strutvane/framework'
 import type { Actor } from '@strutvane/framework/contracts'
 import { createApp, HooksToken } from '@strutvane/framework/core'
 import { Connection, pgDriver, replayInSandbox, runMigrations } from '@strutvane/framework/database'
@@ -139,6 +139,47 @@ describe('a skeleton app on PostgreSQL', () => {
       expect(response.response?.status).toBe(200)
     } finally {
       await app.shutdown()
+    }
+  })
+
+  // Acceptance 2026-12-13 N-02: the framework's Application reads `.env` without copying it into
+  // process.env, so auth's own pool connected without DB_PASSWORD ("client password must be a
+  // string") and doctor, dev, build and start all failed. Here DB_PASSWORD is ONLY in `.env`.
+  test('the framework Application with DB_PASSWORD only in .env boots and signs the account in', async () => {
+    // Earlier CLI tests loaded .env into process.env; take it out for this test, then put it back.
+    const before = { ...process.env }
+    for (const key of Object.keys(process.env))
+      if (/^(?:DB_|APP_)/.test(key)) delete process.env[key]
+    type Definition = ReturnType<typeof defineConfig>
+    const load = async (name: string): Promise<Definition> =>
+      (
+        (await import(pathToFileURL(join(root, 'config', `${name}.ts`)).href)) as {
+          default: Definition
+        }
+      ).default
+    const app = Application.configure({ basePath: root })
+      .withConfig({
+        app: await load('app'),
+        database: await load('database'),
+        auth: defineConfig(() => ({})),
+      })
+      .withProviders([createAuthProvider()])
+      .withRouting({ apiPrefix: '/api' })
+      .create()
+    try {
+      await app.boot()
+      expect(process.env['DB_PASSWORD']).toBeUndefined()
+      const response = await app.handle(
+        new Request(`${APP}/api/auth/sign-in`, {
+          method: 'POST',
+          headers: { origin: APP, 'content-type': 'application/json' },
+          body: JSON.stringify({ email: 'ada@acme.test', password: PASSWORD }),
+        }),
+      )
+      expect(response.status).toBe(200)
+    } finally {
+      await app.shutdown()
+      Object.assign(process.env, before)
     }
   })
 

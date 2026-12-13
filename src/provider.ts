@@ -55,7 +55,12 @@
  *
  * @module
  */
-import { DatabaseToken, SessionCookieToken, sessionCookieName } from '@strutvane/framework'
+import {
+  DatabaseConnectionToken,
+  DatabaseToken,
+  SessionCookieToken,
+  sessionCookieName,
+} from '@strutvane/framework'
 import { type Actor, HTTP_HOOKS, type HttpRequestHookPayload } from '@strutvane/framework/contracts'
 import {
   type Application,
@@ -78,6 +83,7 @@ import { domainEventSink } from './events.ts'
 import { registerFieldRules } from './field-rules.ts'
 import { resolveClientIp, trustedProxies } from './http/client-ip.ts'
 import { attachRequestMeta } from './http/request-meta.ts'
+import { DATABASE_ENV_KEYS, type EnvRecord } from './identity/app-database.ts'
 import {
   type AppDatabaseSection,
   type AppIdentity,
@@ -90,6 +96,7 @@ import { authenticateRequest, problemResponse } from './middleware/core.ts'
 import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
+import { readResourceFields } from './resource-fields.ts'
 import { headerResolver, sessionResolver } from './tenancy/resolver.ts'
 import { tokenAbilitiesOf } from './token-abilities.ts'
 import { AuthMailerToken } from './tokens.ts'
@@ -116,6 +123,27 @@ const section = <T>(app: Application, name: string): T | undefined =>
 /** `config/app.ts` `env` (APP_ENV), when the app sets one. */
 const envName = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value : undefined
+
+/** `app.environment` of the framework's `Application` (APP_ENV, resolved), when it has one. */
+const appEnvironment = (app: Application): string | undefined =>
+  envName((app as { readonly environment?: unknown }).environment)
+
+/**
+ * The environment the framework's `Application` booted with: the process environment with `.env`
+ * under it, read through its public `app.env(name)`. The framework does not copy `.env` into
+ * `process.env`, so reading `DB_PASSWORD` from `process.env` alone misses it (acceptance N-02).
+ * `undefined` for a bare core app without `env()` (then `process.env` is used, as before).
+ */
+function frameworkEnv(app: Application): EnvRecord | undefined {
+  const read = (app as { readonly env?: unknown }).env
+  if (typeof read !== 'function') return undefined
+  const out: Record<string, string | undefined> = { ...process.env }
+  for (const key of DATABASE_ENV_KEYS) {
+    const value: unknown = Reflect.apply(read, app, [key])
+    if (typeof value === 'string') out[key] = value
+  }
+  return out
+}
 
 /**
  * Where the API lives: `config/api.ts` `prefix` + an optional `version` segment. By default that is
@@ -388,7 +416,14 @@ export function createAuthProvider(): Provider {
         onFrameworkPolicy: (file) =>
           logger.debug('auth: a framework policy is left to the framework gate', { file }),
       })
-      permissions = createPermissionProvider(policies, { roles })
+      // The fields of resources without an auth policy (the app's generated resources.json), so a
+      // role allowed to view one may also filter and sort it (charts N-08).
+      const resources = readResourceFields(appRoot)
+      for (const problem of resources.problems) logger.warn(`auth: ${problem}`)
+      permissions = createPermissionProvider(policies, {
+        roles,
+        resourceFields: resources.fields,
+      })
       // Field-level read/write rules ride on the framework's resource hooks (integration map §4).
       registerFieldRules(app.make(HooksToken), permissions)
 
@@ -419,15 +454,25 @@ export function createAuthProvider(): Provider {
         trustedOrigins.add(origin)
       }
       const betterAuth = cfg.identity === 'better-auth'
+      // The DB_* values as the framework loaded them: `.env` is not in process.env (N-02).
+      const bootEnv = frameworkEnv(app)
       identity = await createAppIdentity({
         auth: cfg,
         appUrl,
         root,
         database: section<AppDatabaseSection>(app, 'database'),
         frameworkDatabase: app.container.has(DatabaseToken) ? app.make(DatabaseToken) : undefined,
+        // MySQL and MariaDB run on the app's own ORM connection (resolved only when used).
+        frameworkConnection: app.container.has(DatabaseConnectionToken)
+          ? () => app.make(DatabaseConnectionToken)
+          : undefined,
+        env: bootEnv,
         // APP_ENV as the app resolved it: the production TLS rules and the test database.
-        environment: envName(section<{ env?: unknown }>(app, 'app')?.env),
-        appKey: section<{ key?: string }>(app, 'app')?.key || process.env['APP_KEY'],
+        environment: envName(section<{ env?: unknown }>(app, 'app')?.env) ?? appEnvironment(app),
+        appKey:
+          section<{ key?: string }>(app, 'app')?.key ||
+          bootEnv?.['APP_KEY'] ||
+          process.env['APP_KEY'],
         logger,
         engineConfig: engineConfigFrom(cfg, { tenancy: tenancyOn, sessionCookie: cookie.base }),
         mailer,

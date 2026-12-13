@@ -1,0 +1,256 @@
+/**
+ * The store contract: the behaviour every {@link AuthStore} must show (single use, owner scoping,
+ * unique emails and slugs, integer user ids, millisecond times). One list, run on every engine: the
+ * unit suite on memory, SQLite and PGlite (`test/engine/store-contract.test.ts`), the integration
+ * suite on real MySQL 8.4 and MariaDB 11.4 (`test/integration/mysql-identity.test.ts`).
+ *
+ * `make` returns a store on an empty database (a fresh one, or one emptied first).
+ *
+ * @module
+ */
+import { expect, it } from 'vitest'
+import type { AuthStore, UserRecord } from '../../src/engine/ports/store.ts'
+import { isUserId } from '../../src/engine/tokens/formats.ts'
+import { START } from '../engine/helpers/harness.ts'
+
+/** A user id proposal (the SQL stores use their own integer key instead). */
+export const UUID_1 = '00000000-0000-4000-8000-000000000001'
+
+/** A user row with nothing set. */
+export const user = (id: string, email: string): UserRecord => ({
+  id,
+  email,
+  name: 'n',
+  passwordHash: null,
+  emailVerifiedAt: null,
+  twoFactorSecret: null,
+  twoFactorConfirmedAt: null,
+  twoFactorLastStep: null,
+  currentTeamId: null,
+  createdAt: START,
+})
+
+/** Register the contract's tests in the current `describe`. */
+export function storeContract(make: () => AuthStore | Promise<AuthStore>): void {
+  it('emails are unique; createUser reports a conflict instead of throwing', async () => {
+    const s = await make()
+    expect(await s.createUser(user('u1', 'a@b.io'))).toBeDefined()
+    expect(await s.createUser(user('u2', 'a@b.io'))).toBeUndefined()
+  })
+
+  it('advanceTotpStep only moves forward', async () => {
+    const s = await make()
+    const id = (await s.createUser(user(UUID_1, 'a@b.io')))?.id ?? ''
+    expect(await s.advanceTotpStep(id, 10)).toBe(true)
+    expect(await s.advanceTotpStep(id, 10)).toBe(false)
+    expect(await s.advanceTotpStep(id, 9)).toBe(false)
+    expect(await s.advanceTotpStep(id, 11)).toBe(true)
+    expect(await s.advanceTotpStep('missing', 1)).toBe(false)
+  })
+
+  it('user ids are the store\'s (the users table key); malformed ids are "not found", never an error', async () => {
+    const s = await make()
+    const created = await s.createUser(user(UUID_1, 'a@b.io'))
+    expect(created !== undefined && isUserId(created.id)).toBe(true)
+    expect((await s.findUserById(created?.id ?? ''))?.email).toBe('a@b.io')
+    for (const bad of ['abc', '1; DROP TABLE users', '01', '-1', '1.5', '9223372036854775808', ''])
+      expect(await s.findUserById(bad), bad).toBeUndefined()
+    expect(await s.listUserRoles('abc')).toEqual([])
+    await s.updateUser('abc', { name: 'x' })
+    expect(await s.advanceTotpStep('abc', 1)).toBe(false)
+  })
+
+  it("user times round-trip to the millisecond (stored as the framework's timestamps)", async () => {
+    const s = await make()
+    const created = await s.createUser({ ...user(UUID_1, 'a@b.io'), emailVerifiedAt: START + 7 })
+    const id = created?.id ?? ''
+    expect(created?.createdAt).toBe(START)
+    expect(created?.emailVerifiedAt).toBe(START + 7)
+    await s.updateUser(id, { twoFactorConfirmedAt: START + 9, emailVerifiedAt: null, name: 'Ada' })
+    const after = await s.findUserById(id)
+    expect(after?.twoFactorConfirmedAt).toBe(START + 9)
+    expect(after?.emailVerifiedAt).toBeNull()
+    expect(after?.name).toBe('Ada')
+  })
+
+  it('roles belong to the user row', async () => {
+    const s = await make()
+    const id = (await s.createUser(user(UUID_1, 'a@b.io')))?.id ?? ''
+    await s.setUserRoles(id, ['admin', 'admin', 'member'])
+    expect(await s.listUserRoles(id)).toEqual(['admin', 'member'])
+    await s.setUserRoles(id, [])
+    expect(await s.listUserRoles(id)).toEqual([])
+  })
+
+  it('a passkey with a 1024-character credential id (the WebAuthn maximum) is stored and found', async () => {
+    const s = await make()
+    const credentialId = 'A'.repeat(1024)
+    await s.addPasskey({
+      id: 'p-long',
+      userId: 'u1',
+      name: 'x',
+      credentialId,
+      publicKey: 'k',
+      counter: 0,
+      transports: ['usb'],
+      backedUp: true,
+      createdAt: 1,
+      lastUsedAt: null,
+    })
+    expect((await s.findPasskeyByCredentialId(credentialId))?.id).toBe('p-long')
+    expect(await s.findPasskeyByCredentialId(`${credentialId.slice(1)}B`)).toBeUndefined()
+  })
+
+  it('one-time records are single-use and separated by purpose', async () => {
+    const s = await make()
+    await s.putOneTime({
+      digest: 'd',
+      purpose: 'password-reset',
+      userId: 'u1',
+      payload: { a: 'b' },
+      createdAt: 1,
+      expiresAt: 2,
+    })
+    expect(await s.findOneTime('d', 'email-link')).toBeUndefined()
+    expect((await s.findOneTime('d', 'password-reset'))?.payload).toEqual({ a: 'b' })
+    expect(await s.consumeOneTime('d', 'password-reset')).toBeDefined()
+    expect(await s.consumeOneTime('d', 'password-reset')).toBeUndefined()
+  })
+
+  it('recovery codes, tokens and passkeys are owner-scoped', async () => {
+    const s = await make()
+    await s.replaceRecoveryCodes('u1', ['c1', 'c2'])
+    expect(await s.consumeRecoveryCode('u2', 'c1')).toBe(false)
+    expect(await s.consumeRecoveryCode('u1', 'c1')).toBe(true)
+    expect(await s.consumeRecoveryCode('u1', 'c1')).toBe(false)
+    expect(await s.countRecoveryCodes('u1')).toBe(1)
+    await s.addToken({
+      id: 't1',
+      userId: 'u1',
+      name: 'x',
+      digest: 'td',
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+    })
+    expect(await s.deleteToken('u2', 't1')).toBe(false)
+    expect(await s.findTokenByDigest('td')).toBeDefined()
+    expect(await s.deleteToken('u1', 't1')).toBe(true)
+    await s.addPasskey({
+      id: 'p1',
+      userId: 'u1',
+      name: 'x',
+      credentialId: 'c',
+      publicKey: 'k',
+      counter: 0,
+      transports: [],
+      backedUp: false,
+      createdAt: 1,
+      lastUsedAt: null,
+    })
+    expect(await s.deletePasskey('u2', 'p1')).toBe(false)
+    expect(await s.deletePasskey('u1', 'p1')).toBe(true)
+  })
+
+  it('team slugs are unique: a taken slug creates nothing and resolves false', async () => {
+    const s = await make()
+    const owner = (teamId: string) => ({ teamId, userId: 'u1', role: 'admin' })
+    expect(
+      await s.createTeam(
+        { id: 'a', name: 'A', slug: 'acme', personal: false, createdAt: 1 },
+        owner('a'),
+      ),
+    ).toBe(true)
+    expect(
+      await s.createTeam(
+        { id: 'b', name: 'B', slug: 'acme', personal: false, createdAt: 1 },
+        owner('b'),
+      ),
+    ).toBe(false)
+    expect(await s.findTeam('b')).toBeUndefined()
+    expect(await s.findMember('b', 'u1')).toBeUndefined()
+    expect((await s.findTeamBySlug('acme'))?.id).toBe('a')
+    expect(await s.findTeamBySlug('ACME')).toBeUndefined()
+    // Slug-less teams never collide with each other.
+    for (const id of ['c', 'd'])
+      expect(
+        await s.createTeam({ id, name: id, slug: null, personal: true, createdAt: 1 }, owner(id)),
+      ).toBe(true)
+  })
+
+  it('invitations are consumed once', async () => {
+    const s = await make()
+    await s.createTeam(
+      { id: 't', name: 'T', slug: null, personal: false, createdAt: 1 },
+      { teamId: 't', userId: 'u1', role: 'admin' },
+    )
+    await s.addInvitation({
+      id: 'i',
+      teamId: 't',
+      email: 'x@y.io',
+      role: 'member',
+      digest: 'g',
+      invitedBy: 'u1',
+      createdAt: 1,
+      expiresAt: 2,
+    })
+    expect(await s.consumeInvitation('i')).toBeDefined()
+    expect(await s.consumeInvitation('i')).toBeUndefined()
+  })
+
+  it('emails, digests, slugs and roles match byte for byte (no case- or accent-insensitive collation)', async () => {
+    const s = await make()
+    const created = await s.createUser(user(UUID_1, 'jose@b.io'))
+    expect(await s.findUserByEmail('JOSE@b.io')).toBeUndefined()
+    expect(await s.findUserByEmail('jos\u00e9@b.io')).toBeUndefined()
+    expect((await s.findUserByEmail('jose@b.io'))?.id).toBe(created?.id)
+    await s.addToken({
+      id: 't1',
+      userId: 'u1',
+      name: 'x',
+      digest: 'aBcD',
+      abilities: [],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+    })
+    expect(await s.findTokenByDigest('abcd')).toBeUndefined()
+    expect((await s.findTokenByDigest('aBcD'))?.id).toBe('t1')
+    await s.putOneTime({
+      digest: 'xY',
+      purpose: 'password-reset',
+      userId: 'u1',
+      payload: {},
+      createdAt: 1,
+      expiresAt: 2,
+    })
+    expect(await s.consumeOneTime('xy', 'password-reset')).toBeUndefined()
+    expect(await s.consumeOneTime('xY', 'password-reset')).toBeDefined()
+    await s.createTeam(
+      { id: 'tm', name: 'T', slug: 'team', personal: false, createdAt: 1 },
+      { teamId: 'tm', userId: 'u1', role: 'owner' },
+    )
+    expect(await s.findTeamBySlug('TEAM')).toBeUndefined()
+    expect(await s.findMember('TM', 'u1')).toBeUndefined()
+    expect(await s.renameTeamRole('OWNER', 'admin')).toBe(0)
+    expect((await s.findMember('tm', 'u1'))?.role).toBe('owner')
+  })
+
+  it('the last owner of a team cannot be demoted or removed; another owner makes it possible', async () => {
+    const s = await make()
+    await s.createTeam(
+      { id: 'tm', name: 'T', slug: null, personal: false, createdAt: 1 },
+      { teamId: 'tm', userId: 'u1', role: 'owner' },
+    )
+    expect(await s.changeMemberRole('tm', 'u1', 'member')).toBe('last-admin')
+    expect(await s.changeMemberRole('tm', 'u1', null)).toBe('last-admin')
+    expect(await s.changeMemberRole('tm', 'nobody', 'member')).toBe('not-found')
+    await s.putMember({ teamId: 'tm', userId: 'u2', role: 'owner' })
+    expect(await s.changeMemberRole('tm', 'u1', 'member')).toBe('ok')
+    expect((await s.findMember('tm', 'u1'))?.role).toBe('member')
+    expect(await s.changeMemberRole('tm', 'u2', null)).toBe('last-admin')
+    expect(await s.changeMemberRole('tm', 'u1', null)).toBe('ok')
+    expect((await s.listMembers('tm')).map((m) => m.userId)).toEqual(['u2'])
+  })
+}

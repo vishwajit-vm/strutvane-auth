@@ -1,3 +1,32 @@
+# fix/0.5.1-db-engines: @strutvane/auth 0.5.1 (2026-12-13)
+
+Fixes the auth blockers of the 2026-12-13 no-Docker acceptance run (hub
+`packages/_work/_acceptance/ACCEPTANCE-2026-12-13-no-docker.md`):
+- **N-03 (MySQL/MariaDB in memory):** new internal store `src/engine/store/mysql.ts` on the
+  framework ORM `Connection` (the app's `DatabaseConnectionToken`, else `openDatabase` from the
+  same settings). `createAppIdentity` never falls back to memory once a database is configured,
+  and refuses memory in production (explicit `session.driver: 'memory'` included) and an app
+  with no database in production. Unknown engines / unbuilt drivers stop the boot.
+- **N-02 (.env-only DB_PASSWORD):** the provider passes `app.env()` values (`DATABASE_ENV_KEYS`)
+  as `env` to the framework's `databaseSettings`; `environment` falls back to `app.environment`.
+- **charts N-08 (coordinator):** `filterableFields` for role-only resources reads the non-hidden
+  fields of `.strutvane/resources.json` (`src/resource-fields.ts`, `createPermissionProvider`
+  option `resourceFields`), only for actors whose roles grant `viewAny`/`view`.
+- Better Auth deprecation text no longer says "0.3".
+- Tests: store contract moved to `test/support/store-contract.ts` (+2 cases: byte-exact compares,
+  last owner) and run on real MySQL 8.4 / MariaDB 11.4 in `test/integration/mysql-identity.test.ts`
+  (contract, parallel races, createAppIdentity with the password only in `env`, never-memory);
+  `test/integration/skeleton-config.test.ts` boots the framework `Application` with DB_PASSWORD
+  only in `.env` on real PostgreSQL; unit: `test/app-identity.test.ts`, `test/app-database.test.ts`
+  (N-02 without Docker, key list checked against the framework), `test/resource-fields.test.ts`.
+- Gate 2026-12-13 (agent-reported): `npm run ci` exit 0, 65 files / 1,119 tests, coverage
+  94.64 / 90.28 / 95.43 / 96.1; `npm run test:integration` (Docker: PostgreSQL, MySQL 8.4,
+  MariaDB 11.4) 8 files / 114 tests. The first gate run failed once on the error-code scan
+  (mysql2's `ER_BAD_FIELD_ERROR` / `ER_NO_SUCH_TABLE`, now allow-listed as not ours).
+- Open for review: auth now reads the framework-generated `.strutvane/resources.json` (format
+  version 1) directly; the framework has no public runtime API for v2 resource metadata. If the
+  lead prefers a framework token/API, this is the one place to switch.
+
 # feat/framework-0.5: @strutvane/auth 0.5.0 for the 0.5 core train (2026-12-13)
 
 - Peer, dev dependency and `strutvane.compat`: `^0.5.0` / `0.5.0` / `^0.5.0`

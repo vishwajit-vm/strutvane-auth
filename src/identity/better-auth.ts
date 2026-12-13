@@ -63,7 +63,7 @@ import { assertRule, normalizeEmail, type RateLimitStore } from './rate-limit.ts
 
 /** The one-line notice every use of this adapter gets (ADR-0023 §2). */
 export const BETTER_AUTH_DEPRECATION: string =
-  '@strutvane/auth/better-auth is deprecated (ADR-0023) and will be removed no earlier than 0.3: move to the native engine (README, "Migrating from v1"). Still open on this adapter: raw session and reset tokens in the database, a __Secure- (not __Host-) cookie, no session rotation on tenant switch, trustedOrigins not passed, session.idleMinutes ignored.'
+  '@strutvane/auth/better-auth is deprecated (ADR-0023) and will be removed in a later minor release: move to the native engine (README, "Migrating from v1"). Still open on this adapter: raw session and reset tokens in the database, a __Secure- (not __Host-) cookie, no session rotation on tenant switch, trustedOrigins not passed, session.idleMinutes ignored.'
 
 let warned = false
 

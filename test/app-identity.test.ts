@@ -66,6 +66,15 @@ function cli(root: string, flags: Record<string, string> = {}) {
   }
   return { ctx, lines }
 }
+/** A TCP port on 127.0.0.1 that nothing listens on (bound, then released). */
+async function closedPort(): Promise<number> {
+  const server = createServer()
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  return port
+}
+
 const run = (name: string, ctx: AuthCommandContext) => {
   const c = commands.find((x) => x.name === name)
   if (!c) throw new Error(name)
@@ -73,27 +82,91 @@ const run = (name: string, ctx: AuthCommandContext) => {
 }
 
 describe('createAppIdentity: which engine an app runs on', () => {
-  test('memory (default) and unknown drivers use the native engine; unbuilt drivers warn', async () => {
+  test('memory only when asked for, or for a bare app with no database outside production (N-03)', async () => {
     warnings.length = 0
-    const plain = await createAppIdentity({ ...base, auth: {} })
+    const plain = await createAppIdentity({ ...base, auth: {}, environment: 'local' })
     expect(plain.driver).toBe('memory')
     expect(plain.engine.name).toBe('native')
+    expect(warnings.join()).toMatch(/no database is configured/)
     await plain.close()
-    const valkey = await createAppIdentity({ ...base, auth: { session: { driver: 'valkey' } } })
-    expect(valkey.driver).toBe('memory')
-    expect(warnings.join()).toMatch(/"valkey" is not built yet/)
+    const asked = await createAppIdentity({
+      ...base,
+      auth: { session: { driver: 'memory' } },
+      environment: 'testing',
+      database: { default: 'sqlite', database: 'x.sqlite' },
+    })
+    expect(asked.driver).toBe('memory')
+    await asked.close()
+    // Production keeps nothing in memory: not by default, not when asked for.
+    await expect(
+      createAppIdentity({ ...base, auth: {}, environment: 'production' }),
+    ).rejects.toThrow(IdentitySetupError)
+    await expect(
+      createAppIdentity({
+        ...base,
+        auth: { session: { driver: 'memory' } },
+        environment: 'Production',
+      }),
+    ).rejects.toThrow(/refused in production/)
+    // An unbuilt driver, or "database" with no database, stops the boot instead of a fallback.
+    await expect(
+      createAppIdentity({ ...base, auth: { session: { driver: 'valkey' } }, environment: 'local' }),
+    ).rejects.toThrow(/"valkey" is not built/)
+    await expect(
+      createAppIdentity({
+        ...base,
+        auth: { session: { driver: 'database' } },
+        environment: 'local',
+      }),
+    ).rejects.toThrow(/no database is configured/)
   })
 
-  test('a database without a store yet (MySQL) warns and stays in memory', async () => {
-    warnings.length = 0
-    const id = await createAppIdentity({
-      ...base,
-      auth: { session: { driver: 'database' } },
-      database: { default: 'mysql', connection: { url: 'mysql://localhost/x' } },
-    })
-    expect(id.driver).toBe('memory')
-    expect(warnings.join()).toMatch(/waits for the framework ORM/)
-    await id.close()
+  test('a configured database never falls back to memory: unknown engines and unreachable MySQL stop the boot (N-03)', async () => {
+    const options = { ...base, auth: {}, appKey: APP_KEY, environment: 'local' }
+    await expect(
+      createAppIdentity({ ...options, database: { default: 'oracle', connection: {} } }),
+    ).rejects.toThrow(/MySQL, MariaDB, PostgreSQL or SQLite, not in "oracle"/)
+    // The older `connection` object shape is PostgreSQL's; MySQL reads the flat file.
+    await expect(
+      createAppIdentity({
+        ...options,
+        database: { default: 'mysql', connection: { url: 'mysql://localhost/x' } },
+      }),
+    ).rejects.toThrow(/flat config\/database.ts/)
+    // A flat MySQL section on a port nobody listens on: the connection error, never memory.
+    const port = await closedPort()
+    for (const engine of ['mysql', 'mariadb'])
+      await expect(
+        createAppIdentity({
+          ...options,
+          database: { default: engine, host: '127.0.0.1', port, database: 'app', username: 'root' },
+          env: { DB_PASSWORD: 'unused-test-value' }, // trufflehog:ignore
+        }),
+      ).rejects.toThrow()
+    // No APP_KEY: refused before any connection is opened.
+    await expect(
+      createAppIdentity({
+        ...options,
+        appKey: '',
+        database: { default: 'mysql', host: '127.0.0.1', port, database: 'app' },
+      }),
+    ).rejects.toThrow(/APP_KEY/)
+  })
+
+  test('the DB_* values come from the environment the app booted with, not process.env (N-02)', async () => {
+    // A MySQL URL with a PostgreSQL engine is refused by the framework's reader, naming DB_URL:
+    // proof that the value in `env` (the framework's .env) reached it, while process.env has none.
+    expect(process.env['DB_URL']).toBeUndefined()
+    await expect(
+      createAppIdentity({
+        ...base,
+        auth: {},
+        appKey: APP_KEY,
+        environment: 'local',
+        database: { default: 'pgsql', host: '127.0.0.1', database: 'app' },
+        env: { DB_URL: 'mysql://root@127.0.0.1:1/app' },
+      }),
+    ).rejects.toThrow(/DB_URL is a MySQL\/MariaDB URL/)
   })
 
   test('SQLite: needs APP_KEY and the migrated tables, then persists in the app database file', async () => {
