@@ -45,7 +45,9 @@
  *
  * Request hardening on the auth endpoints:
  * - state-changing endpoints (`POST`) refuse cross-site requests (`Sec-Fetch-Site: cross-site`, or
- *   an `Origin` other than the app URL, the request's own origin or `auth.trustedOrigins`);
+ *   an `Origin` other than the app URL, the request's own origin or `auth.trustedOrigins`). The
+ *   framework's CSRF check runs first: a request with the session cookie also needs the CSRF
+ *   token and, since framework 0.5, an `Origin` the framework trusts (`validateCsrfTokens`);
  * - JSON bodies must be sent as `application/json` and are read as a stream, aborted past 16 KiB;
  * - the socket peer address from the hook payload (`clientAddress`) keys the per-IP rate limits;
  * - with tenancy on, the `X-Tenant-Id` header is honoured only for tenant-less service actors, and

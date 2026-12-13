@@ -1,3 +1,23 @@
+# feat/framework-0.5: @strutvane/auth 0.5.0 for the 0.5 core train (2026-12-13)
+
+- Peer, dev dependency and `strutvane.compat`: `^0.5.0` / `0.5.0` / `^0.5.0`
+  (`test/packaging.test.ts`). Lockfile resolves framework 0.5.0 from npm. Changeset
+  `framework-0-5.md` (minor → 0.5.0). README and CLAUDE.md say 0.5.
+- Framework 0.5 changes read for auth: the CSRF check now compares `Origin` on every
+  cookie-carrying write and runs before the `http.onRequest` hook, so it covers auth's endpoints.
+  Nothing in auth broke (unit suite unchanged), but a cross-origin front end now needs its origin
+  in the framework's `validateCsrfTokens({ origins })` as well as `auth.trustedOrigins`.
+  `test/csrf-origins.test.ts` drives the whole pipeline (`Application.handle`) to pin that down;
+  documented in `AuthConfig.trustedOrigins`, the provider header, README "Security notes" and
+  the changeset. `ScreenRegistry`: auth registers no screens (none are built yet), so nothing to do.
+- Found (framework, not auth): the framework 0.5 changelog says to list such origins in
+  `csrf.origins` in `config/session.ts`, but the v2 `Application` does not read it (a SPA listed
+  there still got 419); `validateCsrfTokens` in `bootstrap/app.ts` works.
+- Gate 2026-12-13 (Windows, Node 24, framework 0.5.0 from npm): `npm ci`, `npm run ci` 3x:
+  64 files, 1,105 tests passed each run (coverage above the thresholds). `test:integration`
+  (Docker, real PostgreSQL): 7 files, 81 tests passed.
+- Merge order: framework 0.5.0 is live; this can merge on its own (no ui dependency).
+
 # feat/framework-0.4: @strutvane/auth for the 0.4 core train (2026-12-06)
 
 - Peer, dev dependency and `strutvane.compat`: `^0.4.0` / `0.4.0` / `^0.4.0`
