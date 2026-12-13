@@ -16,6 +16,12 @@
 - Gate 2026-12-13 (Windows, Node 24, framework 0.5.0 from npm): `npm ci`, `npm run ci` 3x:
   64 files, 1,105 tests passed each run (coverage above the thresholds). `test:integration`
   (Docker, real PostgreSQL): 7 files, 81 tests passed.
+- README audit (coordinator, 2026-12-13): npm version badge, status = released plain 0.x on the
+  0.5 train, `node strut add auth` then `install:auth` (auth has no `strutvane.installer`, so `add`
+  alone installs the package but doesn't register the provider; follow-up), "Not built yet"
+  matched to ui's screens and `@strutvane/social-login`, log-viewer link, docs site link. Still
+  stale outside the README: the Better Auth DeprecationWarning text in `src/identity/better-auth.ts`
+  says "removed no earlier than 0.3".
 - Merge order: framework 0.5.0 is live; this can merge on its own (no ui dependency).
 
 # feat/framework-0.4: @strutvane/auth for the 0.4 core train (2026-12-06)
