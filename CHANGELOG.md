@@ -1,5 +1,11 @@
 # @strutvane/auth
 
+## 0.5.2
+
+### Patch Changes
+
+- `tenant:create` and `tenant:member:add` no longer show up in an app created with teams off (N-17). Both are hidden from `node strut list` (still runnable, still in `node strut help <name>`, whose text now says they are for teams), and in an app with teams off they refuse to run before reading their flags: nothing is written, the exit code is 3, and the message names how to turn teams on (`features.teams: true` in `config/auth.ts` and `enabled: true` in `config/tenancy.ts`, then `node strut migrate`). Teams count as on by the engine's own rule: tenancy on in `config/tenancy.ts`, or `features.teams: true`. They are hidden rather than left out because the CLI loads a package's commands once, before any app config is read. `tenancySettings` moved to its own module without a framework import, so the commands can read it without loading the framework runtime; `app-config.ts` re-exports it.
+
 ## 0.5.1
 
 ### Patch Changes

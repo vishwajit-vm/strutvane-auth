@@ -17,7 +17,11 @@
  *   first admin whose one-time password was never shown). Asked twice, hidden, in a terminal;
  *   from an environment variable otherwise; never a flag. Signs every device out.
  * - `tenant:create --name --slug --owner <email>` and
- *   `tenant:member:add --tenant <slug|id> --email --role`.
+ *   `tenant:member:add --tenant <slug|id> --email --role`: team commands. They are hidden from
+ *   `node strut list`, and in an app with teams off they refuse to run (exit 3) and say how to
+ *   turn teams on (N-17). Why not register them only when teams are on: the CLI loads this
+ *   module's commands once, before any app config is read, and lists them without asking the
+ *   package, so the one thing a command can say up front is a fixed `hidden` flag.
  *
  * Exit codes follow the CLI: 0 success, 2 usage, 3 validation, 4 conflict, 5 database, 130 a
  * prompt cancelled with Ctrl+C.
@@ -35,10 +39,11 @@ import {
 import { passwordMessage } from './command-messages.ts'
 import { canPromptHidden, PromptAborted, type PromptTerminal, readHidden } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
-import { engineConfigFrom } from './identity/engine-config.ts'
+import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
+import { tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
 /** The parts of the CLI's command context these commands use. */
 export interface AuthCommandContext {
@@ -76,6 +81,8 @@ export interface AuthCommand {
     >
   >
   readonly examples?: readonly string[]
+  /** Left out of `node strut list` (still runnable, still in `node strut help <name>`). */
+  readonly hidden?: boolean
   run(
     ctx: AuthCommandContext,
   ): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>
@@ -521,24 +528,60 @@ export function createUserPasswordCommand(
   }
 }
 
+/** What the team commands add to `node strut help <name>`. */
+const TEAMS_ONLY_DETAILS =
+  'Teams only: with teams off (features.teams in config/auth.ts and enabled in config/tenancy.ts) the command refuses to run, changes nothing, and says how to turn teams on. Hidden from node strut list for the same reason.'
+
+/**
+ * Are teams on in the app at `root`? The engine's own rule (`resolveFeatures`): tenancy on in
+ * `config/tenancy.ts` (by the framework's rule, the file the provider reads), or
+ * `features.teams: true` in `config/auth.ts`. A config file that fails to load throws, and
+ * {@link guarded} reports it (exit 3) instead of guessing.
+ *
+ * @example
+ * await teamsEnabled('/srv/blog') // false for an app created without teams
+ */
+async function teamsEnabled(root: string): Promise<boolean> {
+  const project = await loadAuthProject(root)
+  const tenancy = tenancyOn(await tenancySettings(undefined, root))
+  return resolveFeatures(project.auth, { tenancy }).teams
+}
+
+/**
+ * Refuse a team command in an app with teams off (N-17): exit 3 with the way to turn them on,
+ * before the flags are even read, so nobody fills in `--owner` for a command that cannot run.
+ */
+async function refuseWithoutTeams(
+  ctx: AuthCommandContext,
+  command: string,
+): Promise<{ readonly exitCode: number } | undefined> {
+  if (await teamsEnabled(ctx.requireProject().root)) return undefined
+  ctx.out.warn(passwordMessage('teams_off', { command }))
+  return { exitCode: 3 }
+}
+
 const tenantCreateCommand: AuthCommand = {
   name: 'tenant:create',
-  description: 'Create a tenant (workspace) owned by an existing account',
+  description: 'Create a tenant (workspace) owned by an existing account (teams only)',
+  details: TEAMS_ONLY_DETAILS,
+  hidden: true,
   flags: {
     name: { type: 'string', description: 'Tenant name' },
     slug: { type: 'string', description: 'URL-safe unique id, e.g. acme' },
     owner: { type: 'string', description: 'Email of the owner (must have an account)' },
   },
   async run(ctx) {
-    const name = str(ctx.flags['name'])
-    const slug = str(ctx.flags['slug'])
-    const owner = str(ctx.flags['owner'])
-    if (!name || !slug || !owner)
-      return usage(
-        ctx,
-        'Usage: node strut tenant:create --name <name> --slug <slug> --owner <email>',
-      )
     return guarded(ctx, async () => {
+      const refused = await refuseWithoutTeams(ctx, 'tenant:create')
+      if (refused) return refused
+      const name = str(ctx.flags['name'])
+      const slug = str(ctx.flags['slug'])
+      const owner = str(ctx.flags['owner'])
+      if (!name || !slug || !owner)
+        return usage(
+          ctx,
+          'Usage: node strut tenant:create --name <name> --slug <slug> --owner <email>',
+        )
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
         const tenant = await idp.ensureTenant({ name, slug, ownerEmail: owner })
@@ -553,22 +596,26 @@ const tenantCreateCommand: AuthCommand = {
 
 const memberAddCommand: AuthCommand = {
   name: 'tenant:member:add',
-  description: 'Give an account a role in a tenant (replaces its previous role there)',
+  description: 'Give an account a role in a tenant (replaces its previous role there; teams only)',
+  details: TEAMS_ONLY_DETAILS,
+  hidden: true,
   flags: {
     tenant: { type: 'string', description: 'Tenant slug or id' },
     email: { type: 'string', description: 'Email of the account' },
     role: { type: 'string', description: 'A role from config/auth.ts, e.g. member or viewer' },
   },
   async run(ctx) {
-    const tenant = str(ctx.flags['tenant'])
-    const email = str(ctx.flags['email'])
-    const role = str(ctx.flags['role'])
-    if (!tenant || !email || !role)
-      return usage(
-        ctx,
-        'Usage: node strut tenant:member:add --tenant <slug> --email <email> --role <role>',
-      )
     return guarded(ctx, async () => {
+      const refused = await refuseWithoutTeams(ctx, 'tenant:member:add')
+      if (refused) return refused
+      const tenant = str(ctx.flags['tenant'])
+      const email = str(ctx.flags['email'])
+      const role = str(ctx.flags['role'])
+      if (!tenant || !email || !role)
+        return usage(
+          ctx,
+          'Usage: node strut tenant:member:add --tenant <slug> --email <email> --role <role>',
+        )
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
         await idp.setMember({ tenant, email, role })

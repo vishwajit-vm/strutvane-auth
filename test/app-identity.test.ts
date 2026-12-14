@@ -418,23 +418,27 @@ describe('admin API and commands without a persistent store', () => {
       )?.exitCode,
     ).toBe(3)
     delete process.env['SV_AUTH_PW']
-    expect((await run('tenant:create', cli(memory).ctx))?.exitCode).toBe(2)
+    // The team commands run only with teams on (N-17; teams off: test/team-commands.test.ts).
+    const teams = await project({
+      'config/auth.ts': 'export default { features: { teams: true } }\n',
+    })
+    expect((await run('tenant:create', cli(teams).ctx))?.exitCode).toBe(2)
     expect(
-      (await run('tenant:create', cli(memory, { name: 'A', slug: 'a', owner: 'a@b.test' }).ctx))
+      (await run('tenant:create', cli(teams, { name: 'A', slug: 'a', owner: 'a@b.test' }).ctx))
         ?.exitCode,
     ).toBe(3)
-    expect((await run('tenant:member:add', cli(memory).ctx))?.exitCode).toBe(2)
+    expect((await run('tenant:member:add', cli(teams).ctx))?.exitCode).toBe(2)
     expect(
       (
         await run(
           'tenant:member:add',
-          cli(memory, { tenant: 'a', email: 'a@b.test', role: 'member' }).ctx,
+          cli(teams, { tenant: 'a', email: 'a@b.test', role: 'member' }).ctx,
         )
       )?.exitCode,
     ).toBe(3)
     const down = await project({
       '.env': `APP_KEY=${APP_KEY}\n`,
-      'config/auth.ts': `export default { session: { driver: 'database' } }\n`,
+      'config/auth.ts': `export default { session: { driver: 'database' }, features: { teams: true } }\n`,
       'config/database.ts':
         "export default { default: 'postgres', connection: { host: '127.0.0.1', port: 1, user: 'u', database: 'd' } }\n",
     })

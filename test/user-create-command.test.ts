@@ -201,8 +201,11 @@ describe('auth:user:create', { timeout: 90_000 }, () => {
     expect(lines.join('\n')).toContain('Usage: node strut auth:user:create --email <email>')
     expect(lines.join('\n')).toContain('[--name <name>]')
     expect(lines.join('\n')).not.toMatch(/\bsv /)
+    // The team commands run only with teams on (N-17), so their usage line needs a teams app.
+    const teams = app()
+    writeFileSync(join(teams, 'config', 'tenancy.ts'), 'export default { enabled: true }\n')
     for (const name of ['tenant:create', 'tenant:member:add']) {
-      const other = cli(app())
+      const other = cli(teams)
       await command(name).run(other.ctx)
       expect(other.lines.join('\n')).toContain('Usage: node strut ')
     }
