@@ -16,7 +16,6 @@
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { BootError } from '@strutvane/framework'
 
 /** The code of the boot error raised when `config/auth.ts` exists but was never loaded. */
@@ -51,18 +50,5 @@ export function assertAuthConfigLoaded(loaded: unknown, root: string): void {
   )
 }
 
-/**
- * The tenancy settings: the config tree's `tenancy` entry when the app lists one, else the
- * default export of `config/tenancy.ts` (the file the CLI and the framework's ORM read), else
- * `undefined` (single-tenant).
- *
- * @example
- * await tenancySettings(app.settings.tenancy, '/srv/blog') // { enabled: true, column: 'tenant_id' }
- */
-export async function tenancySettings(loaded: unknown, root: string): Promise<unknown> {
-  if (loaded !== undefined) return loaded
-  const file = join(root, 'config', 'tenancy.ts')
-  if (!existsSync(file)) return undefined
-  const module = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
-  return module.default
-}
+// Moved to its own module (no framework import) so the CLI commands can read it too (N-17).
+export { tenancySettings } from './tenancy-settings.ts'

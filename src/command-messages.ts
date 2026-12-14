@@ -1,6 +1,7 @@
 /**
- * The English catalog for `node strut auth:user:password`, `node strut auth:user:create` and the
- * admin API's password setter and account creation.
+ * The English catalog for `node strut auth:user:password`, `node strut auth:user:create`, the
+ * admin API's password setter and account creation, and the refusal the team commands
+ * (`tenant:create`, `tenant:member:add`) give in an app with teams off.
  *
  * Why a catalog: messages are looked up by a stable key and filled with named values, never
  * written inline (RFC-0003), so a later translation or the framework's catalogs can replace the
@@ -39,6 +40,7 @@ export type PasswordCommandMessage =
   | 'create_done'
   | 'create_unverified'
   | 'create_no_role'
+  | 'teams_off'
 
 /** Every message of the password commands, keyed by a stable, lowercase snake_case code. */
 export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, string>> =
@@ -79,6 +81,8 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
       'Email verification is on, so {email} must confirm the address before signing in. Pass --verified to mark it confirmed now (only when you know the address is theirs).',
     create_no_role:
       'No role given, so {email} can sign in but every action is denied until a policy or a role allows it. Give one with --role (this app has: {roles}).',
+    teams_off:
+      'node strut {command} manages teams, and teams are off in this app. To turn them on, set features.teams to true in config/auth.ts and enabled to true in config/tenancy.ts, then run node strut migrate. Nothing was changed.',
     done: 'Password set for {email}. Signed out {sessions} session(s) and revoked {tokens} personal access token(s). Sign in with the new password.',
   })
 

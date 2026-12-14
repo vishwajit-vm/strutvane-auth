@@ -51,6 +51,8 @@ beforeAll(async () => {
     `export default { default: 'postgres', connection: { url: ${JSON.stringify(db.url())} } }\n`,
   )
   await writeFile(join(root, 'config/auth.ts'), `export default ${JSON.stringify(authConfig)}\n`)
+  // The app runs with teams on (boot() below), and the team commands read this file (N-17).
+  await writeFile(join(root, 'config/tenancy.ts'), 'export default { enabled: true }\n')
   // The app's own users migration, as the skeleton ships it.
   await mkdir(join(root, 'database/migrations'), { recursive: true })
   for (const file of await readdir(SKELETON_MIGRATIONS))
