@@ -17,6 +17,9 @@ Branch off `origin/main` ee22043. PR to `main`, not merged. Test-only: no change
   - Unit tests: `test/run-hygiene.test.ts`, `test/docker-hygiene.test.ts`.
 - **Proof (Windows, 2026-12-15):** integration before: 5 containers, **5 volumes left**; after:
   5 containers, **0 left** (114 passed). Unit temp leftovers 0 before and after.
+- **Gate (this machine at ~97% CPU, slot runner):** `npm run ci` twice: 1132 passed, 1 failed each
+  time, a 30 s timeout in a different process-spawning file each run (`engine/passkeys`,
+  `team-commands`); both pass alone (`npx vitest run <file>`). Coverage and build not reached.
 - **Next / verify:** `npm ci && npm run ci` (3x, on a quiet machine: under 97% CPU the unit gate
   timed out in many process-spawning tests); `npx vitest run --config vitest.integration.config.ts`
   with Docker, then `docker volume ls -qf dangling=true` unchanged.
