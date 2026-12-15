@@ -138,8 +138,11 @@ describe('the engine routes under {api}/auth', () => {
     const unknown = await send('POST', '/api/v1/auth/no-such-route', {}, cookie)
     expect(twoFactor.response?.status).toBe(404)
     // The same problem, except `instance`, which echoes each request's own path (B-07).
-    const { instance: a, ...offBody } = (await twoFactor.response?.json()) as Record<string, unknown>
-    const { instance: b, ...unknownBody } = (await unknown.response?.json()) as Record<
+    const { instance: a, ...offBody } = ((await twoFactor.response?.json()) ?? {}) as Record<
+      string,
+      unknown
+    >
+    const { instance: b, ...unknownBody } = ((await unknown.response?.json()) ?? {}) as Record<
       string,
       unknown
     >

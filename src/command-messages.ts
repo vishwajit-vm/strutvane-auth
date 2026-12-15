@@ -1,13 +1,13 @@
 /**
- * The English catalog for `node strut auth:user:password`, `node strut auth:user:create`, the
- * admin API's password setter and account creation, and the refusal the team commands
- * (`tenant:create`, `tenant:member:add`) give in an app with teams off.
+ * The English catalog for `node strut auth:user:password`, `node strut auth:user:create`,
+ * `node strut auth:token:*`, the admin API's password setter, account and token creation, and the
+ * refusal the team commands (`tenant:create`, `tenant:member:add`) give in an app with teams off.
  *
  * Why a catalog: messages are looked up by a stable key and filled with named values, never
  * written inline (RFC-0003), so a later translation or the framework's catalogs can replace the
  * text without touching the code, and tests can match on the keys' text. Every message says what
- * happened and how to fix it, and none ever contains a password: the only values filled in are an
- * email address, an environment variable's NAME, lengths and counts.
+ * happened and how to fix it, and none ever contains a password or a token: the only values filled
+ * in are an email address, an environment variable's NAME, ids, names, lengths and counts.
  *
  * @module
  */
@@ -41,6 +41,21 @@ export type PasswordCommandMessage =
   | 'create_unverified'
   | 'create_no_role'
   | 'teams_off'
+  | 'create_no_team'
+  | 'token_usage'
+  | 'token_list_usage'
+  | 'token_revoke_usage'
+  | 'tokens_off'
+  | 'token_native_only'
+  | 'token_invalid_name'
+  | 'token_invalid_abilities'
+  | 'token_invalid_expiry'
+  | 'token_done'
+  | 'token_once'
+  | 'token_team_hint'
+  | 'token_none'
+  | 'token_not_found'
+  | 'token_revoked'
 
 /** Every message of the password commands, keyed by a stable, lowercase snake_case code. */
 export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, string>> =
@@ -83,6 +98,30 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
       'No role given, so {email} can sign in but every action is denied until a policy or a role allows it. Give one with --role (this app has: {roles}).',
     teams_off:
       'node strut {command} manages teams, and teams are off in this app. To turn them on, set features.teams to true in config/auth.ts and enabled to true in config/tenancy.ts, then run node strut migrate. Nothing was changed.',
+    create_no_team:
+      '{email} is in no team yet, so it reaches no team data. Invite the address from a team (POST /api/auth/teams/<team>/invitations), or add it now: node strut tenant:member:add --tenant <slug> --email {email} --role <role>.',
+    token_usage:
+      'Usage: node strut auth:token:create <email> --name <name> [--ability <pattern>]... [--expires-in-days <days>]. The token is printed once; store it in a secret manager.',
+    token_list_usage: 'Usage: node strut auth:token:list <email>',
+    token_revoke_usage: 'Usage: node strut auth:token:revoke <email> <token-id>',
+    tokens_off:
+      'API tokens are off in this app. Set features.apiTokens to true in config/auth.ts (and run node strut auth:migration then node strut migrate if the token table is missing). Nothing was changed.',
+    token_native_only:
+      'API tokens from the command line need the native identity engine (the deprecated Better Auth identity has no personal access tokens).',
+    token_invalid_name: 'The token name must be 1 to 100 characters. Nothing was changed.',
+    token_invalid_abilities:
+      'Each --ability must be a pattern this app allows (tokens.abilities in config/auth.ts: {allowed}), such as invoice.view or invoice.*. Nothing was changed.',
+    token_invalid_expiry:
+      '--expires-in-days must be a whole number from 1 to {max}. Nothing was changed.',
+    token_done:
+      'Created token "{name}" ({id}) for {email}. Abilities: {abilities}. Expires: {expires}.',
+    token_once:
+      'This is the only time the token is shown. Send it as: Authorization: Bearer <token>',
+    token_team_hint:
+      'Teams are on: add X-Tenant-Id: <team id> to act in one of the teams {email} belongs to (without it the token reaches no team data).',
+    token_none: '{email} has no API tokens.',
+    token_not_found: '{email} has no token with the id {id}. Nothing was changed.',
+    token_revoked: 'Revoked token {id} of {email}. It stops working at once.',
     done: 'Password set for {email}. Signed out {sessions} session(s) and revoked {tokens} personal access token(s). Sign in with the new password.',
   })
 
