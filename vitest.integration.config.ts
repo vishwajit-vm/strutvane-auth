@@ -5,7 +5,12 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     include: ['test/integration/**/*.test.ts'],
-    globalSetup: ['test/global-setup.ts', 'test/integration/global-setup.ts'],
+    // run-hygiene first: one temp root per run, removed at the end (test/support/run-hygiene.ts).
+    globalSetup: [
+      'test/support/run-hygiene.ts',
+      'test/global-setup.ts',
+      'test/integration/global-setup.ts',
+    ],
     environment: 'node',
     testTimeout: 60_000,
     hookTimeout: 180_000,
