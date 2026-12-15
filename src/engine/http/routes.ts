@@ -40,6 +40,11 @@ interface Route {
   readonly feature?: keyof AuthFeatures
   /** Bearer-authenticated API route: cookies are ignored and no origin check applies. */
   readonly bearer?: boolean
+  /**
+   * Also accepts an HTML form post (`application/x-www-form-urlencoded`, a page's own button). The
+   * form's fields are never read: everything the route needs is in its path.
+   */
+  readonly form?: boolean
   readonly handle: (ctx: RouteContext) => Promise<unknown>
 }
 
@@ -60,11 +65,6 @@ function problem(error: AuthError): Response {
   if (error.retryAfterSeconds !== undefined)
     headers.set('retry-after', String(error.retryAfterSeconds))
   return new Response(JSON.stringify(body), { status: error.status, headers })
-}
-
-/** The one 404 every unknown or disabled path gets. */
-function notFound(): Response {
-  return problem(new AuthError('not_found'))
 }
 
 /** Escape text for an HTML attribute or element body. */
@@ -119,7 +119,51 @@ function wantsHtml(request: Request): boolean {
   return accept.includes('text/html') && !accept.includes('application/json')
 }
 
-function routes(auth: Auth, mountPath = ''): readonly Route[] {
+/** A hidden form field carrying the front end's CSRF token, when the host app has one. */
+function tokenField(token: string | undefined): string {
+  return token === undefined || token === ''
+    ? ''
+    : `<input type="hidden" name="_token" value="${escapeHtml(token)}">`
+}
+
+/**
+ * The page a team invitation mail links to (B-06): it works without any front end. It never looks
+ * the invitation up, so the page reveals nothing about it (a mail scanner that opens the link
+ * learns nothing and accepts nothing). A signed-in visitor gets one button that POSTs the same URL;
+ * anyone else is told to sign in with the invited address first.
+ */
+function invitationPage(
+  request: Request,
+  mountPath: string,
+  signedIn: boolean,
+  formToken: string | undefined,
+  appUrl: string,
+): Response {
+  if (!signedIn)
+    return htmlPage(
+      200,
+      'Join the team',
+      `<p>Sign in with the email address this invitation was sent to, then open the link from the mail again.</p><p><a href="${escapeHtml(appUrl)}/">Go to the app</a></p>`,
+    )
+  const url = new URL(request.url)
+  const action = escapeHtml(`${mountPath}${url.pathname}`)
+  return htmlPage(
+    200,
+    'Join the team',
+    `<p>Accept this invitation as the account you are signed in with. It works only for the email address it was sent to.</p><form method="post" action="${action}">${tokenField(formToken)}<button type="submit">Accept the invitation</button></form>`,
+  )
+}
+
+/** What the route table needs from the handler's options. */
+interface RouteOptions {
+  readonly mountPath: string
+  readonly formToken: (request: Request) => string | undefined
+}
+
+function routes(
+  auth: Auth,
+  { mountPath, formToken }: RouteOptions = { mountPath: '', formToken: () => undefined },
+): readonly Route[] {
   return [
     {
       method: 'GET',
@@ -364,7 +408,7 @@ function routes(auth: Auth, mountPath = ''): readonly Route[] {
       method: 'POST',
       path: '/teams',
       feature: 'teams',
-      handle: ({ req, body }) => auth.teams.create(req, { name: body['name'] }),
+      handle: ({ req, body }) => auth.teams.create(req, { name: body['name'], slug: body['slug'] }),
     },
     {
       method: 'POST',
@@ -384,10 +428,63 @@ function routes(auth: Auth, mountPath = ''): readonly Route[] {
         }),
     },
     {
+      method: 'GET',
+      path: '/teams/:team/invitations',
+      feature: 'teams',
+      handle: ({ req, params }) => auth.teams.invitations(req, { teamId: params['team'] }),
+    },
+    {
+      method: 'DELETE',
+      path: '/teams/:team/invitations/:invitation',
+      feature: 'teams',
+      handle: async ({ req, params }) =>
+        await auth.teams.revokeInvitation(req, {
+          teamId: params['team'],
+          invitationId: params['invitation'],
+        }),
+    },
+    {
       method: 'POST',
       path: '/team-invitations/accept',
       feature: 'teams',
       handle: ({ req, body }) => auth.teams.accept(req, { token: body['token'] }),
+    },
+    {
+      // The mailed link (B-06). Opening it only SHOWS a page, like the verification link: mail
+      // scanners fetch every URL in a mail, and joining a team must take the invitee's click.
+      method: 'GET',
+      path: '/team-invitations/:token',
+      feature: 'teams',
+      handle: async ({ req, request }) =>
+        invitationPage(
+          request,
+          mountPath,
+          (await auth.state(req)) !== null,
+          formToken(request),
+          auth.config.appUrl,
+        ),
+    },
+    {
+      // The page's button (a form post, answered with a page) or an API call (answered with the
+      // team as JSON). Same checks as `/team-invitations/accept`.
+      method: 'POST',
+      path: '/team-invitations/:token',
+      feature: 'teams',
+      form: true,
+      handle: async ({ req, params, request }) => {
+        if (!wantsHtml(request)) return await auth.teams.accept(req, { token: params['token'] })
+        try {
+          const team = await auth.teams.accept(req, { token: params['token'] })
+          return htmlPage(
+            200,
+            `You joined ${team.name}`,
+            `<p><a href="${escapeHtml(auth.config.appUrl)}/">Continue</a></p>`,
+          )
+        } catch (error) {
+          if (!(error instanceof AuthError)) throw error
+          return htmlPage(error.status, AUTH_MESSAGES[error.code], '')
+        }
+      },
     },
     {
       method: 'GET',
@@ -451,7 +548,7 @@ function match(pattern: string, path: string): Record<string, string> | undefine
   return params
 }
 
-async function readJson(request: Request): Promise<Json> {
+async function readJson(request: Request, form = false): Promise<Json> {
   if (request.method === 'GET') return {}
   const length = Number(request.headers.get('content-length') ?? '0')
   if (length > MAX_BODY)
@@ -460,7 +557,10 @@ async function readJson(request: Request): Promise<Json> {
   if (text.length === 0) return {}
   if (text.length > MAX_BODY)
     throw new AuthError('validation_failed', { issues: [{ field: 'body', code: 'too_large' }] })
-  if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json'))
+  const type = (request.headers.get('content-type') ?? '').toLowerCase()
+  // A page's own form: its fields (the CSRF token the host app checked) are not ours to read.
+  if (form && type.startsWith('application/x-www-form-urlencoded')) return {}
+  if (!type.startsWith('application/json'))
     throw new AuthError('validation_failed', { issues: [{ field: 'body', code: 'json_required' }] })
   let parsed: unknown
   try {
@@ -534,6 +634,25 @@ export interface AuthHandlerOptions {
    * createAuthHandler(auth, { mountPath: '/api/auth' })
    */
   readonly mountPath?: string
+  /**
+   * Renders an engine error as the response (default: a plain RFC 9457 problem with the engine's
+   * English titles). The app provider passes the framework's problem renderer, so auth's errors
+   * have the same shape as every other API error (`type` URI, catalog title, `instance`,
+   * `traceId`; B-07). Set-Cookie headers the engine wrote are added afterwards either way.
+   *
+   * @example
+   * createAuthHandler(auth, { renderError: (error, request) => myProblem(error, request) })
+   */
+  readonly renderError?: (error: AuthError, request: Request) => Response
+  /**
+   * The host app's CSRF token for this request, put into the forms of the engine's own pages
+   * (the invitation page's button) as `_token`. Default: none (the `/node` and `/hono` adapters
+   * have no CSRF token; their origin check covers the form).
+   *
+   * @example
+   * createAuthHandler(auth, { formToken: (request) => readXsrfCookie(request) })
+   */
+  readonly formToken?: (request: Request) => string | undefined
 }
 
 /**
@@ -552,7 +671,9 @@ export function createAuthHandler(
 ): (request: Request, info: { readonly ip: string | undefined }) => Promise<Response> {
   const without = new Set(options.withoutFeatures ?? [])
   const mountPath = (options.mountPath ?? '').replace(/\/+$/, '')
-  const table = routes(auth, mountPath).filter(
+  const formToken = options.formToken ?? (() => undefined)
+  const render = options.renderError ?? ((error: AuthError) => problem(error))
+  const table = routes(auth, { mountPath, formToken }).filter(
     (r) => r.feature === undefined || (auth.config.features[r.feature] && !without.has(r.feature)),
   )
   const secure = auth.config.secureCookies
@@ -568,7 +689,8 @@ export function createAuthHandler(
         break
       }
     }
-    if (!route || !params) return notFound()
+    // The one 404 every unknown or disabled path gets (byte for byte the same).
+    if (!route || !params) return render(new AuthError('not_found'), request)
     const jar = fetchCookieJar(request, { secure })
     const req: AuthRequest = {
       cookies: jar,
@@ -583,7 +705,7 @@ export function createAuthHandler(
         !sameOrigin(request, auth.config.appUrl)
       )
         throw new AuthError('forbidden')
-      const body = await readJson(request)
+      const body = await readJson(request, route.form === true)
       const result = await route.handle({ req, body, params, query: url.searchParams, request })
       response =
         result instanceof Response
@@ -593,10 +715,10 @@ export function createAuthHandler(
               headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
             })
     } catch (error) {
-      if (error instanceof AuthError) response = problem(error)
+      if (error instanceof AuthError) response = render(error, request)
       else {
         options.onError?.(route.path, error)
-        response = problem(new AuthError('internal_error'))
+        response = render(new AuthError('internal_error'), request)
       }
     }
     jar.applyTo(response.headers)

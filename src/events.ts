@@ -41,6 +41,7 @@ export const AUTH_DOMAIN_EVENTS: Readonly<Record<AuthEventType, string>> = Objec
   'team.switched': 'tenant.switched',
   'team.invitation.created': 'tenant.invitation.created',
   'team.invitation.accepted': 'tenant.invitation.accepted',
+  'team.invitation.revoked': 'tenant.invitation.revoked',
   'team.member.changed': 'tenant.member.changed',
   'role.assigned': 'auth.role.assigned',
   'impersonation.started': 'auth.impersonation.started',

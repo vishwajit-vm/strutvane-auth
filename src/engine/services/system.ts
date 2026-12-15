@@ -19,6 +19,7 @@ import { assertPasswordAllowed } from '../password/rules.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
 import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
+import { mintToken, type TokenInput, type TokenView, tokenView } from './tokens.ts'
 
 /** The outcome of a membership change: `last-admin` when it would leave a team without an owner. */
 export type MembershipOutcome = 'ok' | 'last-admin' | 'not-found'
@@ -164,6 +165,39 @@ export interface SystemService {
     readonly userId: string
     readonly password: unknown
   }): Promise<SetPasswordOutcome>
+  /**
+   * Create a personal access token for a user from the server (`node strut auth:token:create`):
+   * an operator who can already run code next to the database, like Sanctum's `createToken` from
+   * tinker. Same rules as the settings route (name, abilities within `tokens.abilities`, expiry
+   * within `tokens.maxExpiryDays`) but without the session, the password confirmation and the
+   * rate limit (no client is involved; the caller authorises the caller). The plain text is
+   * returned ONCE; only its keyed digest is stored. `not_found` for an unknown user or with
+   * `apiTokens` off.
+   *
+   * @example
+   * ```ts
+   * const { plainText } = await auth.system.createToken({ userId: ada.id, name: 'Nightly export' })
+   * ```
+   */
+  createToken(
+    input: TokenInput & { readonly userId: string },
+  ): Promise<{ readonly plainText: string; readonly token: TokenView }>
+  /**
+   * A user's tokens as listed in settings (never a secret or digest). `not_found` with
+   * `apiTokens` off.
+   *
+   * @example
+   * const tokens = await auth.system.listTokens(ada.id)
+   */
+  listTokens(userId: string): Promise<readonly TokenView[]>
+  /**
+   * Revoke one of a user's tokens; `false` when the user holds no token with that id (someone
+   * else's token id answers the same). Emits `token.revoked`.
+   *
+   * @example
+   * await auth.system.revokeToken({ userId: ada.id, tokenId })
+   */
+  revokeToken(input: { readonly userId: string; readonly tokenId: string }): Promise<boolean>
 }
 
 /** Every one-time purpose (a deleted user keeps none of them). */
@@ -354,6 +388,30 @@ export function systemService(deps: AuthDeps): SystemService {
         removed,
       })
       return { status: 'ok', user, removed }
+    },
+
+    async createToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      const user =
+        typeof input.userId === 'string' ? await deps.store.findUserById(input.userId) : undefined
+      if (!user) throw new AuthError('not_found')
+      return mintToken(deps, undefined, user.id, input)
+    },
+
+    async listTokens(userId) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      return (await deps.store.listTokens(userId)).map(tokenView)
+    },
+
+    async revokeToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      if (!(await deps.store.deleteToken(input.userId, input.tokenId))) return false
+      await emit(deps, undefined, {
+        type: 'token.revoked',
+        userId: input.userId,
+        tokenId: input.tokenId,
+      })
+      return true
     },
 
     async listMembers(teamId) {

@@ -137,7 +137,17 @@ describe('the engine routes under {api}/auth', () => {
     const twoFactor = await send('POST', '/api/v1/auth/user/two-factor-authentication', {}, cookie)
     const unknown = await send('POST', '/api/v1/auth/no-such-route', {}, cookie)
     expect(twoFactor.response?.status).toBe(404)
-    expect(await twoFactor.response?.text()).toBe(await unknown.response?.text())
+    // The same problem, except `instance`, which echoes each request's own path (B-07).
+    const { instance: a, ...offBody } = (await twoFactor.response?.json()) as Record<string, unknown>
+    const { instance: b, ...unknownBody } = (await unknown.response?.json()) as Record<
+      string,
+      unknown
+    >
+    expect(offBody).toEqual(unknownBody)
+    expect([a, b]).toEqual([
+      '/api/v1/auth/user/two-factor-authentication',
+      '/api/v1/auth/no-such-route',
+    ])
   })
 
   test('features from config/auth.ts turn routes on', async () => {

@@ -71,11 +71,15 @@ async function boot(auth: Record<string, unknown>, tenancy = false) {
     })) as { response?: Response }
     const response = out.response
     if (!response) throw new Error(`${method} ${path}: no answer from the auth provider`)
+    // Every problem names its own path as `instance` (the framework's shape, B-07): that is the
+    // one byte allowed to differ, and it only echoes what the caller sent.
+    const { instance, ...rest } = (await response.json()) as Record<string, unknown>
+    expect(instance).toBe(`/api/v1/auth${path}`)
     return {
       status: response.status,
       type: response.headers.get('content-type'),
       cookies: response.headers.getSetCookie(),
-      body: await response.text(),
+      body: JSON.stringify(rest),
     }
   }
   return { app, send }

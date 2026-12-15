@@ -119,7 +119,8 @@ export function intersectAbilities(a: readonly string[], b: readonly string[]): 
   return [...out]
 }
 
-const view = (t: TokenRecord): TokenView => ({
+/** A token as listed (never its digest). */
+export const tokenView = (t: TokenRecord): TokenView => ({
   id: t.id,
   name: t.name,
   abilities: t.abilities,
@@ -131,29 +132,95 @@ const view = (t: TokenRecord): TokenView => ({
 const DAY = 24 * 60 * 60 * 1000
 const TOUCH_EVERY_MS = 60_000
 
+/** What a new token is made from (unchecked: it comes from a request body or a CLI flag). */
+export interface TokenInput {
+  readonly name: unknown
+  readonly abilities?: unknown
+  readonly expiresInDays?: unknown
+}
+
+/**
+ * Check a token request and store the new token for `userId`: the one place both the settings
+ * route and the operator's `auth:token:create` make tokens, so they keep the same rules (name
+ * 1-100 characters, abilities within the app's allowed patterns, expiry within
+ * `tokens.maxExpiryDays`). Emits `token.created`. The plain text is returned once and never
+ * stored.
+ *
+ * @example
+ * const { plainText } = await mintToken(deps, undefined, user.id, { name: 'CI' })
+ */
+export async function mintToken(
+  deps: AuthDeps,
+  req: AuthRequest | undefined,
+  userId: string,
+  input: TokenInput,
+): Promise<{ readonly plainText: string; readonly token: TokenView }> {
+  const { tokens } = deps.config
+  if (
+    typeof input.name !== 'string' ||
+    input.name.trim().length < 1 ||
+    input.name.trim().length > 100
+  )
+    throw new AuthError('validation_failed', { issues: [{ field: 'name', code: 'invalid' }] })
+  const abilities = parseAbilities(tokens.abilities, input.abilities)
+  if (abilities.length === 0)
+    throw new AuthError('validation_failed', {
+      issues: [{ field: 'abilities', code: 'required' }],
+    })
+  let lifetime = tokens.defaultExpiryMs
+  if (input.expiresInDays !== undefined) {
+    const days = input.expiresInDays
+    if (
+      typeof days !== 'number' ||
+      !Number.isInteger(days) ||
+      days < 1 ||
+      days * DAY > tokens.maxExpiryMs
+    )
+      throw new AuthError('validation_failed', {
+        issues: [{ field: 'expiresInDays', code: 'invalid' }],
+      })
+    lifetime = days * DAY
+  }
+  const plainText = createPersonalAccessToken(tokens.prefix)
+  const now = deps.clock.now()
+  const record: TokenRecord = {
+    id: newId(),
+    userId,
+    name: input.name.trim(),
+    digest: deps.keys.digest('personal-access-token', plainText),
+    abilities,
+    createdAt: now,
+    lastUsedAt: null,
+    expiresAt: now + lifetime,
+  }
+  await deps.store.addToken(record)
+  await emit(deps, req, { type: 'token.created', userId, tokenId: record.id })
+  return { plainText, token: tokenView(record) }
+}
+
+/** The requested abilities, each covered by an allowed pattern (`post.*` needs `*` or `post.*`). */
+function parseAbilities(allowed: readonly string[], value: unknown): readonly string[] {
+  // No abilities asked for: the token gets every pattern the app allows (Sanctum's `['*']`).
+  if (value === undefined) return allowed
+  if (!Array.isArray(value) || value.length === 0 || value.length > 50)
+    throw new AuthError('validation_failed', {
+      issues: [{ field: 'abilities', code: 'invalid' }],
+    })
+  const out: string[] = []
+  for (const a of value) {
+    if (typeof a !== 'string' || !isAbility(a) || !abilityGranted(allowed, a))
+      throw new AuthError('validation_failed', {
+        issues: [{ field: 'abilities', code: 'not_allowed' }],
+      })
+    if (!out.includes(a)) out.push(a)
+  }
+  return out
+}
+
 /** Build the {@link TokenService}. */
 export function tokenService(deps: AuthDeps): TokenService {
   const { tokens } = deps.config
   const digest = (plain: string): string => deps.keys.digest('personal-access-token', plain)
-
-  const parseAbilities = (value: unknown): readonly string[] => {
-    // No abilities asked for: the token gets every pattern the app allows (Sanctum's `['*']`).
-    if (value === undefined) return tokens.abilities
-    if (!Array.isArray(value) || value.length === 0 || value.length > 50)
-      throw new AuthError('validation_failed', {
-        issues: [{ field: 'abilities', code: 'invalid' }],
-      })
-    const out: string[] = []
-    for (const a of value) {
-      // A requested pattern must be covered by an allowed one: `post.*` needs `*` or `post.*`.
-      if (typeof a !== 'string' || !isAbility(a) || !abilityGranted(tokens.abilities, a))
-        throw new AuthError('validation_failed', {
-          issues: [{ field: 'abilities', code: 'not_allowed' }],
-        })
-      if (!out.includes(a)) out.push(a)
-    }
-    return out
-  }
 
   return {
     async create(req, input) {
@@ -163,52 +230,13 @@ export function tokenService(deps: AuthDeps): TokenService {
       // A token is a long-lived credential that outlives the session: minting one needs a recent
       // password confirmation, like every other new way into the account (step-up).
       requireRecentConfirmation(deps, active)
-      if (
-        typeof input.name !== 'string' ||
-        input.name.trim().length < 1 ||
-        input.name.trim().length > 100
-      )
-        throw new AuthError('validation_failed', { issues: [{ field: 'name', code: 'invalid' }] })
-      const abilities = parseAbilities(input.abilities)
-      if (abilities.length === 0)
-        throw new AuthError('validation_failed', {
-          issues: [{ field: 'abilities', code: 'required' }],
-        })
-      let lifetime = tokens.defaultExpiryMs
-      if (input.expiresInDays !== undefined) {
-        const days = input.expiresInDays
-        if (
-          typeof days !== 'number' ||
-          !Number.isInteger(days) ||
-          days < 1 ||
-          days * DAY > tokens.maxExpiryMs
-        )
-          throw new AuthError('validation_failed', {
-            issues: [{ field: 'expiresInDays', code: 'invalid' }],
-          })
-        lifetime = days * DAY
-      }
-      const plainText = createPersonalAccessToken(tokens.prefix)
-      const now = deps.clock.now()
-      const record: TokenRecord = {
-        id: newId(),
-        userId: active.user.id,
-        name: input.name.trim(),
-        digest: digest(plainText),
-        abilities,
-        createdAt: now,
-        lastUsedAt: null,
-        expiresAt: now + lifetime,
-      }
-      await deps.store.addToken(record)
-      await emit(deps, req, { type: 'token.created', userId: active.user.id, tokenId: record.id })
-      return { plainText, token: view(record) }
+      return mintToken(deps, req, active.user.id, input)
     },
 
     async list(req) {
       requireFeature(deps, 'apiTokens')
       const active = await requireActive(deps, req)
-      return (await deps.store.listTokens(active.user.id)).map(view)
+      return (await deps.store.listTokens(active.user.id)).map(tokenView)
     },
 
     async revoke(req, input) {
@@ -232,7 +260,7 @@ export function tokenService(deps: AuthDeps): TokenService {
       if (!user) return undefined
       if (record.lastUsedAt === null || now - record.lastUsedAt >= TOUCH_EVERY_MS)
         await deps.store.touchToken(record.id, now)
-      const token = view(record)
+      const token = tokenView(record)
       // The token's own abilities AND the app's CURRENT allowed patterns: narrowing the config
       // narrows tokens issued before it, instead of grandfathering them.
       const can = (ability: string): boolean =>

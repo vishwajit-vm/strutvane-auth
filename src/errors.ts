@@ -40,6 +40,20 @@ export const AUTH_ERRORS: readonly ErrorDefinition[] = Object.freeze(
       ['malformed_request', 400, 'Malformed request'],
       ['unsupported_media_type', 415, 'Unsupported media type'],
       ['insufficient_token_ability', 403, 'This API token cannot be used for this request'],
+      // The engine's own codes (its routes under {api}/auth), so they render with a real title
+      // in the framework's problem shape (B-07) instead of a humanized code.
+      ['weak_password', 422, 'Choose a stronger password'],
+      ['email_taken', 422, 'This email address cannot be used'],
+      ['invalid_code', 422, 'The code is invalid'],
+      [
+        'email_link_other_browser',
+        422,
+        'Open the sign-in link in the same browser you requested it from',
+      ],
+      ['invalid_signature', 403, 'This link is invalid'],
+      ['signature_expired', 403, 'This link has expired'],
+      ['password_confirmation_required', 423, 'Confirm your password to continue'],
+      ['last_admin', 409, 'A team needs at least one owner'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/auth' }),

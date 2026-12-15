@@ -60,6 +60,7 @@ import {
   DatabaseToken,
   SessionCookieToken,
   sessionCookieName,
+  XSRF_COOKIE,
 } from '@strutvane/framework'
 import { type Actor, HTTP_HOOKS, type HttpRequestHookPayload } from '@strutvane/framework/contracts'
 import {
@@ -69,6 +70,7 @@ import {
   EventBusToken,
   HooksToken,
   LoggerToken,
+  MessagesToken,
   PermissionProviderToken,
   type Provider,
   StrutvaneError,
@@ -82,6 +84,7 @@ import { AUTH_ERRORS } from './errors.ts'
 import { domainEventSink } from './events.ts'
 import { registerFieldRules } from './field-rules.ts'
 import { resolveClientIp, trustedProxies } from './http/client-ip.ts'
+import { createProblemRenderer, hookRequestId } from './http/problem.ts'
 import { attachRequestMeta } from './http/request-meta.ts'
 import { DATABASE_ENV_KEYS, type EnvRecord } from './identity/app-database.ts'
 import {
@@ -92,7 +95,7 @@ import {
 import type { IdentityEngine, IdentityResult } from './identity/engine.ts'
 import { engineConfigFrom } from './identity/engine-config.ts'
 import type { NativeIdentityEngine } from './identity/native.ts'
-import { authenticateRequest, problemResponse } from './middleware/core.ts'
+import { authenticateRequest } from './middleware/core.ts'
 import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
@@ -171,6 +174,8 @@ const TEST_PEER_ADDRESS = '127.0.0.1'
 
 const tooLarge = () => new StrutvaneError('payload_too_large', { status: 413 })
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** `Authorization: Bearer …` (case-insensitive scheme, RFC 6750): a personal access token request. */
+const BEARER = /^\s*bearer(\s|$)/i
 const MEMBERS = /^\/tenants\/([^/]+)\/members(?:\/([^/]+))?$/
 /** v1 tenant roles of the deprecated Better Auth adapter (its creator role is `owner`). */
 const BETTER_AUTH_TENANT_ROLES = ['owner', 'member', 'viewer'] as const
@@ -276,13 +281,20 @@ const publicActor = (actor: Actor) => ({
   ...(actor.tenantId ? { tenantId: actor.tenantId } : {}),
 })
 
-const toResponse = (result: IdentityResult<{ readonly actor: Actor } | null>, status = 200) => {
+/** Renders one error as this request's problem answer (see http/problem.ts), keeping `headers`. */
+type Fail = (error: StrutvaneError, headers?: Headers) => Response
+
+const toResponse = (
+  result: IdentityResult<{ readonly actor: Actor } | null>,
+  fail: Fail,
+  status = 200,
+) => {
   if (!result.ok) {
     const error = new StrutvaneError(result.error.code, { status: result.error.status })
     const headers = new Headers(result.headers)
     if (result.error.retryAfterSeconds !== undefined)
       headers.set('retry-after', String(result.error.retryAfterSeconds))
-    return problemResponse(error, headers)
+    return fail(error, headers)
   }
   return result.value === null
     ? new Response(null, { status: 204, headers: result.headers })
@@ -313,13 +325,21 @@ async function handleMembers(
     readonly ownerRole: string
     /** Sends invitations (native engine). Without it (Better Auth), `POST` is a plain 404. */
     readonly invite?: NativeIdentityEngine['inviteMember'] | undefined
+    /** Renders this request's problem answers. */
+    readonly fail: Fail
   },
 ): Promise<Response> {
+  const { fail } = deps
+  // Managing a team's members is for a signed-in OWNER in a browser session, never a personal
+  // access token: a token reaches team DATA with `X-Tenant-Id` (B-19), but a leaked token must
+  // not be able to remove members or send invitations in the owner's name.
+  if (BEARER.test(request.headers.get('authorization') ?? ''))
+    return fail(new StrutvaneError('forbidden', { status: 403 }))
   const auth = await deps.engine.authenticate(request)
   const actor = auth.actor
-  if (!actor) return problemResponse(new UnauthenticatedError(), auth.headers)
-  const forbidden = () => problemResponse(new StrutvaneError('forbidden', { status: 403 }))
-  const invalid = () => problemResponse(new StrutvaneError('validation_failed', { status: 422 }))
+  if (!actor) return fail(new UnauthenticatedError(), auth.headers)
+  const forbidden = () => fail(new StrutvaneError('forbidden', { status: 403 }))
+  const invalid = () => fail(new StrutvaneError('validation_failed', { status: 422 }))
   if (
     !UUID.test(tenantId) ||
     actor.tenantId?.toLowerCase() !== tenantId.toLowerCase() ||
@@ -327,7 +347,7 @@ async function handleMembers(
   )
     return forbidden()
   const fromResult = <T>(r: IdentityResult<T>): T | Response =>
-    r.ok ? r.value : toResponse({ ...r, ok: false })
+    r.ok ? r.value : toResponse({ ...r, ok: false }, fail)
   const roster = fromResult(await deps.engine.listMembersAsSystem({ tenantId }))
   if (roster instanceof Response) return roster
   const method = request.method
@@ -336,24 +356,55 @@ async function handleMembers(
     // Adding a member is an INVITATION to an address (mailed, bound to it, accepted by its
     // owner), never a direct add: an account joins a tenant only by its own consent. The answer
     // is the same for every address, with or without an account, and never carries a name.
-    if (!deps.invite) return problemResponse(new StrutvaneError('not_found', { status: 404 }))
+    if (!deps.invite) return fail(new StrutvaneError('not_found', { status: 404 }))
     const body = await readJson(request)
     const role = text(body['role'])
     if (!deps.roles.includes(role)) return invalid()
     const sent = await deps.invite({ tenantId, email: text(body['email']), role }, request)
-    if (!sent.ok) return toResponse({ ...sent, ok: false })
+    if (!sent.ok) return toResponse({ ...sent, ok: false }, fail)
     return json(sent.value, 202, mergeHeaders(auth.headers, sent.headers))
   }
   if (method === 'DELETE' && userId !== undefined) {
     const target = roster.find((m) => m.userId.toLowerCase() === userId.toLowerCase())
-    if (!target) return problemResponse(new StrutvaneError('not_found', { status: 404 }))
+    if (!target) return fail(new StrutvaneError('not_found', { status: 404 }))
     const owners = roster.filter((m) => m.roles.includes(deps.ownerRole))
     if (target.roles.includes(deps.ownerRole) && owners.length <= 1) return invalid()
     const removed = await deps.engine.removeMemberAsSystem({ tenantId, userId: target.userId })
-    if (!removed.ok) return toResponse({ ...removed, ok: false })
+    if (!removed.ok) return toResponse({ ...removed, ok: false }, fail)
     return new Response(null, { status: 204, headers: auth.headers })
   }
-  return problemResponse(new StrutvaneError('not_found', { status: 404 }))
+  return fail(new StrutvaneError('not_found', { status: 404 }))
+}
+
+/**
+ * Point the invitation mail at the auth API's own accept page (`{api}/auth/team-invitations`,
+ * B-06) unless `config/auth.ts` names another path (`links.invitationPath`, e.g. a front-end
+ * screen). The page works in every app, API-only ones included.
+ */
+function withInvitationPath(
+  config: ReturnType<typeof engineConfigFrom>,
+  path: string,
+): ReturnType<typeof engineConfigFrom> {
+  if (config.links?.invitationPath !== undefined) return config
+  return { ...config, links: { ...config.links, invitationPath: path } }
+}
+
+/**
+ * The CSRF token the framework gave this browser (the `XSRF-TOKEN` cookie), for the forms of the
+ * engine's own pages. Only ever echoed back into a page served to the same browser, with
+ * `no-store` and a CSP that loads nothing: it is the browser's own value, readable by its own
+ * scripts anyway. `undefined` when there is none (the form post then gets the framework's 419).
+ */
+function xsrfToken(request: Request): string | undefined {
+  for (const part of (request.headers.get('cookie') ?? '').split(';')) {
+    const at = part.indexOf('=')
+    if (at > 0 && part.slice(0, at).trim() === XSRF_COOKIE) {
+      const value = part.slice(at + 1).trim()
+      // The framework's tokens are base64url; anything else is not one of its tokens.
+      return /^[A-Za-z0-9_-]{16,128}$/.test(value) ? value : undefined
+    }
+  }
+  return undefined
 }
 
 /** Create the auth provider (a factory so every app and test gets fresh state). */
@@ -474,7 +525,10 @@ export function createAuthProvider(): Provider {
           bootEnv?.['APP_KEY'] ||
           process.env['APP_KEY'],
         logger,
-        engineConfig: engineConfigFrom(cfg, { tenancy: tenancyOn, sessionCookie: cookie.base }),
+        engineConfig: withInvitationPath(
+          engineConfigFrom(cfg, { tenancy: tenancyOn, sessionCookie: cookie.base }),
+          `${apiBase(section(app, 'api'))}/auth/team-invitations`,
+        ),
         mailer,
         events: domainEventSink(app.make(EventBusToken), logger),
         defaultRoles,
@@ -547,6 +601,11 @@ export function createAuthProvider(): Provider {
 
       const base = `${apiBase(section(app, 'api'))}/auth`
       const proxies = trustedProxies(cfg.trustedProxies)
+      // One problem shape for every auth answer (B-07): the framework's registry and catalogs.
+      const render = createProblemRenderer({
+        registry: app.make(ErrorRegistryToken),
+        messages: app.container.has(MessagesToken) ? app.make(MessagesToken) : undefined,
+      })
       const engineHandler = identity.native
         ? createAuthHandler(identity.native.auth, {
             // Team routes exist only with tenancy on, like TENANT_ROUTES: otherwise any signed-in
@@ -554,6 +613,14 @@ export function createAuthProvider(): Provider {
             withoutFeatures: tenancyOn ? [] : ['teams'],
             // The engine sees paths without `base` (engineRoutes below); its pages need it back.
             mountPath: base,
+            // The engine's errors in the framework's shape. The hook payload's request id is not
+            // reachable from here, so engine answers carry `X-Request-Id` (set by the framework)
+            // but a `traceId` in the body only through the hook (see `fail` below).
+            renderError: (error, request) =>
+              render(error, { request, ...engineRequests.get(request) }),
+            // The invitation page's button posts a form: it needs the framework's CSRF token,
+            // which the framework hands the browser in the XSRF-TOKEN cookie.
+            formToken: (request) => xsrfToken(request),
             onError: (route, error) =>
               logger.error('auth route failure', {
                 route,
@@ -562,8 +629,17 @@ export function createAuthProvider(): Provider {
           })
         : undefined
       /** Serve one engine route: the body is read with the 16 KiB streaming cap first. */
+      /** What an engine error needs from the outer request: its path and the request id. */
+      const engineRequests = new WeakMap<
+        Request,
+        { readonly instance: string; readonly requestId: string | undefined }
+      >()
       const engineRoutes = engineHandler
-        ? async (request: Request, path: string): Promise<Response> => {
+        ? async (
+            request: Request,
+            path: string,
+            requestId: string | undefined,
+          ): Promise<Response> => {
             const url = new URL(request.url)
             url.pathname = path
             const hasBody = request.method !== 'GET' && request.method !== 'HEAD'
@@ -573,6 +649,7 @@ export function createAuthProvider(): Provider {
               headers: request.headers,
               ...(body !== undefined && body !== '' ? { body } : {}),
             })
+            engineRequests.set(inner, { instance: new URL(request.url).pathname, requestId })
             return engineHandler(inner, { ip: resolveClientIp(request, proxies) })
           }
         : undefined
@@ -585,7 +662,13 @@ export function createAuthProvider(): Provider {
                   // Only tenant-less service actors (internal callers) may pick a tenant by header;
                   // anonymous and user requests never can.
                   headerResolver({
-                    trust: ({ actor }) => actor?.type === 'service' && actor.tenantId === undefined,
+                    // Also personal access tokens (B-19): their actor holds a team only when its
+                    // user is a member (native.ts), so a header naming any other team resolves
+                    // to a tenant the actor is not in, and authenticateRequest refuses it (403).
+                    trust: ({ actor, request }) =>
+                      (actor?.type === 'service' && actor.tenantId === undefined) ||
+                      (actor?.type === 'user' &&
+                        BEARER.test(request.headers.get('authorization') ?? '')),
                   }),
                 ],
                 strategy: tenancy.strategy ?? 'shared',
@@ -608,6 +691,9 @@ export function createAuthProvider(): Provider {
             control.stop()
             return { ...p, response }
           }
+          const requestId = hookRequestId(p)
+          const fail: Fail = (error, headers) =>
+            render(error, { request: p.request, requestId, ...(headers ? { headers } : {}) })
           if (url.pathname.startsWith(`${base}/`)) {
             try {
               const route = `${p.request.method} ${url.pathname.slice(base.length)}`
@@ -627,29 +713,30 @@ export function createAuthProvider(): Provider {
                         : BETTER_AUTH_TENANT_ROLES,
                     ownerRole: identity?.native ? identity.native.ownerRole : 'owner',
                     invite: identity?.native?.inviteMember,
+                    fail,
                   }),
                 )
               // Without tenancy the tenant endpoints do not exist: otherwise any signed-in user
               // could create a tenant and act as its `owner` in an app that never scopes by tenant.
               if (tenancy?.enabled !== true && TENANT_ROUTES.has(route))
-                return answer(problemResponse(new StrutvaneError('not_found', { status: 404 })))
+                return answer(fail(new StrutvaneError('not_found', { status: 404 })))
               switch (route) {
                 case 'POST /sign-up': {
                   // Deny by default: only an explicit `registration: true` opens public sign-up.
                   if (cfg.registration !== true && cfg.features?.registration !== true)
-                    return answer(problemResponse(new StrutvaneError('forbidden', { status: 403 })))
+                    return answer(fail(new StrutvaneError('forbidden', { status: 403 })))
                   const body = await readJson(p.request)
                   const input = {
                     email: text(body['email']),
                     password: text(body['password']),
                     name: text(body['name']),
                   }
-                  return answer(toResponse(await native.signUp(input, p.request), 201))
+                  return answer(toResponse(await native.signUp(input, p.request), fail, 201))
                 }
                 case 'POST /sign-in': {
                   const body = await readJson(p.request)
                   const input = { email: text(body['email']), password: text(body['password']) }
-                  return answer(toResponse(await native.signIn(input, p.request)))
+                  return answer(toResponse(await native.signIn(input, p.request), fail))
                 }
                 case 'POST /tenants': {
                   const body = await readJson(p.request)
@@ -658,7 +745,7 @@ export function createAuthProvider(): Provider {
                   return answer(
                     result.ok
                       ? json(result.value, 201, result.headers)
-                      : toResponse({ ...result, ok: false }),
+                      : toResponse({ ...result, ok: false }, fail),
                   )
                 }
                 case 'GET /tenants': {
@@ -666,7 +753,7 @@ export function createAuthProvider(): Provider {
                   return answer(
                     result.ok
                       ? json({ data: result.value }, 200, result.headers)
-                      : toResponse({ ...result, ok: false }),
+                      : toResponse({ ...result, ok: false }, fail),
                   )
                 }
                 case 'POST /switch-tenant': {
@@ -674,32 +761,35 @@ export function createAuthProvider(): Provider {
                   return answer(
                     toResponse(
                       await native.switchTenant({ tenantId: text(body['tenantId']) }, p.request),
+                      fail,
                     ),
                   )
                 }
                 case 'POST /sign-out':
-                  return answer(toResponse(await native.signOut(p.request)))
+                  return answer(toResponse(await native.signOut(p.request), fail))
                 case 'GET /me': {
                   const auth = await native.authenticate(p.request)
-                  if (!auth.actor)
-                    return answer(problemResponse(new UnauthenticatedError(), auth.headers))
+                  if (!auth.actor) return answer(fail(new UnauthenticatedError(), auth.headers))
                   return answer(json({ actor: publicActor(auth.actor) }, 200, auth.headers))
                 }
                 default:
                   // The engine's own routes (Fortify's names), each only while its feature is on;
                   // anything else is the engine's plain 404.
                   if (engineRoutes)
-                    return answer(await engineRoutes(p.request, url.pathname.slice(base.length)))
-                  return answer(problemResponse(new StrutvaneError('not_found', { status: 404 })))
+                    return answer(
+                      await engineRoutes(p.request, url.pathname.slice(base.length), requestId),
+                    )
+                  return answer(fail(new StrutvaneError('not_found', { status: 404 })))
               }
             } catch (error) {
-              if (error instanceof StrutvaneError) return answer(problemResponse(error))
+              if (error instanceof StrutvaneError) return answer(fail(error))
               throw error
             }
           }
           const outcome = await authenticateRequest(p.request, {
             engine: native,
             ...tenancyOptions,
+            renderProblem: fail,
           })
           if (!outcome.ok) return answer(outcome.response)
           // A token limited to some abilities (`invoice.view`) is refused on the app's own routes:
@@ -709,7 +799,7 @@ export function createAuthProvider(): Provider {
           const abilities = tokenAbilitiesOf(outcome.state.actor)
           if (abilities !== undefined && !abilities.includes('*'))
             return answer(
-              problemResponse(
+              fail(
                 new StrutvaneError('insufficient_token_ability', { status: 403 }),
                 outcome.state.headers,
               ),
