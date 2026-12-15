@@ -31,6 +31,7 @@ import { mysqlAuthStore, mysqlCounterStore } from '../../src/engine/store/mysql.
 import { createAppIdentity } from '../../src/identity/app-identity.ts'
 import { Browser, PASSWORD, START } from '../engine/helpers/harness.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
+import { containerLabels, removeContainerSync, trackContainer } from '../support/docker-hygiene.ts'
 import { storeContract } from '../support/store-contract.ts'
 
 const APP_KEY = `base64:${Buffer.alloc(32, 5).toString('base64')}`
@@ -96,12 +97,11 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
   const server = { uri: '', port: '', password: '' }
   const connections: Connection[] = []
   let db: Connection
+  let untrack = (): void => undefined
+  /** Remove the container and its volumes (`docker rm -fv`); never fails. */
   const remove = (): void => {
-    try {
-      docker('rm', '-f', name)
-    } catch {
-      // already gone
-    }
+    removeContainerSync(name)
+    untrack()
   }
   const open = async (): Promise<Connection> => {
     const c = new Connection(await connectMysqlFamily({ uri: server.uri }))
@@ -129,12 +129,15 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
 
   beforeAll(async () => {
     server.password = randomBytes(12).toString('hex')
+    // Tracked before `docker run`: a run that times out half-way may still have created it.
+    untrack = trackContainer(name)
     docker(
       'run',
       '--rm',
       '-d',
       '--name',
       name,
+      ...containerLabels(),
       '-e',
       `${engine.env}=${server.password}`,
       '-e',
