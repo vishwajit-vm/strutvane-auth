@@ -1,5 +1,20 @@
 # @strutvane/auth
 
+## 0.5.3
+
+### Patch Changes
+
+- Teams and API tokens work end to end in a teams app (acceptance run of 2026-12-15).
+  
+  - **Pending invitations (B-05).** A team's owners can list (`GET {api}/auth/teams/:team/invitations`, never the tokens, expired ones left out) and withdraw (`DELETE {api}/auth/teams/:team/invitations/:id`) pending invitations. Withdrawing is single use and emits `tenant.invitation.revoked`; another team's invitation id answers 404.
+  - **The invitation link works in every app (B-06).** The mail now links to `{api}/auth/team-invitations/<token>`, a page served by auth itself: opening it only shows a page (mail scanners open every link); a signed-in invitee gets one button that accepts. Scripts can `POST` the same URL. `links.invitationPath` in `config/auth.ts` points the mail at a screen of your own instead (a plain path on the app).
+  - **One error shape (B-07).** Every auth answer is now an RFC 9457 problem in the framework's shape: `type` URI, catalog title, `status`, `code`, `instance`, `issues` + `fieldErrors`, and `traceId` when the framework passes the request id. Auth's own codes (`weak_password`, `last_admin`, …) are registered with titles. A problem never echoes an invitation token from the path.
+  - **Team commands are listed in a teams app (B-08).** `node strut list` shows `tenant:create` and `tenant:member:add` when `config/tenancy.ts` says `enabled: true` (read as text, never run).
+  - **Team API details (B-09).** `POST {api}/auth/teams` takes `slug`; the last-owner problem's title says owner (the code stays `last_admin`, a stable code); `auth:user:create` in a teams app says when the new account is in no team yet.
+  - **A first API token from the command line (B-16).** `node strut auth:token:create <email> --name <name> [--ability <pattern>]… [--expires-in-days N]` prints a personal access token once (same rules as the settings route), `auth:token:list <email>` lists them (never a secret) and `auth:token:revoke <email> <id>` revokes one. The admin API has `createToken`, `listTokens` and `revokeToken`.
+  - **API tokens reach team data (B-19).** In a teams app a token sends `X-Tenant-Id: <team id>` to act in one of its user's teams, with the membership's role only; membership is checked on every request, and a team the user is not in is refused (403). A token still cannot manage members or invitations. Upgrading: tokens issued before 0.5.3 gain this too, so list them with `auth:token:list` and revoke any you no longer need.
+  - Token names refuse control characters and bidirectional overrides.
+
 ## 0.5.2
 
 ### Patch Changes

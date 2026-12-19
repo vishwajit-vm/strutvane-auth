@@ -1,3 +1,36 @@
+# fix/0.5.3-acceptance: @strutvane/auth 0.5.3 (2026-12-19)
+
+Fixes the auth defects of the 2026-12-15 acceptance run (hub
+`packages/_work/_acceptance/ACCEPTANCE-2026-12-15-nodocker-api-teams.md`). Started 2026-12-15
+(WIP 268d80c, fc70b0d, untested), finished and tested 2026-12-19.
+
+- **B-05 done:** `GET|DELETE {api}/auth/teams/:team/invitations[/:id]` (owners only; expired not
+  listed; revoke single use, event `tenant.invitation.revoked`; another team's id → 404).
+  Tests: `test/engine/teams.test.ts` (3 stores), `test/teams-api.test.ts`.
+- **B-06 done (auth side):** mail links to `{api}/auth/team-invitations/<token>` (provider default;
+  `links.invitationPath` overrides, `checkLinkPath` refuses hosts/queries/`..`); GET shows a page
+  (reveals and accepts nothing), the page's button / a JSON POST accepts. Team screens in
+  `@strutvane/ui` are still not built (ui's part of B-06); installer/README wording is ui/installer's.
+- **B-07 done:** `src/http/problem.ts` renders every auth answer in the framework's problem shape
+  (registry + catalogs, `instance`, `traceId` from the hook payload's `requestId` when the framework
+  sends one: framework 0.5.0 does not, so `traceId` appears only with a framework that does).
+  Invitation tokens are replaced by `{token}` in `instance`.
+- **B-08 done:** team commands' `hidden` is a getter reading `config/tenancy.ts` as text
+  (`tenancyEnabledInSource`; the WIP's JSON.parse never matched the skeleton's file).
+- **B-09 done (2 of 3):** `POST /teams` takes `slug`; `auth:user:create` says when the account is
+  in no team. The `last_admin` CODE is kept (stable code, RFC-0003); only its title says owner.
+- **B-16 done:** `auth:token:create|list|revoke` + `IdentityAdmin.createToken|listTokens|revokeToken`
+  + `auth.system.createToken|listTokens|revokeToken` (shared `mintToken`). Tests:
+  `test/token-commands.test.ts`. The Ready-box mention is the installer's part.
+- **B-19 done:** a bearer token acts in one of its user's teams with `X-Tenant-Id` (membership
+  re-read per request, tenant role only, other teams 403; tokens cannot manage members).
+- Security review (agent, 2026-12-19): 0 critical/high; 2 lows fixed (token-name control chars,
+  token in `instance`); 1 medium design point left open for the lead (private findings file):
+  tokens from before 0.5.3 gain team reach; mitigated by an upgrade note only.
+
+**Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
+**Next:** coordinator gate 3x, PR review, merge; decide on per-token team binding.
+
 # fix/0.5.1-db-engines: @strutvane/auth 0.5.1 (2026-12-13)
 
 Fixes the auth blockers of the 2026-12-13 no-Docker acceptance run (hub
