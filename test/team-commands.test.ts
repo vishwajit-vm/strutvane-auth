@@ -44,6 +44,8 @@ interface Teams {
   readonly feature: boolean
   /** `enabled` in config/tenancy.ts; `undefined` writes no config/tenancy.ts at all. */
   readonly tenancy?: boolean
+  /** `false`: skip the two accounts (for tests that only read the config files). */
+  readonly accounts?: boolean
 }
 
 /** A new SQLite app (skeleton config files), migrated, with two accounts and no tenant yet. */
@@ -74,6 +76,8 @@ async function app(teams: Teams): Promise<string> {
     `APP_KEY=${APP_KEY}\nAPP_ENV=local\nAPP_URL=http://localhost:3000\nDB_CONNECTION=sqlite\n`,
   )
   sqliteWithAuthSchema(join(root, 'database', 'database.sqlite')).close()
+  // Accounts cost two password hashes and a config load; tests that only read files skip them.
+  if (teams.accounts === false) return root
   const idp = await openIdentityAdmin({ root })
   try {
     await idp.ensureUser({ email: OWNER, name: 'Olivia', password: PASSWORD })
@@ -136,9 +140,9 @@ describe('N-17: team commands follow the teams switch', () => {
   })
 
   test('B-08: node strut list shows them in a teams app, and only there (read when asked)', async () => {
-    const on = await app({ feature: true, tenancy: true })
-    const off = await app({ feature: false, tenancy: false })
-    const none = await app({ feature: false })
+    const on = await app({ feature: true, tenancy: true, accounts: false })
+    const off = await app({ feature: false, tenancy: false, accounts: false })
+    const none = await app({ feature: false, accounts: false })
     // A project is a folder with config/ and a package.json (the skeleton writes both).
     for (const root of [on, off, none])
       writeFileSync(join(root, 'package.json'), '{"type":"module"}\n')
