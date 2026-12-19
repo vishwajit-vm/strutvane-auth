@@ -28,6 +28,11 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
   token in `instance`); 1 medium design point left open for the lead (private findings file):
   tokens from before 0.5.3 gain team reach; mitigated by an upgrade note only.
 
+- Gate 2026-12-19 on 18abbbc (agent-reported, once): `npm ci` + `npm run ci` exit 0, 70 files /
+  1,207 tests, coverage 94.8 / 90.39 / 95.54 / 96.3, build OK; `npm run test:integration` (Docker,
+  real PostgreSQL/MySQL/MariaDB) 8 files / 114 tests, containers removed.
+- PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
+
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
 **Next:** coordinator gate 3x, PR review, merge; decide on per-token team binding.
 
