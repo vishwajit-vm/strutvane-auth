@@ -46,7 +46,7 @@ import { isUserId } from '../engine/tokens/formats.ts'
 import { BEARER_SCHEME } from '../http/bearer.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
-import { TOKEN_ABILITIES_ATTR } from '../token-abilities.ts'
+import { TOKEN_ABILITIES_ATTR, TOKEN_TEAM_ATTR } from '../token-abilities.ts'
 import {
   type ActorAttributes,
   type Authentication,
@@ -400,22 +400,31 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
   }
 
   /**
-   * The team a token request asks to act in (`X-Tenant-Id: <team uuid>`, B-19), when teams are on
-   * and the token's user is a member of it RIGHT NOW (re-read on every request, so a removed
-   * member's token loses the team at once). `undefined` for no header, a malformed id, or a team
-   * the user is not in: the provider then refuses a request whose header names a team the actor
-   * is not in (403), exactly as for a session that asks for another team.
+   * The team a token request asks for (B-19): `X-Tenant-Id` when it holds a team id, else the
+   * team the token is BOUND to (`auth:token:create --team`), else none. A malformed header is
+   * ignored, as for every other caller.
+   */
+  const requestedTeam = (request: Request, bound: string | null): string | undefined => {
+    const header = request.headers.get(TENANT_HEADER)?.trim().toLowerCase()
+    if (header !== undefined && UUID.test(header)) return header
+    return bound ?? undefined
+  }
+
+  /**
+   * The team a token request may act in: only the team the token is bound to, only while its
+   * user is a member RIGHT NOW (re-read on every request, so a removed member's token loses the
+   * team at once), only with teams on. `undefined` for anything else: an unbound token (every
+   * token made before 0.5.3), a header naming another team, or a membership that is gone.
    */
   const tokenTeam = async (
-    request: Request,
+    requested: string | undefined,
+    bound: string | null,
     userId: string,
   ): Promise<{ readonly id: string; readonly role: string } | undefined> => {
-    if (!config.features.teams) return undefined
-    const id = request.headers.get(TENANT_HEADER)?.trim().toLowerCase()
-    if (id === undefined || !UUID.test(id)) return undefined
-    const member = await store.findMember(id, userId)
-    if (!member || !(await store.findTeam(id))) return undefined
-    return { id, role: member.role }
+    if (!config.features.teams || requested === undefined || requested !== bound) return undefined
+    const member = await store.findMember(requested, userId)
+    if (!member || !(await store.findTeam(requested))) return undefined
+    return { id: requested, role: member.role }
   }
 
   /**
@@ -424,36 +433,45 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
    * is a CEILING, never a grant: auth's PermissionProvider allows an action only when the policy
    * or role map allows it AND an ability covers it (Sanctum's `policy AND tokenCan`).
    *
-   * Without `X-Tenant-Id` the token acts outside any team, with its user's platform roles. With
-   * `X-Tenant-Id` naming a team its user belongs to, it acts in that team with the membership's
-   * role ONLY (never a platform role inside a team), the same actor a session in that team gets
-   * (B-19). `null` for a missing, malformed, expired or revoked token.
+   * Teams (B-19): a token acts in a team only when it is bound to it and its user is still a
+   * member; then with the membership's role ONLY (never a platform role inside a team), the same
+   * actor a session in that team gets. When the request asks for a team it may not act in, the
+   * actor carries no team and no role, and `attrs.tokenTeam` names the team asked for, so tenant
+   * resolution resolves it and the request is refused (403). Without a team asked for, the token
+   * acts outside any team with its user's platform roles, exactly as before 0.5.3. `null` for a
+   * missing, malformed, expired or revoked token.
    */
   const tokenActor = async (authorization: string, request: Request): Promise<Actor | null> => {
     const token = await auth.tokens.authenticate(authorization)
     if (!token) return null
-    const team = await tokenTeam(request, token.user.id)
-    // Inside a team only a tenant role of this app counts (a stale row grants nothing).
+    const bound = config.features.teams ? token.token.teamId : null
+    const requested = config.features.teams ? requestedTeam(request, bound) : undefined
+    const team = await tokenTeam(requested, bound, token.user.id)
+    // Inside a team only a tenant role of this app counts (a stale row grants nothing); a team
+    // asked for but refused gets no role at all (fail closed).
     const roles = team
       ? config.tenantRoles.includes(team.role)
         ? [team.role]
         : []
-      : await globalRolesFor({
-          id: token.user.id,
-          email: token.user.email,
-          roles: await auth.system.rolesOf(token.user.id),
-        })
+      : requested !== undefined
+        ? []
+        : await globalRolesFor({
+            id: token.user.id,
+            email: token.user.email,
+            roles: await auth.system.rolesOf(token.user.id),
+          })
     const extra = options.actorAttributes
       ? await options.actorAttributes({ userId: token.user.id, tenantId: team?.id })
       : {}
     const actor = {
       id: token.user.id,
       type: 'user' as const,
-      // Set last, so an app's actorAttributes can never replace the token's ceiling.
+      // Set last, so an app's actorAttributes can never replace the token's ceiling or team.
       attrs: Object.freeze({
         ...extra,
         emailVerified: token.user.emailVerifiedAt !== null,
         [TOKEN_ABILITIES_ATTR]: Object.freeze([...token.effective]),
+        ...(requested !== undefined ? { [TOKEN_TEAM_ATTR]: requested } : {}),
       }),
       roles: Object.freeze([...roles]),
     }

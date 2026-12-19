@@ -101,7 +101,7 @@ import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
 import { readResourceFields } from './resource-fields.ts'
-import { headerResolver, sessionResolver } from './tenancy/resolver.ts'
+import { headerResolver, sessionResolver, tokenTeamResolver } from './tenancy/resolver.ts'
 import { tokenAbilitiesOf } from './token-abilities.ts'
 import { AuthMailerToken } from './tokens.ts'
 import { registerUserDeletion } from './user-deletion.ts'
@@ -660,15 +660,14 @@ export function createAuthProvider(): Provider {
               tenancy: {
                 resolvers: [
                   sessionResolver(),
+                  // A personal access token's team (B-19): the native engine decides it (bound
+                  // team, current membership) and names a refused one, which resolves here to a
+                  // tenant the actor is not in, so authenticateRequest answers 403.
+                  tokenTeamResolver(),
                   // Only tenant-less service actors (internal callers) may pick a tenant by header;
-                  // anonymous and user requests never can.
+                  // anonymous, session and token requests never can.
                   headerResolver({
-                    // Also personal access tokens (B-19): their actor holds a team only when its
-                    // user is a member (native.ts), so a header naming any other team resolves
-                    // to a tenant the actor is not in, and authenticateRequest refuses it (403).
-                    trust: ({ actor, request }) =>
-                      (actor?.type === 'service' && actor.tenantId === undefined) ||
-                      (actor?.type === 'user' && isBearerRequest(request)),
+                    trust: ({ actor }) => actor?.type === 'service' && actor.tenantId === undefined,
                   }),
                 ],
                 strategy: tenancy.strategy ?? 'shared',

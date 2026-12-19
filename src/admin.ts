@@ -109,6 +109,8 @@ export interface AdminTokenView {
   readonly createdAt: number
   readonly lastUsedAt: number | null
   readonly expiresAt: number | null
+  /** The one team the token may act in, or `null`: no team (B-19). */
+  readonly teamId: string | null
 }
 
 /** What {@link IdentityAdmin.createToken} made. `plainText` is shown once and stored nowhere. */
@@ -118,8 +120,10 @@ export interface AdminTokenCreated {
   readonly token: AdminTokenView
   /** The secret itself: print it once, never log it. */
   readonly plainText: string
-  /** Whether the app has teams on (the token then needs `X-Tenant-Id` to reach team data). */
+  /** Whether the app has teams on. */
   readonly teams: boolean
+  /** The team the token is bound to (it reaches that team's data only), or `null`. */
+  readonly team: { readonly id: string; readonly slug: string | null; readonly name: string } | null
 }
 
 /** Password issue codes with a message of their own (anything else reads as `invalid`). */
@@ -291,9 +295,14 @@ export interface IdentityAdmin {
    * tokens off or a refused value: an {@link IdentityAdminError} whose message says how to fix it,
    * and nothing is written. Native engine only.
    *
+   * `team` (a team's slug or id) binds the token to that one team, which the account must belong
+   * to now: only a bound token reaches team data (B-19), and only that team's, while the account
+   * stays a member. Without `team` the token reaches no team, as every token made before 0.5.3.
+   *
    * @example
    * ```ts
    * const { plainText } = await idp.createToken({ email: 'ci@acme.test', name: 'CI', abilities: ['invoice.view'] })
+   * const forAcme = await idp.createToken({ email: 'ci@acme.test', name: 'Acme sync', team: 'acme' })
    * ```
    */
   createToken(input: {
@@ -301,6 +310,7 @@ export interface IdentityAdmin {
     readonly name: string
     readonly abilities?: readonly string[]
     readonly expiresInDays?: number
+    readonly team?: string
   }): Promise<AdminTokenCreated>
   /**
    * An account's personal access tokens (never a secret). Native engine only.
@@ -541,6 +551,26 @@ export async function openIdentityAdmin(
     async createToken(input) {
       const { native, user } = await tokenOwner(input.email)
       const config = native.auth.config
+      let team: {
+        readonly id: string
+        readonly slug: string | null
+        readonly name: string
+      } | null = null
+      if (input.team !== undefined) {
+        if (!config.features.teams)
+          throw new IdentityAdminError('validation_failed', passwordMessage('token_team_teams_off'))
+        const ref = input.team.trim()
+        const found = UUID.test(ref)
+          ? await native.auth.system.findTeam(ref.toLowerCase())
+          : await native.auth.system.findTeamBySlug(ref)
+        // The same refusal for an unknown team and one the account is not in (checked below).
+        team = found ? { id: found.id, slug: found.slug, name: found.name } : null
+        if (team === null)
+          throw new IdentityAdminError(
+            'validation_failed',
+            passwordMessage('token_team_not_member', { email: user.email, team: ref }),
+          )
+      }
       try {
         const created = await native.auth.system.createToken({
           userId: user.id,
@@ -549,6 +579,7 @@ export async function openIdentityAdmin(
             ? { abilities: input.abilities }
             : {}),
           ...(input.expiresInDays !== undefined ? { expiresInDays: input.expiresInDays } : {}),
+          ...(team !== null ? { teamId: team.id } : {}),
         })
         return Object.freeze({
           userId: user.id,
@@ -556,9 +587,12 @@ export async function openIdentityAdmin(
           token: Object.freeze({ ...created.token }),
           plainText: created.plainText,
           teams: config.features.teams,
+          team: team === null ? null : Object.freeze(team),
         })
       } catch (error) {
-        throw refusedToken(error, config)
+        if (team !== null && missingTeamColumn(error))
+          throw new IdentityAdminError('validation_failed', passwordMessage('token_team_migration'))
+        throw refusedToken(error, config, { email: user.email, team: input.team ?? '' })
       }
     },
     async listTokens(input) {
@@ -601,12 +635,26 @@ export async function openIdentityAdmin(
   }
 }
 
+/**
+ * Is this the database saying `personal_access_tokens.team_id` does not exist (an app that has
+ * not run auth's 0.5.3 migration yet)? SQLite "has no column named team_id", PostgreSQL 42703,
+ * MySQL/MariaDB 1054 "Unknown column".
+ */
+function missingTeamColumn(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`
+      : String(error)
+  return /team_id/i.test(text) && /no column|does not exist|unknown column/i.test(text)
+}
+
 /** An engine refusal of a token request as an {@link IdentityAdminError} that says how to fix it. */
 function refusedToken(
   error: unknown,
   config: {
     readonly tokens: { readonly abilities: readonly string[]; readonly maxExpiryMs: number }
   },
+  about: { readonly email: string; readonly team: string } = { email: '', team: '' },
 ): unknown {
   if (!(error instanceof AuthError)) return error
   if (error.code === 'not_found')
@@ -615,14 +663,16 @@ function refusedToken(
   const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
   const field = issues[0]?.field
   const message =
-    field === 'name'
-      ? passwordMessage('token_invalid_name')
-      : field === 'expiresInDays'
-        ? passwordMessage('token_invalid_expiry', {
-            max: Math.floor(config.tokens.maxExpiryMs / 86_400_000),
-          })
-        : passwordMessage('token_invalid_abilities', {
-            allowed: config.tokens.abilities.join(', '),
-          })
+    field === 'team'
+      ? passwordMessage('token_team_not_member', about)
+      : field === 'name'
+        ? passwordMessage('token_invalid_name')
+        : field === 'expiresInDays'
+          ? passwordMessage('token_invalid_expiry', {
+              max: Math.floor(config.tokens.maxExpiryMs / 86_400_000),
+            })
+          : passwordMessage('token_invalid_abilities', {
+              allowed: config.tokens.abilities.join(', '),
+            })
   return new IdentityAdminError('validation_failed', message, issues)
 }

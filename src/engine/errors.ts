@@ -101,6 +101,7 @@ export const AUTH_ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.free
   check_unavailable: 'The password could not be checked right now. Try again later.',
   not_allowed: 'This value is not allowed.',
   mismatch: 'This value does not match.',
+  not_member: 'The account is not a member of this team.',
 })
 
 /** What a service passes when it reports a field problem: the dotted field name and a code. */

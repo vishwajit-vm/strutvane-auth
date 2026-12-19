@@ -129,6 +129,12 @@ export interface TokenRecord {
   readonly createdAt: number
   readonly lastUsedAt: number | null
   readonly expiresAt: number | null
+  /**
+   * The one team this token may act in (`personal_access_tokens.team_id`, added in 0.5.3), or
+   * `null`/absent: no team at all. Stores write the column only for a bound token, so an app that
+   * has not run the 0.5.3 migration keeps working with unbound tokens.
+   */
+  readonly teamId?: string | null
 }
 
 /** A team row. */

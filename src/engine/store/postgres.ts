@@ -306,7 +306,12 @@ const toToken = (r: PostgresRow): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
 })
+
+/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
+const teamIdOf = (value: unknown): string | null =>
+  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: PostgresRow): TeamRecord => ({
   id: str(r, 'id'),
@@ -637,21 +642,31 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
     },
 
     async addToken(t) {
-      await db.query(
-        `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
-           last_used_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)`,
-        [
-          t.id,
-          t.userId,
-          t.name,
-          t.digest,
-          JSON.stringify(t.abilities),
-          t.createdAt,
-          t.lastUsedAt,
-          t.expiresAt,
-        ],
-      )
+      const values = [
+        t.id,
+        t.userId,
+        t.name,
+        t.digest,
+        JSON.stringify(t.abilities),
+        t.createdAt,
+        t.lastUsedAt,
+        t.expiresAt,
+      ]
+      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
+      if (t.teamId)
+        await db.query(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
+             last_used_at, expires_at, team_id)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)`,
+          [...values, t.teamId],
+        )
+      else
+        await db.query(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
+             last_used_at, expires_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)`,
+          values,
+        )
     },
     async findTokenByDigest(digest) {
       const row = await one('SELECT * FROM personal_access_tokens WHERE token = $1', [digest])

@@ -709,7 +709,7 @@ const tokenCreateCommand: AuthCommand = {
   name: 'auth:token:create',
   description: 'Create an API token for an account (printed once)',
   details:
-    "Creates a personal access token for an existing account, with the same rules as creating one in the app: --ability (repeatable) must be a pattern config/auth.ts tokens.abilities allows (default: all of them), --expires-in-days at most tokens.maxExpiryDays (default 365). The token is printed once, on its own line (with --json: data.plainText); store it in a secret manager. In an app with teams, send X-Tenant-Id: <team id> with the token to act in one of the account's teams. Exit codes: 2 usage, 3 refused (unknown email, API tokens off, invalid value), 5 database unreachable.",
+    'Creates a personal access token for an existing account, with the same rules as creating one in the app: --ability (repeatable) must be a pattern config/auth.ts tokens.abilities allows (default: all of them), --expires-in-days at most tokens.maxExpiryDays (default 365). The token is printed once, on its own line (with --json: data.plainText); store it in a secret manager. In an app with teams a token reaches team data only when it is bound to one team with --team <slug|id> (the account must be a member; the token then acts in that team only, while the account stays a member); without --team it reaches no team. Exit codes: 2 usage, 3 refused (unknown email, API tokens off, invalid value, not a member of --team), 5 database unreachable.',
   args: { email: { description: 'Email address of the account (or --email)' } },
   flags: {
     email: {
@@ -723,9 +723,15 @@ const tokenCreateCommand: AuthCommand = {
       description: 'An ability pattern such as invoice.view or invoice.* (repeat for several)',
     },
     'expires-in-days': { type: 'string', description: 'Lifetime in days (default 365)' },
+    team: {
+      type: 'string',
+      description:
+        "Bind the token to one of the account's teams (slug or id): it reaches that team's data only",
+    },
   },
   examples: [
     'node strut auth:token:create ci@example.com --name "CI"',
+    'node strut auth:token:create ci@example.com --name "Acme sync" --team acme',
     'node strut auth:token:create ci@example.com --name "Reports" --ability invoice.view --expires-in-days 30',
   ],
   async run(ctx) {
@@ -736,6 +742,7 @@ const tokenCreateCommand: AuthCommand = {
     if (days !== undefined && !/^\d{1,6}$/.test(days))
       return usage(ctx, passwordMessage('token_usage'))
     const abilities = list(ctx.flags['ability'])
+    const team = str(ctx.flags['team'])
     return guarded(ctx, async () => {
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
@@ -744,6 +751,7 @@ const tokenCreateCommand: AuthCommand = {
           name,
           ...(abilities.length > 0 ? { abilities } : {}),
           ...(days !== undefined ? { expiresInDays: Number(days) } : {}),
+          ...(team !== undefined ? { team } : {}),
         })
         ctx.out.success(
           passwordMessage('token_done', {
@@ -758,7 +766,15 @@ const tokenCreateCommand: AuthCommand = {
         // The secret on its own line, so `| tail -n 1` (or copying the line) gets exactly it.
         if (ctx.out.raw) ctx.out.raw(created.plainText)
         else ctx.out.line(created.plainText)
-        if (created.teams && (await teamsEnabled(ctx.requireProject().root)))
+        if (created.team !== null)
+          ctx.out.info(
+            passwordMessage('token_team_bound', {
+              team: created.team.slug ?? created.team.name,
+              id: created.team.id,
+              email: created.email,
+            }),
+          )
+        else if (created.teams && (await teamsEnabled(ctx.requireProject().root)))
           ctx.out.info(passwordMessage('token_team_hint', { email: created.email }))
         return {
           data: {
@@ -768,6 +784,7 @@ const tokenCreateCommand: AuthCommand = {
             name: created.token.name,
             abilities: created.token.abilities,
             expiresAt: created.token.expiresAt,
+            teamId: created.token.teamId,
             plainText: created.plainText,
           },
         }
@@ -802,7 +819,7 @@ const tokenListCommand: AuthCommand = {
         if (tokens.length === 0) ctx.out.info(passwordMessage('token_none', { email }))
         for (const t of tokens)
           ctx.out.line(
-            `${t.id}  ${printable(t.name)}  [${t.abilities.join(', ')}]  last used ${when(t.lastUsedAt)}  expires ${when(t.expiresAt)}`,
+            `${t.id}  ${printable(t.name)}  [${t.abilities.join(', ')}]  team ${t.teamId ?? 'none'}  last used ${when(t.lastUsedAt)}  expires ${when(t.expiresAt)}`,
           )
         return { data: { email, tokens } }
       } finally {

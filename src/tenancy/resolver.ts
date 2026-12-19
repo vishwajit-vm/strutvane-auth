@@ -17,6 +17,7 @@
  */
 import type { Actor, TenantContext, TenantStrategy } from '@strutvane/framework/contracts'
 import { isUuid } from '../policy/schema.ts'
+import { tokenTeamOf } from '../token-abilities.ts'
 
 /** What a resolver receives. */
 export interface TenantResolveInput {
@@ -169,4 +170,15 @@ export async function resolveTenant(
     }
   }
   return { tenant: undefined, resolvedBy: undefined }
+}
+
+/**
+ * The team a personal access token request asked for (`attrs.tokenTeam`, set by the native
+ * engine; B-19). Put it after {@link sessionResolver}: a token that may act in the team already
+ * holds it as `actor.tenantId`; one that may not (unbound, bound to another team, membership gone)
+ * resolves here to a tenant it is not in, so `authenticateRequest` refuses it (403) instead of
+ * running it outside any team.
+ */
+export function tokenTeamResolver(): TenantResolver {
+  return { name: 'token', resolve: ({ actor }) => tokenTeamOf(actor) }
 }

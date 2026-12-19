@@ -99,6 +99,13 @@ export interface SystemService {
    */
   findTeamBySlug(slug: unknown): Promise<TeamRecord | undefined>
   /**
+   * A team by id (`undefined` for an unknown or malformed id).
+   *
+   * @example
+   * const acme = await auth.system.findTeam(teamId)
+   */
+  findTeam(id: unknown): Promise<TeamRecord | undefined>
+  /**
    * Add a member or replace their role (idempotent). The role must be a team role of the app.
    * The last-owner guard is atomic: demoting the only owner answers `last-admin` and changes
    * nothing. `not-found` for an unknown team or user.
@@ -174,13 +181,19 @@ export interface SystemService {
    * returned ONCE; only its keyed digest is stored. `not_found` for an unknown user or with
    * `apiTokens` off.
    *
+   * `teamId` binds the token to one team the user belongs to NOW (checked here, and again on
+   * every request): only such a token reaches team data, and only that team's. Without it the
+   * token reaches no team. A team the user is not in, an unknown id, or teams off is
+   * `validation_failed` on `team`, the same answer for each.
+   *
    * @example
    * ```ts
    * const { plainText } = await auth.system.createToken({ userId: ada.id, name: 'Nightly export' })
+   * const ci = await auth.system.createToken({ userId: ada.id, name: 'CI', teamId: acme.id })
    * ```
    */
   createToken(
-    input: TokenInput & { readonly userId: string },
+    input: TokenInput & { readonly userId: string; readonly teamId?: unknown },
   ): Promise<{ readonly plainText: string; readonly token: TokenView }>
   /**
    * A user's tokens as listed in settings (never a secret or digest). `not_found` with
@@ -199,6 +212,9 @@ export interface SystemService {
    */
   revokeToken(input: { readonly userId: string; readonly tokenId: string }): Promise<boolean>
 }
+
+/** A team id as the engine writes them (UUID). */
+const TEAM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** Every one-time purpose (a deleted user keeps none of them). */
 const ONE_TIME_PURPOSES: readonly OneTimePurpose[] = [
@@ -299,6 +315,10 @@ export function systemService(deps: AuthDeps): SystemService {
       return team
     },
 
+    async findTeam(id) {
+      return typeof id === 'string' && TEAM_ID.test(id) ? await deps.store.findTeam(id) : undefined
+    },
+
     async findTeamBySlug(value) {
       try {
         const slug = parseTeamSlug(value)
@@ -395,7 +415,20 @@ export function systemService(deps: AuthDeps): SystemService {
       const user =
         typeof input.userId === 'string' ? await deps.store.findUserById(input.userId) : undefined
       if (!user) throw new AuthError('not_found')
-      return mintToken(deps, undefined, user.id, input)
+      let teamId: string | null = null
+      if (input.teamId !== undefined) {
+        const id = typeof input.teamId === 'string' ? input.teamId.trim().toLowerCase() : ''
+        const member =
+          deps.config.features.teams && TEAM_ID.test(id)
+            ? await deps.store.findMember(id, user.id)
+            : undefined
+        if (!member || !(await deps.store.findTeam(id)))
+          throw new AuthError('validation_failed', {
+            issues: [{ field: 'team', code: 'not_member' }],
+          })
+        teamId = id
+      }
+      return mintToken(deps, undefined, user.id, input, teamId)
     },
 
     async listTokens(userId) {

@@ -171,7 +171,12 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
 })
+
+/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
+const teamIdOf = (value: unknown): string | null =>
+  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: Row): TeamRecord => ({
   id: str(r, 'id'),
@@ -516,12 +521,21 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     },
 
     async addToken(t) {
-      await run(
-        sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
-            VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-             ${t.lastUsedAt}, ${t.expiresAt})`,
-      )
+      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
+      if (t.teamId)
+        await run(
+          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}, ${id('team_id')})
+              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+               ${t.lastUsedAt}, ${t.expiresAt}, ${t.teamId})`,
+        )
+      else
+        await run(
+          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
+              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+               ${t.lastUsedAt}, ${t.expiresAt})`,
+        )
     },
     async findTokenByDigest(digest) {
       const row = await first(

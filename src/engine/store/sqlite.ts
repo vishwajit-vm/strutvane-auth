@@ -138,7 +138,12 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
 })
+
+/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
+const teamIdOf = (value: unknown): string | null =>
+  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: Row): TeamRecord => ({
   id: str(r, 'id'),
@@ -462,9 +467,7 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
 
     async addToken(t) {
-      run(
-        `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      const values = [
         t.id,
         t.userId,
         t.name,
@@ -473,7 +476,21 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         t.createdAt,
         t.lastUsedAt,
         t.expiresAt,
-      )
+      ]
+      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
+      if (t.teamId)
+        run(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at, team_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...values,
+          t.teamId,
+        )
+      else
+        run(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...values,
+        )
     },
     async findTokenByDigest(digest) {
       const row = get('SELECT * FROM personal_access_tokens WHERE token = ?', digest)

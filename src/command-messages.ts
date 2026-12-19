@@ -53,6 +53,10 @@ export type PasswordCommandMessage =
   | 'token_done'
   | 'token_once'
   | 'token_team_hint'
+  | 'token_team_bound'
+  | 'token_team_teams_off'
+  | 'token_team_not_member'
+  | 'token_team_migration'
   | 'token_none'
   | 'token_not_found'
   | 'token_revoked'
@@ -118,7 +122,15 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     token_once:
       'This is the only time the token is shown. Send it as: Authorization: Bearer <token>',
     token_team_hint:
-      'Teams are on: add X-Tenant-Id: <team id> to act in one of the teams {email} belongs to (without it the token reaches no team data).',
+      "This token reaches no team data. To call a team's API, create one bound to that team: node strut auth:token:create {email} --name <name> --team <slug>.",
+    token_team_bound:
+      'Bound to team {team} ({id}): it acts in that team only (X-Tenant-Id is optional; any other team is refused), and only while {email} is a member.',
+    token_team_teams_off:
+      '--team needs teams, and teams are off in this app (features.teams in config/auth.ts and enabled in config/tenancy.ts). Nothing was changed.',
+    token_team_not_member:
+      '{email} is not a member of a team "{team}". Add the account first (node strut tenant:member:add --tenant {team} --email {email} --role <role>), or check the slug. Nothing was changed.',
+    token_team_migration:
+      "Binding a token to a team needs auth's 0.5.3 migration. Run node strut auth:migration, then node strut migrate, and try again. Nothing was changed.",
     token_none: '{email} has no API tokens.',
     token_not_found: '{email} has no token with the id {id}. Nothing was changed.',
     token_revoked: 'Revoked token {id} of {email}. It stops working at once.',

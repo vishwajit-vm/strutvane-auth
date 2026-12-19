@@ -40,6 +40,8 @@ export interface TokenView {
   readonly createdAt: number
   readonly lastUsedAt: number | null
   readonly expiresAt: number | null
+  /** The one team the token may act in, or `null`: no team (every token made before 0.5.3). */
+  readonly teamId: string | null
 }
 
 /** A request authenticated by a bearer token. */
@@ -127,6 +129,7 @@ export const tokenView = (t: TokenRecord): TokenView => ({
   createdAt: t.createdAt,
   lastUsedAt: t.lastUsedAt,
   expiresAt: t.expiresAt,
+  teamId: t.teamId ?? null,
 })
 
 const DAY = 24 * 60 * 60 * 1000
@@ -152,7 +155,8 @@ export interface TokenInput {
  * route and the operator's `auth:token:create` make tokens, so they keep the same rules (name
  * 1-100 characters, abilities within the app's allowed patterns, expiry within
  * `tokens.maxExpiryDays`). Emits `token.created`. The plain text is returned once and never
- * stored.
+ * stored. `teamId` (already checked by the caller: a team the user is in) binds the token to that
+ * one team; the settings route never passes one, so tokens made there reach no team.
  *
  * @example
  * const { plainText } = await mintToken(deps, undefined, user.id, { name: 'CI' })
@@ -162,6 +166,7 @@ export async function mintToken(
   req: AuthRequest | undefined,
   userId: string,
   input: TokenInput,
+  teamId: string | null = null,
 ): Promise<{ readonly plainText: string; readonly token: TokenView }> {
   const { tokens } = deps.config
   if (
@@ -201,6 +206,7 @@ export async function mintToken(
     createdAt: now,
     lastUsedAt: null,
     expiresAt: now + lifetime,
+    ...(teamId !== null ? { teamId } : {}),
   }
   await deps.store.addToken(record)
   await emit(deps, req, { type: 'token.created', userId, tokenId: record.id })
