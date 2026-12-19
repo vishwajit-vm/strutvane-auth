@@ -153,6 +153,30 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.deletePasskey('u1', 'p1')).toBe(true)
   })
 
+  it('B-19: a token bound to a team keeps its team; an unbound one reads as no team', async () => {
+    const s = await make()
+    const base = {
+      userId: 'u1',
+      name: 'x',
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+    } as const
+    await s.addToken({ ...base, id: 't-free', digest: 'd-free' })
+    await s.addToken({ ...base, id: 't-null', digest: 'd-null', teamId: null })
+    await s.addToken({ ...base, id: 't-team', digest: 'd-team', teamId: UUID_1 })
+    expect((await s.findTokenByDigest('d-free'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-null'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-team'))?.teamId).toBe(UUID_1)
+    const listed = await s.listTokens('u1')
+    expect(Object.fromEntries(listed.map((t) => [t.id, t.teamId ?? null]))).toEqual({
+      't-free': null,
+      't-null': null,
+      't-team': UUID_1,
+    })
+  })
+
   it('team slugs are unique: a taken slug creates nothing and resolves false', async () => {
     const s = await make()
     const owner = (teamId: string) => ({ teamId, userId: 'u1', role: 'admin' })

@@ -744,6 +744,12 @@ const tokenCreateCommand: AuthCommand = {
     const abilities = list(ctx.flags['ability'])
     const team = str(ctx.flags['team'])
     return guarded(ctx, async () => {
+      // A bound token is only ever used through tenancy; refuse --team where the app's own rule
+      // (config/tenancy.ts + features.teams) says teams are off, before anything is written.
+      if (team !== undefined && !(await teamsEnabled(ctx.requireProject().root))) {
+        ctx.out.warn(passwordMessage('token_team_teams_off'))
+        return { exitCode: 3 }
+      }
       const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
       try {
         const created = await idp.createToken({

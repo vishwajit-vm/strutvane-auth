@@ -22,11 +22,23 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
 - **B-16 done:** `auth:token:create|list|revoke` + `IdentityAdmin.createToken|listTokens|revokeToken`
   + `auth.system.createToken|listTokens|revokeToken` (shared `mintToken`). Tests:
   `test/token-commands.test.ts`. The Ready-box mention is the installer's part.
-- **B-19 done:** a bearer token acts in one of its user's teams with `X-Tenant-Id` (membership
-  re-read per request, tenant role only, other teams 403; tokens cannot manage members).
+- **B-19 done (opt-in binding, the coordinator's decision of 2026-12-19):** a token reaches team
+  data only when created bound to one team: new nullable `personal_access_tokens.team_id`
+  (additive migration `2026_12_19_000001_add_team_id_to_personal_access_tokens_table.ts`, in
+  `AUTH_MIGRATIONS`, not in the boot column check), set by `auth:token:create --team <slug|id>`,
+  `IdentityAdmin.createToken({ team })`, `auth.system.createToken({ teamId })` (membership checked
+  at creation; `validation_failed` on `team`). The settings route keeps making unbound tokens.
+  `native.ts`: header (valid UUID) else bound team = requested; acts only if requested == bound,
+  teams on, member now, team exists; else no tenant, roles `[]`, `attrs.tokenTeam` = requested.
+  Provider resolvers: session → `tokenTeamResolver` → header (service actors only), so a refused
+  team is a 403. Unbound / pre-0.5.3 tokens: no team (403 with a team header, as before without).
+  Stores write `team_id` only for bound tokens, so an unmigrated app keeps working; `--team` on an
+  unmigrated app says to run `auth:migration` + `migrate`. Tests: `test/token-teams.test.ts`,
+  `test/teams-api.test.ts` (B-19 provider wiring), `test/token-commands.test.ts` (`--team`,
+  refused teams, unmigrated schema), store contract (3 stores + MySQL/MariaDB integration).
 - Security review (agent, 2026-12-19): 0 critical/high; 2 lows fixed (token-name control chars,
-  token in `instance`); 1 medium design point left open for the lead (private findings file):
-  tokens from before 0.5.3 gain team reach; mitigated by an upgrade note only.
+  token in `instance`); the medium (pre-0.5.3 tokens gaining team reach) is fixed by the binding
+  above: existing tokens keep their old access.
 
 - Gate 2026-12-19 on 18abbbc (agent-reported, once): `npm ci` + `npm run ci` exit 0, 70 files /
   1,207 tests, coverage 94.8 / 90.39 / 95.54 / 96.3, build OK; `npm run test:integration` (Docker,
@@ -34,7 +46,8 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
 - PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
 
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
-**Next:** coordinator gate 3x, PR review, merge; decide on per-token team binding.
+**Next:** coordinator gate 3x, PR review, merge. Possible later: a team picker for tokens in the
+settings screen (needs ui + a route field; not in 0.5.3).
 
 # fix/0.5.1-db-engines: @strutvane/auth 0.5.1 (2026-12-13)
 

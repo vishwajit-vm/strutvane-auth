@@ -450,42 +450,10 @@ describe('B-09: POST /teams takes a slug', () => {
   })
 })
 
-describe("B-19: a personal access token reaches its user's team data with X-Tenant-Id", () => {
-  test('in its own team the token acts with the membership role only; no header, no team', async () => {
-    const { send, register, createTeam, mint } = await boot()
-    const ada = await register('ada@acme.test')
-    const acme = await createTeam(ada, 'Acme')
-    const token = await mint(ada)
-    const bearer = `Bearer ${token}`
-
-    const outside = await send('GET', '/api/projects', { authorization: bearer, cookie: '' })
-    expect(outside.response).toBeUndefined()
-    expect(outside.actor?.tenantId).toBeUndefined()
-    expect(outside.tenant).toBeUndefined()
-
-    const inside = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: acme.id,
-      cookie: '',
-    })
-    expect(inside.response).toBeUndefined()
-    expect(inside.actor).toMatchObject({
-      id: expect.any(String),
-      type: 'user',
-      tenantId: acme.id,
-      roles: ['owner'],
-    })
-    expect(inside.tenant?.id).toBe(acme.id)
-    // Upper-case ids name the same team.
-    const upper = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: acme.id.toUpperCase(),
-      cookie: '',
-    })
-    expect(upper.actor?.tenantId).toBe(acme.id)
-  })
-
-  test('attack: a token never reaches a team its user is not in (now), whatever the header says', async () => {
+describe('B-19: a token from the settings route is unbound and reaches no team', () => {
+  // Team access needs a token bound to one team (`auth:token:create --team`); those are covered in
+  // test/token-teams.test.ts and test/token-commands.test.ts. Here: the provider's own wiring.
+  test('no header: its user outside any team; a header naming any team, even its own: 403', async () => {
     const { send, register, createTeam, invite, mint } = await boot()
     const ada = await register('ada@acme.test')
     const acme = await createTeam(ada, 'Acme')
@@ -494,64 +462,38 @@ describe("B-19: a personal access token reaches its user's team data with X-Tena
     const zed = await register('zed@mail.test')
     const sent = await invite(ada, acme.id, 'zed@mail.test')
     await send('POST', '/api/auth/team-invitations/accept', { body: { token: sent.token } }, zed)
-    const token = await mint(zed)
-    const bearer = `Bearer ${token}`
 
-    // Another team: refused, not ignored.
-    const foreign = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: globex.id,
-      cookie: '',
-    })
-    expect(foreign.response?.status).toBe(403)
-    expect(foreign.response?.headers.get('content-type')).toBe('application/problem+json')
-    // A team that does not exist: refused the same way (no enumeration of team ids).
-    const missing = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: '0190f2a0-0000-7000-8000-00000000000a',
-      cookie: '',
-    })
-    expect(missing.response?.status).toBe(403)
-    expect(await missing.response?.text()).toBe(
-      await (
-        await send('GET', '/api/projects', { authorization: bearer, tenant: globex.id, cookie: '' })
-      ).response?.text(),
-    )
-    // Malformed headers resolve no team at all.
-    for (const tenant of ['not-a-uuid', `${acme.id},${globex.id}`, `${globex.id} `.repeat(3)]) {
-      const odd = await send('GET', '/api/projects', { authorization: bearer, tenant, cookie: '' })
-      expect(odd.actor?.tenantId, tenant).toBeUndefined()
+    for (const [client, own] of [
+      [ada, acme.id],
+      [zed, acme.id],
+    ] as const) {
+      const bearer = `Bearer ${await mint(client)}`
+      const outside = await send('GET', '/api/projects', { authorization: bearer, cookie: '' })
+      expect(outside.response).toBeUndefined()
+      expect(outside.actor?.type).toBe('user')
+      expect(outside.actor?.tenantId).toBeUndefined()
+      expect(outside.tenant).toBeUndefined()
+      // Its own team, another team and an unknown one: the same 403, no data, no hint.
+      const answers: string[] = []
+      for (const tenant of [own, globex.id, '0190f2a0-0000-7000-8000-00000000000a']) {
+        const r = await send('GET', '/api/projects', { authorization: bearer, tenant, cookie: '' })
+        expect(r.response?.status, tenant).toBe(403)
+        expect(r.response?.headers.get('content-type')).toBe('application/problem+json')
+        answers.push(await (r.response?.text() ?? Promise.resolve('')))
+      }
+      expect(new Set(answers.map((t) => t.replace(/"traceId":"[^"]*",?/, ''))).size).toBe(1)
+      // A malformed header asks for no team: outside any team, as before.
+      const odd = await send('GET', '/api/projects', {
+        authorization: bearer,
+        tenant: 'not-a-uuid',
+        cookie: '',
+      })
+      expect(odd.response).toBeUndefined()
+      expect(odd.tenant).toBeUndefined()
     }
-    // In Acme, zed is a member: never a platform role, never `owner`.
-    const inAcme = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: acme.id,
-      cookie: '',
-    })
-    expect(inAcme.actor?.roles).toEqual(['member'])
-
-    // Removed from Acme: the very next request with the same token loses the team.
-    const zedId = inAcme.actor?.id ?? ''
-    const removed = await send('DELETE', `/api/auth/teams/${acme.id}/members/${zedId}`, {}, ada)
-    expect(removed.response?.status).toBe(204)
-    const after = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: acme.id,
-      cookie: '',
-    })
-    expect(after.response?.status).toBe(403)
-
-    // A revoked token is nobody, header or not.
-    const list = await send('GET', '/api/auth/user/api-tokens', {}, zed)
-    const [first] = (await jsonOf(list)) as { id: string }[]
-    await send('DELETE', `/api/auth/user/api-tokens/${first?.id}`, {}, zed)
-    const dead = await send('GET', '/api/projects', {
-      authorization: bearer,
-      tenant: acme.id,
-      cookie: '',
-    })
-    expect(dead.actor).toBeNull()
-    expect(dead.tenant).toBeUndefined()
+    // Listing tokens over the API shows they are bound to no team.
+    const list = await send('GET', '/api/auth/user/api-tokens', {}, ada)
+    expect(await jsonOf(list)).toEqual([expect.objectContaining({ teamId: null })])
   })
 
   test('a session still cannot pick a team by header; a token cannot manage members', async () => {

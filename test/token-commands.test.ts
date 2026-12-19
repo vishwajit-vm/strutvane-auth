@@ -119,6 +119,43 @@ async function whoIs(root: string, token: string): Promise<string | null> {
   }
 }
 
+/** The actor a bearer token (and an optional X-Tenant-Id) authenticates as in this app. */
+async function act(root: string, token: string, tenant?: string) {
+  const idp = await openIdentityAdmin({ root })
+  try {
+    const headers = new Headers({ authorization: `Bearer ${token}` })
+    if (tenant !== undefined) headers.set('x-tenant-id', tenant)
+    const actor = (await idp.engine.authenticate(new Request(`${APP}/api/invoices`, { headers })))
+      .actor
+    if (!actor) throw new Error('the token authenticated nobody')
+    return { tenantId: actor.tenantId, roles: actor.roles }
+  } finally {
+    await idp.close()
+  }
+}
+
+/** Create a team owned by OTHER (or `member` itself) and give `member` the member role there. */
+async function team(root: string, slug: string, member: string): Promise<void> {
+  const idp = await openIdentityAdmin({ root })
+  try {
+    await idp.ensureTenant({ name: slug, slug, ownerEmail: OTHER })
+    if (member !== OTHER) await idp.setMember({ tenant: slug, email: member, role: 'member' })
+  } finally {
+    await idp.close()
+  }
+}
+
+async function teamId(root: string, slug: string): Promise<string> {
+  const idp = await openIdentityAdmin({ root })
+  try {
+    const found = await idp.engine.findTenantAsSystem({ slug })
+    if (!found.ok || !found.value) throw new Error(`no team ${slug}`)
+    return found.value.tenantId
+  } finally {
+    await idp.close()
+  }
+}
+
 async function userId(root: string, email: string): Promise<string> {
   const idp = await openIdentityAdmin({ root })
   try {
@@ -245,12 +282,97 @@ describe('B-16: auth:token:create', () => {
     }
   })
 
-  test('teams on: says to send X-Tenant-Id to reach team data', async () => {
+  test('teams on, no --team: the token reaches no team, and the command says how to bind one', async () => {
     const root = await app({ teams: true })
-    const { lines } = await create(root, CI)
-    expect(lines.join('\n')).toContain('add X-Tenant-Id: <team id>')
+    await team(root, 'acme', CI)
+    const { lines, result } = await create(root, CI)
+    expect(lines.join('\n')).toContain('This token reaches no team data')
+    expect(lines.join('\n')).toContain('--team <slug>')
+    const plainText = result.data?.plainText ?? ''
+    expect((await act(root, plainText)).tenantId).toBeUndefined()
+    // Even the team its account is in: refused (the actor holds no team; the app answers 403).
+    const asked = await act(root, plainText, await teamId(root, 'acme'))
+    expect(asked.tenantId).toBeUndefined()
+    expect(asked.roles).toEqual([])
     const plain = await app()
-    expect((await create(plain, CI)).lines.join('\n')).not.toContain('X-Tenant-Id')
+    expect((await create(plain, CI)).lines.join('\n')).not.toContain('team')
+  })
+
+  test('--team binds the token to that team: it acts there only, while the account is a member', async () => {
+    const root = await app({ teams: true })
+    await team(root, 'acme', CI)
+    await team(root, 'globex', CI)
+    const acme = await teamId(root, 'acme')
+    const { lines, result } = await create(root, CI, { team: 'acme' })
+    expect(result.exitCode).toBeUndefined()
+    expect(lines.join('\n')).toContain(`Bound to team acme (${acme})`)
+    expect(result.data).toMatchObject({ teamId: acme })
+    const plainText = result.data?.plainText ?? ''
+    expect(await act(root, plainText)).toMatchObject({ tenantId: acme, roles: ['member'] })
+    expect(await act(root, plainText, acme)).toMatchObject({ tenantId: acme })
+    // Globex: its account is a member there too, but the token is bound to Acme.
+    const other = await act(root, plainText, await teamId(root, 'globex'))
+    expect(other.tenantId).toBeUndefined()
+    expect(other.roles).toEqual([])
+    // The list shows the binding.
+    const list = cli(root, { args: { email: CI } })
+    await command('auth:token:list').run(list.ctx)
+    expect(list.lines.join('\n')).toContain(`team ${acme}`)
+    // Removed from Acme: the token no longer acts there.
+    const idp = await openIdentityAdmin({ root })
+    try {
+      const user = await idp.engine.findUserAsSystem({ email: CI })
+      const native = idp.engine as unknown as {
+        auth: { system: { removeMember(i: { teamId: string; userId: string }): Promise<unknown> } }
+      }
+      await native.auth.system.removeMember({
+        teamId: acme,
+        userId: user.ok ? (user.value?.id ?? '') : '',
+      })
+    } finally {
+      await idp.close()
+    }
+    expect((await act(root, plainText)).tenantId).toBeUndefined()
+  })
+
+  test('--team is refused for a team the account is not in, an unknown team, or teams off', async () => {
+    const root = await app({ teams: true })
+    await team(root, 'acme', OTHER)
+    for (const ref of ['acme', 'nope', await teamId(root, 'acme')]) {
+      const { result, lines, raw } = await create(root, CI, { team: ref })
+      expect(result.exitCode, ref).toBe(3)
+      expect(lines.join('\n'), ref).toContain(`${CI} is not a member of a team "${ref}"`)
+      expect(raw).toEqual([])
+    }
+    const off = await app()
+    const refused = await create(off, CI, { team: 'acme' })
+    expect(refused.result.exitCode).toBe(3)
+    expect(refused.lines.join('\n')).toContain('--team needs teams, and teams are off in this app')
+  })
+
+  test('--team before the 0.5.3 migration: refused with the migration to run; unbound tokens still work', async () => {
+    const root = await app({ teams: true })
+    await team(root, 'acme', CI)
+    const db = new DatabaseSync(join(root, 'database', 'database.sqlite'))
+    try {
+      const indexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'personal_access_tokens' AND sql LIKE '%team_id%'",
+        )
+        .all() as { name: string }[]
+      for (const { name } of indexes) db.exec(`DROP INDEX "${name}"`)
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_id')
+    } finally {
+      db.close()
+    }
+    const bound = await create(root, CI, { team: 'acme' })
+    expect(bound.result.exitCode).toBe(3)
+    expect(bound.lines.join('\n')).toContain(
+      'Run node strut auth:migration, then node strut migrate',
+    )
+    const free = await create(root, CI)
+    expect(free.result.exitCode).toBeUndefined()
+    expect(await whoIs(root, free.result.data?.plainText ?? '')).toBe(await userId(root, CI))
   })
 })
 

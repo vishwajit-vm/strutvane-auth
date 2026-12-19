@@ -136,6 +136,9 @@ describe('shipped migrations', () => {
         if (create) table = create[1] ?? ''
         const column = /^\s+`(\w+)` (\w+(?:\(\d+\))?)/.exec(line)
         if (column && table) columns.set(`${table}.${column[1]}`, column[2] ?? '')
+        // Columns added to an existing table later (0.5.3 `personal_access_tokens.team_id`).
+        const added = /^ALTER TABLE `(\w+)` ADD COLUMN `(\w+)` (\w+(?:\(\d+\))?)/.exec(line)
+        if (added) columns.set(`${added[1]}.${added[2]}`, added[3] ?? '')
       }
       const indexes = [...mysql.matchAll(/CREATE (?:UNIQUE )?INDEX `\w+` ON `(\w+)` \(([^)]+)\)/g)]
       expect(indexes.length).toBeGreaterThan(15)
