@@ -9,6 +9,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { AuthConfig } from '../src/config.ts'
 import { listAuthRoutes } from '../src/engine/http/routes.ts'
+import { problemInstance } from '../src/http/problem.ts'
 import { engineConfigFrom, FEATURE_KEYS, resolveFeatures } from '../src/identity/engine-config.ts'
 import { createNativeEngine } from '../src/identity/native.ts'
 import { createAuthProvider } from '../src/provider.ts'
@@ -74,7 +75,8 @@ async function boot(auth: Record<string, unknown>, tenancy = false) {
     // Every problem names its own path as `instance` (the framework's shape, B-07): that is the
     // one byte allowed to differ, and it only echoes what the caller sent.
     const { instance, ...rest } = (await response.json()) as Record<string, unknown>
-    expect(instance).toBe(`/api/v1/auth${path}`)
+    // (A secret path segment, the invitation token, is reported as `{token}`.)
+    expect(instance).toBe(problemInstance(`/api/v1/auth${path}`))
     return {
       status: response.status,
       type: response.headers.get('content-type'),

@@ -83,8 +83,9 @@ import type { AuthMailer } from './engine/ports/mailer.ts'
 import { AUTH_ERRORS } from './errors.ts'
 import { domainEventSink } from './events.ts'
 import { registerFieldRules } from './field-rules.ts'
+import { isBearerRequest } from './http/bearer.ts'
 import { resolveClientIp, trustedProxies } from './http/client-ip.ts'
-import { createProblemRenderer, hookRequestId } from './http/problem.ts'
+import { createProblemRenderer, hookRequestId, problemInstance } from './http/problem.ts'
 import { attachRequestMeta } from './http/request-meta.ts'
 import { DATABASE_ENV_KEYS, type EnvRecord } from './identity/app-database.ts'
 import {
@@ -174,8 +175,6 @@ const TEST_PEER_ADDRESS = '127.0.0.1'
 
 const tooLarge = () => new StrutvaneError('payload_too_large', { status: 413 })
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-/** `Authorization: Bearer …` (case-insensitive scheme, RFC 6750): a personal access token request. */
-const BEARER = /^\s*bearer(\s|$)/i
 const MEMBERS = /^\/tenants\/([^/]+)\/members(?:\/([^/]+))?$/
 /** v1 tenant roles of the deprecated Better Auth adapter (its creator role is `owner`). */
 const BETTER_AUTH_TENANT_ROLES = ['owner', 'member', 'viewer'] as const
@@ -333,8 +332,7 @@ async function handleMembers(
   // Managing a team's members is for a signed-in OWNER in a browser session, never a personal
   // access token: a token reaches team DATA with `X-Tenant-Id` (B-19), but a leaked token must
   // not be able to remove members or send invitations in the owner's name.
-  if (BEARER.test(request.headers.get('authorization') ?? ''))
-    return fail(new StrutvaneError('forbidden', { status: 403 }))
+  if (isBearerRequest(request)) return fail(new StrutvaneError('forbidden', { status: 403 }))
   const auth = await deps.engine.authenticate(request)
   const actor = auth.actor
   if (!actor) return fail(new UnauthenticatedError(), auth.headers)
@@ -649,7 +647,10 @@ export function createAuthProvider(): Provider {
               headers: request.headers,
               ...(body !== undefined && body !== '' ? { body } : {}),
             })
-            engineRequests.set(inner, { instance: new URL(request.url).pathname, requestId })
+            engineRequests.set(inner, {
+              instance: problemInstance(new URL(request.url).pathname),
+              requestId,
+            })
             return engineHandler(inner, { ip: resolveClientIp(request, proxies) })
           }
         : undefined
@@ -667,8 +668,7 @@ export function createAuthProvider(): Provider {
                     // to a tenant the actor is not in, and authenticateRequest refuses it (403).
                     trust: ({ actor, request }) =>
                       (actor?.type === 'service' && actor.tenantId === undefined) ||
-                      (actor?.type === 'user' &&
-                        BEARER.test(request.headers.get('authorization') ?? '')),
+                      (actor?.type === 'user' && isBearerRequest(request)),
                   }),
                 ],
                 strategy: tenancy.strategy ?? 'shared',

@@ -346,6 +346,10 @@ describe('B-06: the mailed invitation link opens a page served by the auth API',
     const stolen = await send('POST', path, { body: {} }, mallory)
     expect(stolen.response?.status).toBeGreaterThanOrEqual(400)
     expect(stolen.response?.headers.get('content-type')).toBe('application/problem+json')
+    // The problem names the route, never the secret in its path.
+    const stolenBody = (await problemOf(stolen)) as { instance?: string }
+    expect(stolenBody.instance).toBe('/api/auth/team-invitations/{token}')
+    expect(JSON.stringify(stolenBody)).not.toContain(sent.token)
     expect(
       await (await send('GET', `/api/auth/teams/${acme.id}/invitations`, {}, ada)).response?.json(),
     ).toHaveLength(1)

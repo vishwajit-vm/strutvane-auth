@@ -132,6 +132,14 @@ export const tokenView = (t: TokenRecord): TokenView => ({
 const DAY = 24 * 60 * 60 * 1000
 const TOUCH_EVERY_MS = 60_000
 
+/**
+ * Control characters (C0, DEL, C1) and bidirectional overrides: a token name is shown in settings
+ * screens and printed by `node strut auth:token:list`, where such characters could rewrite the
+ * operator's terminal or reorder what a reader sees.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to find them.
+const UNSAFE_NAME_CHARACTER = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
+
 /** What a new token is made from (unchecked: it comes from a request body or a CLI flag). */
 export interface TokenInput {
   readonly name: unknown
@@ -159,7 +167,8 @@ export async function mintToken(
   if (
     typeof input.name !== 'string' ||
     input.name.trim().length < 1 ||
-    input.name.trim().length > 100
+    input.name.trim().length > 100 ||
+    UNSAFE_NAME_CHARACTER.test(input.name)
   )
     throw new AuthError('validation_failed', { issues: [{ field: 'name', code: 'invalid' }] })
   const abilities = parseAbilities(tokens.abilities, input.abilities)

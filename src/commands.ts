@@ -680,6 +680,15 @@ const memberAddCommand: AuthCommand = {
   },
 }
 
+/**
+ * A stored value made safe for a terminal: control characters and bidirectional overrides become
+ * `?`. Token names are checked when created, but rows written before that check (or by another
+ * client) are printed by `auth:token:list` too, and must never run as terminal escape sequences.
+ */
+const printable = (text: string): string =>
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to replace them.
+  text.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '?')
+
 /** Epoch milliseconds as a UTC date and time, or `never`. */
 const when = (at: number | null): string =>
   at === null ? 'never' : new Date(at).toISOString().replace('T', ' ').slice(0, 16)
@@ -793,7 +802,7 @@ const tokenListCommand: AuthCommand = {
         if (tokens.length === 0) ctx.out.info(passwordMessage('token_none', { email }))
         for (const t of tokens)
           ctx.out.line(
-            `${t.id}  ${t.name}  [${t.abilities.join(', ')}]  last used ${when(t.lastUsedAt)}  expires ${when(t.expiresAt)}`,
+            `${t.id}  ${printable(t.name)}  [${t.abilities.join(', ')}]  last used ${when(t.lastUsedAt)}  expires ${when(t.expiresAt)}`,
           )
         return { data: { email, tokens } }
       } finally {

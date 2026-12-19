@@ -51,6 +51,22 @@ export function hookRequestId(payload: unknown): string | undefined {
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
+/** A secret carried in a path segment: `/team-invitations/<token>` (the mailed link). */
+const SECRET_SEGMENT = /(\/team-invitations\/)(?!accept(?:$|\/))[^/]+/
+
+/**
+ * The path to report as a problem's `instance`, with any secret path segment replaced by
+ * `{token}`: an invitation token is a path segment of the mailed link, and a problem body is read
+ * by clients, logged and shown in support tools, so it must never echo the secret back.
+ *
+ * @example
+ * problemInstance('/api/auth/team-invitations/abc123') // '/api/auth/team-invitations/{token}'
+ * problemInstance('/api/auth/team-invitations/accept') // unchanged
+ */
+export function problemInstance(path: string): string {
+  return path.replace(SECRET_SEGMENT, '$1{token}')
+}
+
 const isAuthError = (error: StrutvaneError | AuthError): error is AuthError =>
   error instanceof AuthError
 
@@ -78,7 +94,7 @@ export function createProblemRenderer(options: {
     let instance = context.instance
     if (instance === undefined)
       try {
-        instance = new URL(context.request.url).pathname
+        instance = problemInstance(new URL(context.request.url).pathname)
       } catch {
         instance = undefined
       }

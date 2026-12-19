@@ -9,6 +9,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { openIdentityAdmin } from '../src/admin.ts'
 import commands, { type AuthCommandContext } from '../src/commands.ts'
@@ -303,6 +304,27 @@ describe('B-16: auth:token:list and auth:token:revoke', () => {
       data?: { tokens: unknown[] }
     }
     expect(listed.data?.tokens).toEqual([])
+  })
+
+  test('attack: a stored name with terminal escapes is printed inert', async () => {
+    const root = await app()
+    const { result } = await create(root, CI)
+    // A row written before names were checked (or by another client).
+    const db = new DatabaseSync(join(root, 'database', 'database.sqlite'))
+    try {
+      db.prepare('UPDATE personal_access_tokens SET name = ? WHERE id = ?').run(
+        '\u001b]52;c;aGk=\u0007\u001b[2Kfake\u202e',
+        result.data?.id ?? '',
+      )
+    } finally {
+      db.close()
+    }
+    const list = cli(root, { args: { email: CI } })
+    await command('auth:token:list').run(list.ctx)
+    const text = list.lines.join('\n')
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting they are gone.
+    expect(text).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/)
+    expect(text).toContain('?]52;c;aGk=??[2Kfake?')
   })
 
   test('usage errors exit 2 before the database is opened', async () => {

@@ -43,6 +43,7 @@ import type { AuthMail, AuthMailer } from '../engine/ports/mailer.ts'
 import type { AuthStore } from '../engine/ports/store.ts'
 import { memoryAuthStore, memoryCounterStore } from '../engine/store/memory.ts'
 import { isUserId } from '../engine/tokens/formats.ts'
+import { BEARER_SCHEME } from '../http/bearer.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
 import { TOKEN_ABILITIES_ATTR } from '../token-abilities.ts'
@@ -152,8 +153,6 @@ export interface MemberInvitation {
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OWNER_ROLE = TEAM_OWNER_ROLE
-/** `Authorization: Bearer …` (the scheme is case-insensitive, RFC 6750). */
-const BEARER = /^\s*bearer(\s|$)/i
 /** The header a token request names its team with (the tenancy header resolver's default). */
 const TENANT_HEADER = 'x-tenant-id'
 
@@ -480,7 +479,7 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       // never touches cookies, so a junk or revoked token next to a stolen cookie gets nobody
       // (the framework's own session lookup follows the same rule).
       const authorization = request.headers.get('authorization')
-      if (authorization !== null && BEARER.test(authorization)) {
+      if (authorization !== null && BEARER_SCHEME.test(authorization)) {
         try {
           return { actor: await tokenActor(authorization, request), headers: new Headers() }
         } catch (error) {

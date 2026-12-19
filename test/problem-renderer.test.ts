@@ -11,7 +11,7 @@ import {
 import { describe, expect, test } from 'vitest'
 import { AuthError } from '../src/engine/errors.ts'
 import { AUTH_ERRORS } from '../src/errors.ts'
-import { createProblemRenderer, hookRequestId } from '../src/http/problem.ts'
+import { createProblemRenderer, hookRequestId, problemInstance } from '../src/http/problem.ts'
 import { authenticateRequest } from '../src/middleware/core.ts'
 
 const request = (path = '/api/auth/teams', headers: Record<string, string> = {}) =>
@@ -99,6 +99,31 @@ describe('createProblemRenderer', () => {
     )
     expect(response.status).toBe(403)
     expect(await response.json()).toMatchObject({ code: 'forbidden', instance: '/api/projects' })
+  })
+})
+
+describe('problemInstance', () => {
+  test.each([
+    ['/api/auth/team-invitations/abc.DEF-123', '/api/auth/team-invitations/{token}'],
+    ['/api/v1/auth/team-invitations/x/y', '/api/v1/auth/team-invitations/{token}/y'],
+    ['/api/auth/team-invitations/accept', '/api/auth/team-invitations/accept'],
+    ['/api/auth/team-invitations/acceptable', '/api/auth/team-invitations/{token}'],
+    ['/api/auth/teams/1/invitations/2', '/api/auth/teams/1/invitations/2'],
+    ['/api/projects', '/api/projects'],
+  ])('%s → %s', (path, expected) => {
+    expect(problemInstance(path)).toBe(expected)
+  })
+
+  test('the renderer never echoes an invitation token from the request path', async () => {
+    const response = createProblemRenderer({ registry: registry() })(
+      new AuthError('invalid_token'),
+      {
+        request: request('/api/auth/team-invitations/secret-token-value'),
+      },
+    )
+    const text = await response.text()
+    expect(text).not.toContain('secret-token-value')
+    expect(JSON.parse(text)).toMatchObject({ instance: '/api/auth/team-invitations/{token}' })
   })
 })
 
