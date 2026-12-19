@@ -329,7 +329,9 @@ describe.each(STORES)('teams (%s store)', (store) => {
       () => h.auth.teams.create(ada.req, { name: 'Other', slug: 'acme-hq' }),
       'validation_failed',
     )
-    expect(err.issues).toEqual([expect.objectContaining({ field: 'slug', code: 'taken' })])
+    expect((err as unknown as { issues: unknown }).issues).toEqual([
+      expect.objectContaining({ field: 'slug', code: 'taken' }),
+    ])
   })
 
   it('B-06: the invitation mail links to links.invitationPath on the app', async () => {
