@@ -40,9 +40,13 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
   token in `instance`); the medium (pre-0.5.3 tokens gaining team reach) is fixed by the binding
   above: existing tokens keep their old access.
 
-- Gate 2026-12-19 on 18abbbc (agent-reported, once): `npm ci` + `npm run ci` exit 0, 70 files /
-  1,207 tests, coverage 94.8 / 90.39 / 95.54 / 96.3, build OK; `npm run test:integration` (Docker,
-  real PostgreSQL/MySQL/MariaDB) 8 files / 114 tests, containers removed.
+- Gate 2026-12-20 on 1436fc4 (agent-reported): lint + typecheck clean; `vitest run --coverage`
+  71 files / 1,218 tests, coverage 94.82 / 90.46 / 95.57 / 96.31; `tsdown` build OK;
+  `npm run test:integration` (Docker) 8 files / 116 tests, no containers left. Two full
+  `npm run ci` runs each stopped on one 30 s load timeout in a file this change does not touch
+  or that passed alone (`team-commands` B-08 on 9b1c4c5, then made lighter in 1436fc4;
+  `engine/storage-failures` on 1436fc4, 9/9 alone), so the coverage numbers above come from
+  `vitest run --coverage --testTimeout=120000`. The coordinator's 3x gate is the real check.
 - PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
 
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
