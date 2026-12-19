@@ -232,6 +232,116 @@ describe.each(STORES)('teams (%s store)', (store) => {
     )
   })
 
+  it("B-05 attack: an owner lists and revokes only their own team's pending invitations", async () => {
+    const h = harness({ store, config })
+    await h.user('ada@acme.test')
+    await h.user('bob@globex.test')
+    await h.user('vic@acme.test')
+    const ada = await h.signedIn('ada@acme.test')
+    const bob = await h.signedIn('bob@globex.test')
+    const acme = await h.auth.teams.create(ada.req, { name: 'Acme' })
+    const globex = await h.auth.teams.create(bob.req, { name: 'Globex' })
+    const theirs = await h.auth.teams.invite(bob.req, {
+      teamId: globex.id,
+      email: 'eve@mail.test',
+      role: 'member',
+    })
+    const ours = await h.auth.teams.invite(ada.req, {
+      teamId: acme.id,
+      email: 'zed@mail.test',
+      role: 'member',
+    })
+    // Listing: never a token, never another team's rows.
+    const listed = await h.auth.teams.invitations(ada.req, { teamId: acme.id })
+    expect(listed).toEqual([
+      { id: ours.id, email: 'zed@mail.test', role: 'member', expiresAt: expect.any(Number) },
+    ])
+    expect(JSON.stringify(listed)).not.toContain(
+      await h.mailedToken('team-invitation', 'zed@mail.test'),
+    )
+    // Another team's invitation id under our own path is unknown, and stays pending.
+    await rejectsWith(
+      () => h.auth.teams.revokeInvitation(ada.req, { teamId: acme.id, invitationId: theirs.id }),
+      'not_found',
+    )
+    expect(await h.auth.teams.invitations(bob.req, { teamId: globex.id })).toHaveLength(1)
+    // Another team's path: not a member, so not_found (no hint that the team exists).
+    await rejectsWith(() => h.auth.teams.invitations(ada.req, { teamId: globex.id }), 'not_found')
+    await rejectsWith(
+      () => h.auth.teams.revokeInvitation(ada.req, { teamId: globex.id, invitationId: theirs.id }),
+      'not_found',
+    )
+    // A plain member of the team may not list or revoke (owners only).
+    const vic = await h.signedIn('vic@acme.test')
+    await h.auth.teams.accept(vic.req, { token: await invite(h, ada, acme.id, 'vic@acme.test') })
+    await rejectsWith(() => h.auth.teams.invitations(vic.req, { teamId: acme.id }), 'forbidden')
+    await rejectsWith(
+      () => h.auth.teams.revokeInvitation(vic.req, { teamId: acme.id, invitationId: ours.id }),
+      'forbidden',
+    )
+    // Malformed ids are not_found, never a crash.
+    for (const invitationId of [undefined, 42, '', 'x'.repeat(5000)])
+      await rejectsWith(
+        () => h.auth.teams.revokeInvitation(ada.req, { teamId: acme.id, invitationId }),
+        'not_found',
+      )
+  })
+
+  it('B-05: a revoke is single use, audited, and the link dies; expired invitations are not listed', async () => {
+    const h = harness({ store, config })
+    await h.user('ada@acme.test')
+    const ada = await h.signedIn('ada@acme.test')
+    const acme = await h.auth.teams.create(ada.req, { name: 'Acme' })
+    const inv = await h.auth.teams.invite(ada.req, {
+      teamId: acme.id,
+      email: 'zed@mail.test',
+      role: 'member',
+    })
+    const token = await h.mailedToken('team-invitation', 'zed@mail.test')
+    const results = await Promise.allSettled([
+      h.auth.teams.revokeInvitation(ada.req, { teamId: acme.id, invitationId: inv.id }),
+      h.auth.teams.revokeInvitation(ada.req, { teamId: acme.id, invitationId: inv.id }),
+    ])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect(h.eventsOf('team.invitation.revoked')).toEqual([
+      expect.objectContaining({ teamId: acme.id, invitationId: inv.id }),
+    ])
+    await h.user('zed@mail.test')
+    await rejectsWith(
+      async () => h.auth.teams.accept((await h.signedIn('zed@mail.test')).req, { token }),
+      'invalid_token',
+    )
+    // Expired: no longer listed (its link no longer works either).
+    await h.auth.teams.invite(ada.req, { teamId: acme.id, email: 'old@mail.test', role: 'member' })
+    expect(await h.auth.teams.invitations(ada.req, { teamId: acme.id })).toHaveLength(1)
+    h.clock.advance(8 * 24 * 60 * 60 * 1000)
+    const again = await h.signedIn('ada@acme.test')
+    expect(await h.auth.teams.invitations(again.req, { teamId: acme.id })).toEqual([])
+  })
+
+  it('B-09: a new team takes the slug it is given; a taken slug is refused', async () => {
+    const h = harness({ store, config })
+    await h.user('ada@acme.test')
+    const ada = await h.signedIn('ada@acme.test')
+    const team = await h.auth.teams.create(ada.req, { name: 'Acme', slug: 'acme-hq' })
+    expect(team.slug).toBe('acme-hq')
+    const err = await rejectsWith(
+      () => h.auth.teams.create(ada.req, { name: 'Other', slug: 'acme-hq' }),
+      'validation_failed',
+    )
+    expect(err.issues).toEqual([expect.objectContaining({ field: 'slug', code: 'taken' })])
+  })
+
+  it('B-06: the invitation mail links to links.invitationPath on the app', async () => {
+    const h = harness({ store, config: { ...config, links: { invitationPath: '/join/' } } })
+    await h.user('ada@acme.test')
+    const ada = await h.signedIn('ada@acme.test')
+    const acme = await h.auth.teams.create(ada.req, { name: 'Acme' })
+    await h.auth.teams.invite(ada.req, { teamId: acme.id, email: 'zed@mail.test', role: 'member' })
+    const mail = await h.mail('team-invitation', 'zed@mail.test')
+    expect(mail.kind === 'team-invitation' && mail.url).toMatch(/^http:\/\/[^/]+\/join\/[^/]+$/)
+  })
+
   it('teams off: current() is null and every team route is not_found', async () => {
     const h = harness({ store })
     await h.user()
