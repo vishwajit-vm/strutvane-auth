@@ -46,7 +46,7 @@ import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
-import { tenancyOn, tenancySettings } from './tenancy-settings.ts'
+import { tenancyEnabledInSource, tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
 /** The parts of the CLI's command context these commands use. */
 export interface AuthCommandContext {
@@ -559,28 +559,20 @@ function projectFolder(from: string = process.cwd()): string | undefined {
 
 /**
  * Is tenancy on in the project `node strut` runs in, read SYNCHRONOUSLY from the plain-data
- * `config/tenancy.ts` (`export default { "enabled": true, … }`, the file the installer writes and
- * `node strut migrate` reads directly)? Used only to decide whether `node strut list` shows the
- * team commands (B-08): the CLI reads a command's `hidden` flag synchronously, before any app
- * config is loaded. Anything it cannot read as plain data counts as off (the commands stay
+ * `config/tenancy.ts` (the file the installer writes and `node strut migrate` reads)? Used only to
+ * decide whether `node strut list` shows the team commands (B-08): the CLI reads a command's
+ * `hidden` flag synchronously, before any app config is loaded. The file is read as text, never
+ * run ({@link tenancyEnabledInSource}); anything it cannot read counts as off (the commands stay
  * hidden, and still run and check teams properly when called by name).
  *
  * @example
- * tenancyListed('/srv/acme') // true when config/tenancy.ts says "enabled": true
+ * tenancyListed('/srv/acme') // true when config/tenancy.ts says enabled: true
  */
 export function tenancyListed(root: string | undefined = projectFolder()): boolean {
   if (root === undefined) return false
   const file = join(root, 'config', 'tenancy.ts')
-  if (!existsSync(file)) return false
   try {
-    const source = readFileSync(file, 'utf8')
-      .split(/\r?\n/)
-      .filter((line) => !line.trimStart().startsWith('//'))
-      .join('\n')
-    const at = source.indexOf('export default')
-    if (at < 0) return false
-    const value: unknown = JSON.parse(source.slice(at + 'export default'.length).trim())
-    return tenancyOn(value)
+    return existsSync(file) && tenancyEnabledInSource(readFileSync(file, 'utf8'))
   } catch {
     return false
   }
