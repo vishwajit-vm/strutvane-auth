@@ -28,18 +28,34 @@ export function seqOf(value: unknown): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null
 }
 
+/** The two columns auth 0.5.3 added to `personal_access_tokens`, as a whole word. */
+const TOKEN_TEAM_COLUMN = /(?:^|[^a-z0-9_])(?:team_id|team_member_seq)(?:$|[^a-z0-9_])/i
+
+/** node:sqlite's two "missing column" messages, naming one of the 0.5.3 columns. */
+const SQLITE_MISSING_COLUMN =
+  /^(?:no such column: |table personal_access_tokens has no column named )(?:team_id|team_member_seq)$/
+
 /**
  * Is this the database saying the 0.5.3 token columns do not exist (an app that has not run
- * `node strut auth:migration` + `node strut migrate` yet)? SQLite "no such column" / "has no
- * column named", PostgreSQL 42703 "does not exist", MySQL/MariaDB 1054 "Unknown column".
+ * `node strut auth:migration` + `node strut migrate` yet)? Decided by the driver's error code, not
+ * by free text: PostgreSQL SQLSTATE `42703` (undefined column), MySQL/MariaDB errno `1054`
+ * (`ER_BAD_FIELD_ERROR`), node:sqlite `ERR_SQLITE_ERROR` with SQLite's exact "no such column" /
+ * "has no column named" message; and in every case only when the column named is one of the two
+ * 0.5.3 columns. The error and its `cause` chain are checked (drivers and the ORM wrap errors).
+ *
+ * @example
+ * isMissingTokenTeamColumn(Object.assign(new Error('column "team_id" does not exist'), { code: '42703' })) // true
  */
 export function isMissingTokenTeamColumn(error: unknown): boolean {
-  const text =
-    error instanceof Error
-      ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`
-      : String(error)
-  return (
-    /team_id|team_member_seq/i.test(text) &&
-    /no such column|no column|does not exist|unknown column/i.test(text)
-  )
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    const { code, errno } = current as { readonly code?: unknown; readonly errno?: unknown }
+    const message = current.message
+    if (code === '42703' && TOKEN_TEAM_COLUMN.test(message)) return true
+    if ((errno === 1054 || code === 'ER_BAD_FIELD_ERROR') && TOKEN_TEAM_COLUMN.test(message))
+      return true
+    if (code === 'ERR_SQLITE_ERROR' && SQLITE_MISSING_COLUMN.test(message)) return true
+    current = (current as { readonly cause?: unknown }).cause
+  }
+  return false
 }
