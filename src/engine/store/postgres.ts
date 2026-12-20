@@ -15,14 +15,20 @@
  * - single use (`consumeOneTime`, `consumeRecoveryCode`, `consumeInvitation`) is one
  *   `DELETE … RETURNING`: of two concurrent callers, exactly one gets the row;
  * - the TOTP replay guard and the passkey counter are conditional `UPDATE … RETURNING`s;
- * - the last-admin guard runs in a transaction that first locks the team row (`FOR UPDATE`), so
- *   role changes on one team are serialised and each check sees the committed result of the
- *   previous change (READ COMMITTED takes a new snapshot per statement);
+ * - the last-admin guard runs in a transaction that first locks the team row, then locks the
+ *   team's member rows and decides from them (`FOR UPDATE`), so role changes on one team are
+ *   serialised and each decision sees the latest commit at every isolation level;
+ * - the "keep a way to sign in" guard (auth#35) does the same with the user's `users` row and
+ *   their passkey rows;
+ * - under REPEATABLE READ or SERIALIZABLE (if the database is set to them), a guard that would act
+ *   on a stale row is aborted by PostgreSQL (40001) and retried a few times (`retry.ts`), then
+ *   fails closed with the error;
  * - multi-statement writes (team + first member, replacing roles or recovery codes) are
  *   transactions.
  *
  * Every value is bound (`$1`), never interpolated. Column names in `UPDATE … SET` come from fixed
- * maps, never from input. Unknown enum values in a row fail closed (they throw).
+ * maps, never from input. Unknown enum values in a row fail closed (they throw), except a
+ * session's `method`, which reads as `'unknown'` with one warning (auth#36, see `ports/store.ts`).
  *
  * The tables come from migrations the app runs, never from this store (decision #2): the app's
  * own `users` table (see `users-table.ts` for how its integer ids and timestamps are mapped) plus
@@ -34,19 +40,29 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
   MemberRecord,
   OneTimeRecord,
   PasskeyRecord,
+  PasskeyRemoval,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { retryOnConflict } from './retry.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 /** A row as a driver returns it. */
@@ -227,7 +243,6 @@ function record(row: PostgresRow, key: string): Readonly<Record<string, string>>
 }
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
-const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
 const ONE_TIME_PURPOSES: readonly OneTimeRecord['purpose'][] = [
   'password-reset',
   'email-link',
@@ -259,12 +274,13 @@ const toUser = (r: PostgresRow): UserRecord => ({
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
 })
 
-const toSession = (r: PostgresRow): SessionRecord => ({
+const toSession = (r: PostgresRow, methodOf: SessionMethodReader): SessionRecord => ({
   digest: str(r, 'id'),
   userId: str(r, 'user_id'),
   // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
   state: oneOf(r, 'state', SESSION_STATES),
-  method: oneOf(r, 'method', SESSION_METHODS),
+  // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
+  ...sessionMethodFields(methodOf, r['method']),
   createdAt: num(r, 'created_at'),
   lastSeenAt: num(r, 'last_activity'),
   expiresAt: num(r, 'expires_at'),
@@ -387,6 +403,15 @@ function setClause(
   return { sql: parts.join(', '), values }
 }
 
+/** Options for {@link postgresAuthStore}. */
+export interface PostgresAuthStoreOptions {
+  /**
+   * Where the store reports rows it reads in a safe way instead of throwing (a session `method`
+   * this version does not know, auth#36). The app provider passes the framework's logger.
+   */
+  readonly logger?: AuthLogger
+}
+
 /**
  * An {@link AuthStore} on PostgreSQL. The tables come from the app's migrations (`migrate`): the
  * app's `users` table plus auth's shipped migrations. This store never creates or alters a table.
@@ -394,10 +419,15 @@ function setClause(
  * @example
  * ```ts
  * import pg from 'pg'
- * const store = postgresAuthStore(pgPoolClient(new pg.Pool({ connectionString: process.env.DB_URL })))
+ * const store = postgresAuthStore(pgPoolClient(new pg.Pool({ connectionString: process.env.DB_URL })), { logger })
  * ```
  */
-export function postgresAuthStore(db: PostgresClient): AuthStore {
+export function postgresAuthStore(
+  db: PostgresClient,
+  options: PostgresAuthStoreOptions = {},
+): AuthStore {
+  const methodOf = sessionMethodReader('postgres', options.logger)
+  const toSessionRow = (r: PostgresRow): SessionRecord => toSession(r, methodOf)
   const one = async (sql: string, values: readonly unknown[]): Promise<PostgresRow | undefined> =>
     (await db.query(sql, values)).rows[0]
   const all = async (sql: string, values: readonly unknown[]): Promise<readonly PostgresRow[]> =>
@@ -418,26 +448,38 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
     role: string | null,
     withTokens: boolean,
   ): Promise<'ok' | 'not-found' | 'last-admin'> =>
-    db.transaction(async (tx) => {
-      // Serialise role changes per team: a second change waits here until the first commits,
-      // and its next statement (a new snapshot) sees that commit. Without the lock, two admins
-      // demoting each other would each still see the other as admin (CONSISTENCY #117).
-      const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
-      if (team.rows.length === 0) return 'not-found'
-      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-        WHERE o.team_id = $1 AND o.user_id <> $2 AND o.role = '${TEAM_OWNER_ROLE}'))`
-      const changed =
-        role === null
-          ? await tx.query(
-              `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND ${keepsAdmin} RETURNING 1`,
-              [teamId, userId],
-            )
-          : await tx.query(
-              `UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2
-               AND ($3 = '${TEAM_OWNER_ROLE}' OR ${keepsAdmin}) RETURNING 1`,
-              [teamId, userId, role],
-            )
-      if (changed.rows.length === 1) {
+    retryOnConflict(() =>
+      db.transaction(async (tx): Promise<'ok' | 'not-found' | 'last-admin'> => {
+        // Serialise role changes per team: a second change waits here until the first commits.
+        const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
+        if (team.rows.length === 0) return 'not-found'
+        // Decide from the member rows LOCKED here, never from a plain read: a locking read sees
+        // the latest commit at every isolation level, while a plain read (or an EXISTS inside the
+        // write) under REPEATABLE READ sees this transaction's older snapshot, where two owners
+        // demoting each other would each still see the other (CONSISTENCY #117). Under those
+        // levels PostgreSQL aborts a stale lock with 40001 instead, and the whole transaction is
+        // retried (retryOnConflict).
+        const members = (
+          await tx.query('SELECT user_id, role FROM team_members WHERE team_id = $1 FOR UPDATE', [
+            teamId,
+          ])
+        ).rows.map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+        const member = members.find((m) => m.userId === userId)
+        if (member === undefined) return 'not-found'
+        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+          return 'last-admin'
+        if (role === null)
+          await tx.query('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [
+            teamId,
+            userId,
+          ])
+        else
+          await tx.query('UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2', [
+            teamId,
+            userId,
+            role,
+          ])
         if (withTokens) {
           await tx.query('SAVEPOINT auth_team_tokens')
           try {
@@ -452,13 +494,8 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
           }
         }
         return 'ok'
-      }
-      const exists = await tx.query(
-        'SELECT 1 FROM team_members WHERE team_id = $1 AND user_id = $2',
-        [teamId, userId],
-      )
-      return exists.rows.length === 1 ? 'last-admin' : 'not-found'
-    })
+      }),
+    )
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -539,7 +576,7 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
           s.digest,
           s.userId,
           s.state,
-          s.method,
+          methodToStore(s),
           s.createdAt,
           s.lastSeenAt,
           s.expiresAt,
@@ -554,7 +591,7 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
     },
     async findSession(digest) {
       const row = await one('SELECT * FROM auth_sessions WHERE id = $1', [digest])
-      return row ? toSession(row) : undefined
+      return row ? toSessionRow(row) : undefined
     },
     async updateSession(digest, patch) {
       const set = setClause(patch, SESSION_COLUMNS)
@@ -576,7 +613,9 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
           ])
     },
     async listUserSessions(userId) {
-      return (await all('SELECT * FROM auth_sessions WHERE user_id = $1', [userId])).map(toSession)
+      return (await all('SELECT * FROM auth_sessions WHERE user_id = $1', [userId])).map(
+        toSessionRow,
+      )
     },
 
     async putOneTime(r) {
@@ -690,6 +729,35 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
           id,
           userId,
         ])) === 1
+      )
+    },
+    async deletePasskeyKeepingSignIn(userId, id, counted, options = {}) {
+      const key = userKey(userId)
+      if (key === undefined) return 'not-found'
+      return retryOnConflict(() =>
+        db.transaction(async (tx): Promise<PasskeyRemoval> => {
+          // Serialise every change to this user's ways in on their users row, then decide from
+          // the user's passkey rows LOCKED here (a locking read sees the latest commit at every
+          // isolation level; a plain read under REPEATABLE READ would see an older snapshot, and
+          // two removals of the last two passkeys could both pass). A stale lock under REPEATABLE
+          // READ or SERIALIZABLE aborts with 40001 and the transaction is retried (auth#35).
+          const user = (
+            await tx.query('SELECT password FROM users WHERE id = $1 FOR UPDATE', [key])
+          ).rows[0]
+          if (user === undefined) return 'not-found'
+          const keys = (
+            await tx.query('SELECT id FROM passkeys WHERE user_id = $1 FOR UPDATE', [userId])
+          ).rows.map((r) => str(r, 'id'))
+          if (!keys.includes(id)) return 'not-found'
+          const otherWayIn: Record<SignInCredential, () => boolean> = {
+            password: () => strOrNull(user, 'password') !== null,
+            passkey: () => keys.some((k) => k !== id),
+          }
+          const last = !counted.some((kind) => otherWayIn[kind]())
+          if (last && options.allowLast !== true) return 'last-sign-in-method'
+          await tx.query('DELETE FROM passkeys WHERE id = $1 AND user_id = $2', [id, userId])
+          return last ? 'ok-last' : 'ok'
+        }),
       )
     },
 

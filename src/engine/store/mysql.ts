@@ -21,6 +21,9 @@
  * - the TOTP step and the passkey counter: a conditional `UPDATE` (one statement);
  * - "another owner remains": a transaction that locks every member row of the team first, so two
  *   owners demoting each other at once are serialised (CONSISTENCY #117);
+ * - "another way to sign in remains" (auth#35): a transaction that locks the user's `users` row
+ *   and their passkey rows (locking reads, which always see the latest commit), so two removals
+ *   of one user's passkeys are serialised;
  * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
  *
  * **Exact comparisons.** A MySQL or MariaDB text column usually has a case- and accent-insensitive
@@ -39,19 +42,28 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
   MemberRecord,
   OneTimeRecord,
   PasskeyRecord,
+  PasskeyRemoval,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 /** The part of the framework's `Connection` the store uses (the app's, or one auth opened). */
@@ -108,7 +120,6 @@ function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): 
 }
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
-const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
 
 const toUser = (r: Row): UserRecord => ({
   id: userIdFrom(r['id'], 'id'),
@@ -124,12 +135,13 @@ const toUser = (r: Row): UserRecord => ({
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
 })
 
-const toSession = (r: Row): SessionRecord => ({
+const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => ({
   digest: str(r, 'id'),
   userId: str(r, 'user_id'),
   // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
   state: oneOf(r, 'state', SESSION_STATES),
-  method: oneOf(r, 'method', SESSION_METHODS),
+  // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
+  ...sessionMethodFields(methodOf, r['method']),
   createdAt: num(r, 'created_at'),
   lastSeenAt: num(r, 'last_activity'),
   expiresAt: num(r, 'expires_at'),
@@ -281,16 +293,30 @@ function isDuplicate(db: MysqlConnectionLike, error: unknown): boolean {
   return false
 }
 
+/** Options for {@link mysqlAuthStore}. */
+export interface MysqlAuthStoreOptions {
+  /**
+   * Where the store reports rows it reads in a safe way instead of throwing (a session `method`
+   * this version does not know, auth#36). The app provider passes the framework's logger.
+   */
+  readonly logger?: AuthLogger
+}
+
 /**
  * An {@link AuthStore} on a MySQL or MariaDB `Connection` of the framework. The tables must
  * exist: the app's migrations create them (`node strut migrate`).
  *
  * @example
  * ```ts
- * const store = mysqlAuthStore(app.make(DatabaseConnectionToken))
+ * const store = mysqlAuthStore(app.make(DatabaseConnectionToken), { logger })
  * ```
  */
-export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
+export function mysqlAuthStore(
+  db: MysqlConnectionLike,
+  options: MysqlAuthStoreOptions = {},
+): AuthStore {
+  const methodOf = sessionMethodReader('mysql', options.logger)
+  const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   const rows = async (fragment: SqlFragment): Promise<readonly Row[]> =>
     (await db.run(fragment)).rows
   const first = async (fragment: SqlFragment): Promise<Row | undefined> => (await rows(fragment))[0]
@@ -428,7 +454,7 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
         sql`INSERT INTO ${id('auth_sessions')} (${id('id')}, ${id('user_id')}, ${id('state')}, ${id('method')},
              ${id('created_at')}, ${id('last_activity')}, ${id('expires_at')}, ${id('idle_ms')}, ${id('remember')},
              ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')})
-            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${s.method}, ${s.createdAt}, ${s.lastSeenAt},
+            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${methodToStore(s)}, ${s.createdAt}, ${s.lastSeenAt},
              ${s.expiresAt}, ${s.idleMs}, ${s.remember ? 1 : 0}, ${s.passwordConfirmedAt},
              ${s.impersonatorId}, ${s.ip}, ${s.userAgent})`,
       )
@@ -437,7 +463,7 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
       const row = await first(
         sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('id', digest)}`,
       )
-      return row ? toSession(row) : undefined
+      return row ? toSessionRow(row) : undefined
     },
     async updateSession(digest, patch) {
       const set = setClause(patch, SESSION_COLUMNS)
@@ -460,7 +486,7 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
         await rows(
           sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('user_id', userId)} ORDER BY ${id('seq')}`,
         )
-      ).map(toSession)
+      ).map(toSessionRow)
     },
 
     async putOneTime(r) {
@@ -558,6 +584,35 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
           sql`DELETE FROM ${id('passkeys')} WHERE ${all(exact('id', passkeyId), exact('user_id', userId))}`,
         )) === 1
       )
+    },
+    async deletePasskeyKeepingSignIn(userId, passkeyId, counted, options = {}) {
+      const key = userKey(userId)
+      if (key === undefined) return 'not-found'
+      return db.transaction(async (): Promise<PasskeyRemoval> => {
+        // Lock the user's row, then all their passkey rows: a concurrent removal waits here, and
+        // these LOCKING reads see its commit (a plain read could use an older snapshot under
+        // REPEATABLE READ). Two removals of the last two passkeys cannot both pass (auth#35).
+        const user = await first(
+          sql`SELECT ${id('password')} FROM ${id('users')} WHERE ${id('id')} = ${key} FOR UPDATE`,
+        )
+        if (user === undefined) return 'not-found'
+        const keys = (
+          await rows(
+            sql`SELECT ${id('id')} FROM ${id('passkeys')} WHERE ${exact('user_id', userId)} FOR UPDATE`,
+          )
+        ).map((r) => str(r, 'id'))
+        if (!keys.includes(passkeyId)) return 'not-found'
+        const otherWayIn: Record<SignInCredential, () => boolean> = {
+          password: () => strOrNull(user, 'password') !== null,
+          passkey: () => keys.some((k) => k !== passkeyId),
+        }
+        const last = !counted.some((kind) => otherWayIn[kind]())
+        if (last && options.allowLast !== true) return 'last-sign-in-method'
+        await run(
+          sql`DELETE FROM ${id('passkeys')} WHERE ${all(exact('id', passkeyId), exact('user_id', userId))}`,
+        )
+        return last ? 'ok-last' : 'ok'
+      })
     },
 
     async addToken(t) {

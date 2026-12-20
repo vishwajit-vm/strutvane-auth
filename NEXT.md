@@ -1,82 +1,93 @@
-# feat/resource-catalog: @strutvane/auth 0.5.4 (2026-12-20)
+# fix/0.5.5-sign-in-methods: @strutvane/auth 0.5.5 (2026-12-20)
 
-The auth half of acceptance B-02 (2026-12-15 teams run): tenant wildcards and `{ own: true }`
-role-map grants reach generated CRUD resources without a policy, through the framework's new
-`ResourceCatalog` contract / `ResourceCatalogToken` (framework 0.5.6, framework#57; hub RFC-0027
-draft on `rfc/framework-056-surface`, open question 1, option (a)).
+Fixes auth#35 (removing a passkey must keep a way to sign in, atomically) and auth#36 (an unknown
+session `method` must not throw). Both found while reviewing RFC-0025 (strutvane#60); #36 must ship
+before any release that writes a new method value (`'social'`).
 
 ## Done
 
-- `src/policy/catalog.ts`: description → `ModelSchema` (columns by name + `tenantId` / `ownerId`
-  aliases), checked and never throwing: wrong type, unsafe or identity table (`users`, auth
-  tables), duplicate column → no schema; tenant column must be a listed text/uuid column, owner
-  column a listed text/uuid/integer column; `integer` → `int4`. `recordForSchema` reads a row as the
-  described types (out-of-range / wrongly typed → `null`). `catalogSchemas` caches per description
-  (by identity, then by content) and re-reads the catalog on every check.
-- `src/policy/provider.ts`: option `catalog`; precedence policy schema > `schemas` > catalog;
-  catalog records go through `recordForSchema`; a non-UUID actor id on a uuid owner column is a
-  refusal (`default-deny:actor-id-type`) / `FALSE` list, not a 500. `filterableFields` unchanged.
-- `src/resource-catalog.ts` + `src/provider.ts`: the app provider reads `ResourceCatalogToken` from
-  the `@strutvane/framework/core` namespace at runtime, so auth still loads on framework 0.5.0–0.5.5
-  (no token → exactly today's behaviour).
-- Review of PR #33 (2026-12-20), fixed on this branch:
-  - M-1 (d8f72ee): the catalog is wired only with `generatedResources: 'role-map'`
-    (`generatedResourcesOptIn`, `src/resource-catalog.ts`); unset/`admin-only`/anything else never
-    reads it, so `permissions.can()` from hand-written code opens nothing new either.
-  - L-1 (be7ad61): undescribed/refused types are never cached, a type the catalog stops
-    describing is dropped, both per-type maps capped at 1024 (`src/policy/bounded.ts`).
-  - L-2: internal tables and types (`src/policy/internal-resources.ts`): the framework's internal
-    list + auth's tables + `team_`/`auth_`/`strutvane_` prefixes + the Better Auth tables (by table
-    name only), and the matching resource types (+ `apiToken`, `membership`, `team*`/`auth*`/
-    `strutvane*` prefixes).
-  - L-3 (framework side): README/config TSDoc say the owner column is inferred and to check
-    `node strut permissions` before opting in.
-- `AuthConfig.generatedResources?: 'admin-only' | 'role-map'`: the framework reads it; auth wires the
-  catalog only when it is exactly `'role-map'` (`generatedResourcesOptIn`, review M-1).
-- Tests: `test/resource-catalog.test.ts` (attack cases: tenant wildcard vs global table, own with
-  missing/null/other-type owner, 64-bit ids, hostile rebound catalog, precedence, no catalog,
-  re-registration; real token wiring runs only when the installed framework exports the token),
-  `test/types.test-d.ts`. README section, changeset (patch) → 0.5.4.
+- **#35 store port:** `AuthStore.deletePasskeyKeepingSignIn(userId, id, counted)` →
+  `'ok' | 'not-found' | 'last-sign-in-method'`; `SignInCredential = 'password' | 'passkey'`
+  (each store keys its checks by a `Record<SignInCredential, …>`, so a new kind fails to compile
+  until every store handles it). Lock: the user's `users` row (`FOR UPDATE` on PostgreSQL;
+  MySQL/MariaDB also lock-read the passkey rows, because a plain read may use an older
+  REPEATABLE READ snapshot); SQLite `BEGIN IMMEDIATE`; memory synchronous.
+- **#35 rule** (`src/engine/core/sign-in-methods.ts`): password counts only with
+  `features.password`; other passkeys count; `features.emailLink` on → no guard (every account
+  keeps the email way in); passkeys off → no guard (a leftover passkey is no way in); a password
+  reset by email is recovery, not a way in.
+- **#35 services:** `passkeys.remove` → 409 `last_sign_in_method` (catalog message + registered
+  title with the fix hint; `not_found` is checked first, so another account learns nothing).
+  New `system.removePasskey({ userId, passkeyId, allowLastSignInMethod? })`: guarded by default,
+  operators bypass only explicitly. `forgetUser` and password-reset removal stay unguarded (as
+  documented).
+- **#36:** `SessionMethod = LoginMethod | 'unknown'` (in `ports/events.ts`). Stores read an unknown
+  `method` as `'unknown'` (`src/engine/store/session-method.ts`: one warning per distinct value,
+  sanitised, max 32 per store, broken logger ignored); unknown `state` still throws. Store
+  factories take `{ logger }`; `app-identity.ts` passes the framework logger. Public types widened:
+  `AuthState.session.method`, `SessionView.method`, `SessionRecord.method`, `login` event `method`.
+- Tests: store contract (all stores incl. MySQL/MariaDB), `test/engine/sign-in-methods.test.ts`
+  (3 stores), races in `test/engine/store-contract.test.ts` (memory, SQLite two connections,
+  PGlite) and on real servers (`test/integration/postgres-store.test.ts`: lock-wait + 25×2 + 6-way;
+  `mysql-identity.test.ts`: 10×2 + 6-way), type-level tests in `test/engine/types.test-d.ts`.
+- README, CLAUDE.md, changeset → 0.5.5 (CHANGELOG, package.json, lockfile lines 3/9).
 
-## Not done / must follow
+## Review round (2026-12-20, same branch, still 0.5.5)
 
-- **Peer range (done 2026-12-20, after framework 0.5.6 reached npm `latest`, gitHead 74168d4):**
-  peer and `strutvane.compat` `^0.5.6`, dev dependency `0.5.6` from the registry (lockfile
-  resolved from registry.npmjs.org); `ResourceCatalogToken` and the contract types are imported
-  directly (namespace lookup and mirrored types removed); the real-token tests run unskipped.
-- No int8 in auth: owner ids past 2^31-1 never match `own` grants (narrows). Open question.
-- Not checkable by auth: that a described column really exists in the table (trusted app code
-  binds the token; see the module docs of `catalog.ts`).
+- **Locking reads at every isolation level:** PostgreSQL `deletePasskeyKeepingSignIn` now locks
+  the users row, then `SELECT id FROM passkeys WHERE user_id = $1 FOR UPDATE`, and decides from
+  that list. The existing last-owner guard (`changeRole`: `changeMemberRole`,
+  `removeMemberWithTokens`) now locks the team row, then the member rows `FOR UPDATE`, and decides
+  in code (as MySQL already did). Both run in `retryOnConflict` (`src/engine/store/retry.ts`:
+  40001/40P01, 4 attempts, then the error is thrown, fail closed). MySQL/MariaDB: already decided
+  from locked rows; unchanged.
+- **Tests on real PostgreSQL** at `default_transaction_isolation` read committed, repeatable read
+  and serializable (pool `options: -c …`, checked with `SHOW transaction_isolation`): lock-wait,
+  25×2 and 6-way passkey races, last-owner lock-wait, 25×2 last-owner race (demote/remove), and
+  `removeMemberWithTokens`. A rejection is allowed only as 40001/40P01; never zero passkeys or
+  owners. Mutation check: with the plain reads put back, 8 of these fail (all 6 at repeatable
+  read, both lock-wait tests at serializable); read committed passes either way.
+- **Operators through the same lock:** `deletePasskeyKeepingSignIn(…, { allowLast })` →
+  `'ok-last'` when the last way in went; `system.removePasskey` returns it. Every removal
+  (guard on or off) uses the locked operation. `removeCredentials` and `forgetUser` documented on
+  the port as the deliberate unguarded exceptions.
+- **Non-breaking for custom stores:** the method is optional on the port; without it user
+  removals fail closed (`last-sign-in-method`, one warning), an operator's explicit removal still
+  works (`'ok-last'`). CHANGELOG has "Type changes".
+- **Stored method carried through copies:** `SessionRecord.storedMethod?` holds an unknown
+  method's text; `carriedMethod()` copies it into a second-factor completion or impersonation
+  session, and the stores write it back (`methodToStore`), never the literal `'unknown'`.
+- **Identity contract:** it has no conflict code, so `last_sign_in_method` stays
+  `validation_failed` (like `last_admin`); said in the CHANGELOG.
+
+## Open / follow-ups
+
+- `@strutvane/ui` (or any consumer) switching over `AuthState.session.method` / the sessions list
+  must handle `'unknown'` (type widening; no runtime break).
+- RFC-0025 (social unlink) must use the same users-row lock and add `'linked-account'` to
+  `SignInCredential`.
+- No hub RFC was written for the additive `system.removePasskey` / store method; the coordinator
+  decides whether RFC-0025 should record them.
 
 ## How to verify
 
-`npm ci && npm run ci` and `npm run test:integration` (Docker). Every test in
-`test/resource-catalog.test.ts` runs (none skipped).
+`npm ci && npm run ci`, then `npm run test:integration` (Docker: PostgreSQL 18, MySQL 8.4,
+MariaDB 11.4).
 
 ## Results (2026-12-20, agent-reported)
 
-- Gate (`npm run ci`, slot runner) with framework 0.5.6 tarball (`fw-teams` d2c10e4) installed
-  `--no-save`: 73 files, 1,280 tests passed, coverage 94.97 / 90.68 / 95.68 / 96.48 (stmts /
-  branches / funcs / lines), build OK. `catalog.ts` and `resource-catalog.ts` at 100%.
-- Integration (`npm run test:integration`, real PostgreSQL 18, same tarball): 8 files, 125 passed.
-- Against the committed dev dependency (framework 0.5.0, `npm ci`): `tsc --noEmit` clean; the
-  five touched test files 125 passed, 1 skipped (the real-token test, as designed).
-- First gate run failed one drift test (`app-database.test.ts`: framework ≥0.5.1 reads
-  `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`); fixed in 430d6b9 (pre-existing gap,
-  surfaced only by a newer framework).
+After the review round (once each, slot runner):
 
-## Results after the review fixes (2026-12-20, agent-reported)
+- Gate: 75 files, 1,357 tests passed, type tests clean, coverage 95.06 / 90.92 / 95.82 / 96.57,
+  build OK.
+- Integration: 8 files, 162 passed (139 + 21 isolation-level + 1 operator + 4 MySQL/MariaDB
+  contract). No containers left.
 
-- Gate (slot runner, framework 0.5.6 tarball `--no-save`): 73 files, 1,289 tests passed, coverage
-  94.98 / 90.69 / 95.70 / 96.50, build OK.
-- Integration (slot runner, same tarball): 8 files, 125 passed.
-- With the committed framework 0.5.0: `tsc` clean; `test/resource-catalog.test.ts` 35 passed,
-  1 skipped (the `'role-map'` real-token test, as designed).
+Before the review round:
 
-## Results on the published framework 0.5.6 (2026-12-20, agent-reported)
-
-- `npm ci` (framework 0.5.6 from the registry), gate via the slot runner: 73 files, 1,289 tests
-  passed, 0 skipped, coverage 94.98 / 90.66 / 95.69 / 96.50, build OK. A first run had one
-  30 s timeout under load in `test/team-commands.test.ts` (untouched); that file passed alone
-  (6/6) and the full re-run was green.
-- Integration (slot runner): 8 files, 125 passed.
+- Gate (`npm ci` + `npm run ci`, slot runner, once): 74 files, 1,335 tests passed, type tests clean,
+  coverage 95.04 / 90.73 / 95.77 / 96.54 (stmts / branches / funcs / lines), build OK.
+- Integration (`npm run test:integration`, slot runner; PostgreSQL 18, MySQL 8.4, MariaDB 11.4):
+  8 files, 139 passed (125 before + 14 new). A first attempt failed in global setup only
+  (PostgreSQL container not ready within 90 s under machine load; no test ran); the re-run passed.
+  No containers left.

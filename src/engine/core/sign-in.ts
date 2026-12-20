@@ -12,7 +12,7 @@ import type { LoginMethod, SecondFactor } from '../ports/events.ts'
 import type { SessionRecord, UserRecord } from '../ports/store.ts'
 import { parseSecret } from '../tokens/formats.ts'
 import { type AuthDeps, cookieName, emit } from './deps.ts'
-import { startSession } from './sessions.ts'
+import { carriedMethod, startSession } from './sessions.ts'
 
 /** The second factors a pending sign-in may use. */
 export type ChallengeMethod = 'totp' | 'recovery-code' | 'passkey'
@@ -101,7 +101,7 @@ export async function completeSecondFactor(
   await startSession(deps, req, {
     userId: pending.userId,
     state: 'active',
-    method: pending.method,
+    ...carriedMethod(pending),
     remember: pending.remember,
   })
   await emit(deps, req, {

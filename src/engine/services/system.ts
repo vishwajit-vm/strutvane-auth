@@ -12,12 +12,19 @@
 import { TEAM_OWNER_ROLE } from '../config.ts'
 import { removeCredentials } from '../core/credentials.ts'
 import { type AuthDeps, accountKey, emit, sendMail } from '../core/deps.ts'
+import { removePasskey } from '../core/sign-in-methods.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { parseEmail } from '../password/email.ts'
 import { assertPasswordAllowed } from '../password/rules.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
-import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
+import type {
+  MemberRecord,
+  OneTimePurpose,
+  PasskeyRemoval,
+  TeamRecord,
+  UserRecord,
+} from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
 import {
   mintToken,
@@ -153,6 +160,30 @@ export interface SystemService {
    * await auth.system.forgetUser(deletedUserId)
    */
   forgetUser(userId: string): Promise<void>
+  /**
+   * Remove one of a user's passkeys from the server (support tooling, seeders). Operators get the
+   * same "keep a way to sign in" guard as the user's own settings by default (auth#35):
+   * `last-sign-in-method` (nothing removed) when it is the account's last way in. An operator who
+   * means it passes `allowLastSignInMethod: true` explicitly, for example for a lost or
+   * compromised device: still under the same per-user lock, answered `ok-last` when it was the
+   * last way in, so the operator knows to give the user a way back (`setPassword`, or a password
+   * reset). `ok` when another way in remains, `not-found` when the user holds no passkey with that
+   * id. Emits `passkey.removed` for `ok` and `ok-last` (no actor: the system did it).
+   *
+   * @example
+   * ```ts
+   * const outcome = await auth.system.removePasskey({ userId: ada.id, passkeyId })
+   * if (outcome === 'last-sign-in-method') {
+   *   const forced = await auth.system.removePasskey({ userId: ada.id, passkeyId, allowLastSignInMethod: true })
+   *   // forced === 'ok-last': give Ada a way back, e.g. node strut auth:user:password
+   * }
+   * ```
+   */
+  removePasskey(input: {
+    readonly userId: string
+    readonly passkeyId: string
+    readonly allowLastSignInMethod?: boolean
+  }): Promise<PasskeyRemoval>
   /**
    * Set a user's password from the server (`node strut auth:user:password`): an operator who can
    * already run code next to the database, for example the developer whose first admin got a
@@ -390,6 +421,26 @@ export function systemService(deps: AuthDeps): SystemService {
       for (const m of await deps.store.listUserTeams(userId))
         await deps.store.removeMember(m.teamId, userId)
       await deps.store.setUserRoles(userId, [])
+    },
+
+    async removePasskey(input) {
+      if (
+        typeof input.userId !== 'string' ||
+        typeof input.passkeyId !== 'string' ||
+        input.userId.length === 0 ||
+        input.userId.length > 64
+      )
+        return 'not-found'
+      const outcome = await removePasskey(deps, input.userId, input.passkeyId, {
+        allowLast: input.allowLastSignInMethod === true,
+      })
+      if (outcome === 'ok' || outcome === 'ok-last')
+        await emit(deps, undefined, {
+          type: 'passkey.removed',
+          userId: input.userId,
+          passkeyId: input.passkeyId,
+        })
+      return outcome
     },
 
     async setPassword(input) {

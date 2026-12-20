@@ -187,6 +187,8 @@ const CODE_MAP: Partial<Record<AuthErrorCode, IdentityErrorCode>> = {
   // Tenants the caller is not in answer not_found in the engine; the contract wants forbidden.
   not_found: 'forbidden',
   last_admin: 'validation_failed',
+  // The identity contract has no conflict code (and no passkey operation); like last_admin.
+  last_sign_in_method: 'validation_failed',
   conflict: 'validation_failed',
   password_confirmation_required: 'forbidden',
 }

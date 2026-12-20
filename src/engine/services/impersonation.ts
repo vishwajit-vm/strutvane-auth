@@ -21,6 +21,7 @@
 
 import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
 import {
+  carriedMethod,
   endSession,
   IMPERSONATOR_ROLE,
   impersonationStillAllowed,
@@ -81,7 +82,7 @@ export function impersonationService(deps: AuthDeps): ImpersonationService {
       await startSession(deps, req, {
         userId: target.id,
         state: 'active',
-        method: active.session.method,
+        ...carriedMethod(active.session),
         remember: false,
         impersonatorId: active.user.id,
         lifetimeMs: Math.min(IMPERSONATION_MS, deps.config.sessions.absoluteMs),

@@ -43,6 +43,7 @@ import {
   hasTwoFactor,
   type SignInResult,
 } from '../core/sign-in.ts'
+import { removePasskey } from '../core/sign-in-methods.ts'
 import { newId, randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { rateLimitSubject } from '../limits/ip.ts'
@@ -98,7 +99,18 @@ export interface PasskeyService {
   ): Promise<SignInResult | { readonly status: 'confirmed' }>
   list(req: AuthRequest): Promise<readonly PasskeyView[]>
   rename(req: AuthRequest, input: { readonly id: unknown; readonly name: unknown }): Promise<void>
-  /** Remove one passkey (needs a recent password confirmation). */
+  /**
+   * Remove one passkey (needs a recent password confirmation). Refused with
+   * `last_sign_in_method` (409, nothing removed) when it is the account's last way to sign in:
+   * no password (with password sign-in on) and no other passkey, and email links off (auth#35).
+   * The check and the delete are one atomic store operation, so two removals at once cannot
+   * both pass it.
+   *
+   * @example
+   * ```ts
+   * await auth.passkeys.remove(req, { id: passkeyId })
+   * ```
+   */
   remove(req: AuthRequest, input: { readonly id: unknown }): Promise<void>
 }
 
@@ -388,11 +400,12 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
     async remove(req, input) {
       const active = await settings(req)
       requireRecentConfirmation(deps, active)
-      if (
-        typeof input.id !== 'string' ||
-        !(await deps.store.deletePasskey(active.user.id, input.id))
-      )
-        throw new AuthError('not_found')
+      if (typeof input.id !== 'string') throw new AuthError('not_found')
+      // Never the account's last way in: users cannot lock themselves out (auth#35).
+      const outcome = await removePasskey(deps, active.user.id, input.id, { allowLast: false })
+      if (outcome === 'not-found') throw new AuthError('not_found')
+      // 'ok-last' cannot come back here (allowLast is false whenever the guard applies).
+      if (outcome === 'last-sign-in-method') throw new AuthError('last_sign_in_method')
       await emit(deps, req, {
         type: 'passkey.removed',
         userId: active.user.id,

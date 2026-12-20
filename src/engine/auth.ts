@@ -22,7 +22,7 @@ import { commonPasswordCheck, type PasswordCheck } from './password/rules.ts'
 import { type Clock, systemClock } from './ports/clock.ts'
 import type { AuthRequest } from './ports/cookies.ts'
 import type { CounterStore } from './ports/counter-store.ts'
-import type { AuthEventSink, AuthLogger, LoginMethod } from './ports/events.ts'
+import type { AuthEventSink, AuthLogger, SessionMethod } from './ports/events.ts'
 import type { AuthMailer } from './ports/mailer.ts'
 import type { AuthStore } from './ports/store.ts'
 import { type EmailLinkService, emailLinkService } from './services/email-link.ts'
@@ -69,7 +69,8 @@ export interface AuthState {
     readonly twoFactorEnabled: boolean
   }
   readonly session: {
-    readonly method: LoginMethod
+    /** How this session signed in; `'unknown'` for a value this version does not know (auth#36). */
+    readonly method: SessionMethod
     readonly createdAt: number
     readonly passwordConfirmedAt: number | null
   }

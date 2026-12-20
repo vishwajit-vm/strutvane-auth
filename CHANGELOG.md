@@ -1,5 +1,26 @@
 # @strutvane/auth
 
+## 0.5.5
+
+### Patch Changes
+
+- Removing a passkey keeps a way to sign in (#35), and a session sign-in method this version does not know no longer fails to load (#36).
+  
+  - **Keep a way to sign in (#35).** `DELETE {api}/auth/user/passkeys/:id` is refused with 409 `last_sign_in_method` ("Add another way to sign in before removing this one"), removing nothing, when the passkey is the account's last way to sign in: no password and no other passkey. A password counts only while password sign-in is on. With email links on, every account keeps that way in, so the guard does not apply. A password reset by email is recovery, not a way in.
+  - **Atomic.** The check and the delete are one store operation, `AuthStore.deletePasskeyKeepingSignIn(userId, id, counted, options?)`, under one per-user lock: the user's `users` row, then the user's passkey rows it decides from (`SELECT … FOR UPDATE` on PostgreSQL, MySQL and MariaDB; the write lock on SQLite). Two removals at once can no longer both pass the check and leave zero passkeys.
+  - **Removal checks now lock the rows they read at every isolation level.** On PostgreSQL the passkey check and the existing last-owner check of a team (`changeMemberRole`, removing a member) decide from rows they lock, so they also hold when the database's default isolation is set to REPEATABLE READ or SERIALIZABLE. There, a check that would act on outdated rows is retried a few times and then fails with the database's error (fail closed). Tested on a real PostgreSQL at all three levels. MySQL and MariaDB already decided from locked rows.
+  - **Operators.** New `auth.system.removePasskey({ userId, passkeyId, allowLastSignInMethod? })` answers `'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'`. It goes through the same locked operation either way. By default it keeps a way in; only an explicit `allowLastSignInMethod: true` removes the last one, for a lost or compromised device, and then answers `'ok-last'` so the operator knows to give the user a way back (`node strut auth:user:password`). Deleting a user (`forgetUser`) and a password reset still remove passkeys without the guard, as before (documented as the two deliberate exceptions on the store port).
+  - **Custom stores.** `deletePasskeyKeepingSignIn` is optional on the `AuthStore` port in 0.5.x, so a custom store written for 0.5.4 still compiles. Without it the engine fails closed: every passkey removal a user asks for is refused with `last_sign_in_method`, and the store is named in one warning. An operator's explicit `allowLastSignInMethod: true` still removes (answered `'ok-last'`, as it could not be checked). Implement the method (the store contract in `test/support/store-contract.ts` shows what it must do); a later minor version may make it required.
+  - **Error code.** Over the identity contract (`createAppIdentity`) `last_sign_in_method` answers as `validation_failed`, like `last_admin`: the contract has no conflict code. The engine's own routes answer 409 `last_sign_in_method`.
+  - **Unknown session methods (#36).** A session row whose `method` this version does not know (written by a newer auth, then rolled back) now reads as `'unknown'` instead of throwing, so those sessions keep working instead of failing with a server error. `'unknown'` is never treated as a known method: nothing grants, skips or shortens a check because of it. The SQL stores log one warning per unknown value through the framework logger (never `console`). A session made from it (a second factor completing, impersonation) keeps the stored value, never the literal `'unknown'`, so the newer version reads it again after an upgrade. An unknown session `state` still fails closed.
+  - New store options `{ logger }` on `sqliteAuthStore`, `postgresAuthStore`, `mysqlAuthStore` and `memoryAuthStore` (the app provider passes the framework logger).
+
+  **Type changes** (a patch, but code that matches exhaustively over these may need a new case):
+
+  - `SessionMethod = LoginMethod | 'unknown'` (new): `AuthState.session.method`, `SessionView.method`, `SessionRecord.method` and the `login` event's `method` are now `SessionMethod`. Code that switches over them must handle `'unknown'`.
+  - `AuthErrorCode` gains `'last_sign_in_method'`.
+  - New `SignInCredential`, `PasskeyRemoval`, `PasskeyRemovalOptions`; `SessionRecord.storedMethod?` (optional).
+
 ## 0.5.4
 
 ### Patch Changes

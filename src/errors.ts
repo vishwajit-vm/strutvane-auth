@@ -54,6 +54,7 @@ export const AUTH_ERRORS: readonly ErrorDefinition[] = Object.freeze(
       ['signature_expired', 403, 'This link has expired'],
       ['password_confirmation_required', 423, 'Confirm your password to continue'],
       ['last_admin', 409, 'A team needs at least one owner'],
+      ['last_sign_in_method', 409, 'Add another way to sign in before removing this one'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/auth' }),

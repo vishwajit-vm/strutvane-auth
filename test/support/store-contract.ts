@@ -9,7 +9,12 @@
  * @module
  */
 import { expect, it } from 'vitest'
-import type { AuthStore, UserRecord } from '../../src/engine/ports/store.ts'
+import type {
+  AuthStore,
+  PasskeyRecord,
+  SessionRecord,
+  UserRecord,
+} from '../../src/engine/ports/store.ts'
 import { isUserId } from '../../src/engine/tokens/formats.ts'
 import { START } from '../engine/helpers/harness.ts'
 
@@ -28,6 +33,70 @@ export const user = (id: string, email: string): UserRecord => ({
   twoFactorLastStep: null,
   currentTeamId: null,
   createdAt: START,
+})
+
+/**
+ * The store's guarded passkey removal (optional on the port in 0.5.x; every built-in store has
+ * it, and the contract requires it).
+ */
+export function removeKeeping(s: AuthStore): NonNullable<AuthStore['deletePasskeyKeepingSignIn']> {
+  const remove = s.deletePasskeyKeepingSignIn
+  if (remove === undefined) throw new Error('this store has no deletePasskeyKeepingSignIn')
+  return remove.bind(s)
+}
+
+/** A passkey row for `userId` (ids and credential ids derived from `id`). */
+export const passkey = (userId: string, id: string): PasskeyRecord => ({
+  id,
+  userId,
+  name: id,
+  credentialId: `cred-${id}`,
+  publicKey: 'k',
+  counter: 0,
+  transports: [],
+  backedUp: false,
+  createdAt: START,
+  lastUsedAt: null,
+})
+
+let proposals = 0
+/** A fresh user id proposal (the memory store keeps it; SQL stores use their own key). */
+const nextUuid = (): string =>
+  `00000000-0000-4000-8000-${(++proposals).toString(16).padStart(12, '0')}`
+
+/** A user with `count` passkeys (`<prefix>-1` …) and, when `password`, a password hash. */
+export async function userWithPasskeys(
+  s: AuthStore,
+  email: string,
+  count: number,
+  password: boolean,
+  prefix = 'pk',
+): Promise<string> {
+  const created = await s.createUser({
+    ...user(nextUuid(), email),
+    passwordHash: password ? '$scrypt$fake' : null,
+  })
+  const id = created?.id ?? ''
+  for (let i = 1; i <= count; i++) await s.addPasskey(passkey(id, `${prefix}-${i}`))
+  return id
+}
+
+/** An active session row with `method`. */
+export const session = (digest: string, userId: string, method: string): SessionRecord => ({
+  digest,
+  userId,
+  state: 'active',
+  createdAt: START,
+  lastSeenAt: START,
+  expiresAt: START + 60_000,
+  idleMs: 60_000,
+  remember: false,
+  // A value this version may not know (written by a newer auth): the cast is the point.
+  method: method as SessionRecord['method'],
+  passwordConfirmedAt: null,
+  impersonatorId: null,
+  ip: null,
+  userAgent: null,
 })
 
 /** Register the contract's tests in the current `describe`. */
@@ -366,5 +435,72 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.changeMemberRole('tm', 'u2', null)).toBe('last-admin')
     expect(await s.changeMemberRole('tm', 'u1', null)).toBe('ok')
     expect((await s.listMembers('tm')).map((m) => m.userId)).toEqual(['u2'])
+  })
+
+  it('auth#35: a passkey is removed only while another counted way to sign in remains', async () => {
+    const s = await make()
+    // Passwordless, two passkeys: the first goes, the last is refused and stays.
+    const ada = await userWithPasskeys(s, 'ada@acme.test', 2, false, 'ada')
+    expect(await removeKeeping(s)(ada, 'ada-1', ['password', 'passkey'])).toBe('ok')
+    expect(await removeKeeping(s)(ada, 'ada-2', ['password', 'passkey'])).toBe(
+      'last-sign-in-method',
+    )
+    expect((await s.listPasskeys(ada)).map((p) => p.id)).toEqual(['ada-2'])
+    // Gone already, someone else's, or an id that cannot be a user: not found, nothing changes.
+    expect(await removeKeeping(s)(ada, 'ada-1', ['passkey'])).toBe('not-found')
+    const bob = await userWithPasskeys(s, 'bob@acme.test', 2, true, 'bob')
+    expect(await removeKeeping(s)(bob, 'ada-2', ['password', 'passkey'])).toBe('not-found')
+    expect(await removeKeeping(s)('not-a-user', 'ada-2', ['passkey'])).toBe('not-found')
+    expect((await s.listPasskeys(ada)).map((p) => p.id)).toEqual(['ada-2'])
+    // A password counts when it is counted: Bob can remove both passkeys.
+    expect(await removeKeeping(s)(bob, 'bob-1', ['password', 'passkey'])).toBe('ok')
+    expect(await removeKeeping(s)(bob, 'bob-2', ['password', 'passkey'])).toBe('ok')
+    expect(await s.listPasskeys(bob)).toEqual([])
+  })
+
+  it('auth#35: a password that is not counted (password sign-in off) is no way in', async () => {
+    const s = await make()
+    const cy = await userWithPasskeys(s, 'cy@acme.test', 1, true, 'cy')
+    expect(await removeKeeping(s)(cy, 'cy-1', ['passkey'])).toBe('last-sign-in-method')
+    expect(await removeKeeping(s)(cy, 'cy-1', [])).toBe('last-sign-in-method')
+    expect((await s.listPasskeys(cy)).map((p) => p.id)).toEqual(['cy-1'])
+    expect(await removeKeeping(s)(cy, 'cy-1', ['password'])).toBe('ok')
+  })
+
+  it("auth#35: allowLast removes the last way in under the same lock and says so ('ok-last')", async () => {
+    const s = await make()
+    const dee = await userWithPasskeys(s, 'dee@acme.test', 2, false, 'dee')
+    const remove = removeKeeping(s)
+    expect(await remove(dee, 'dee-1', ['password', 'passkey'], { allowLast: true })).toBe('ok')
+    expect(await remove(dee, 'dee-2', ['password', 'passkey'], { allowLast: true })).toBe('ok-last')
+    expect(await s.listPasskeys(dee)).toEqual([])
+    expect(await remove(dee, 'dee-2', ['passkey'], { allowLast: true })).toBe('not-found')
+  })
+
+  it("auth#36: a session method this version does not know reads as 'unknown', never throws", async () => {
+    const s = await make()
+    await s.createSession(session('d-social', 'u1', 'social'))
+    await s.createSession(session('d-pass', 'u1', 'passkey'))
+    expect((await s.findSession('d-social'))?.method).toBe('unknown')
+    expect((await s.findSession('d-pass'))?.method).toBe('passkey')
+    const listed = await s.listUserSessions('u1')
+    expect(listed.map((x) => x.method).sort()).toEqual(['passkey', 'unknown'])
+  })
+
+  it('auth#36: a copy of a session read as unknown writes the stored value back, never the literal', async () => {
+    const s = await make()
+    await s.createSession(session('d-newer', 'u1', 'social'))
+    const read = await s.findSession('d-newer')
+    expect(read).toMatchObject({ method: 'unknown', storedMethod: 'social' })
+    if (read === undefined) throw new Error('expected the session')
+    // What rotation, a second factor and impersonation do: a new row from the record read.
+    await s.createSession({ ...read, digest: 'd-copy' })
+    expect(await s.findSession('d-copy')).toMatchObject({
+      method: 'unknown',
+      storedMethod: 'social',
+    })
+    // A known method carries no stored text.
+    await s.createSession(session('d-known', 'u1', 'password'))
+    expect((await s.findSession('d-known'))?.storedMethod).toBeUndefined()
   })
 }
