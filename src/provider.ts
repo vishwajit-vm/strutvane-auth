@@ -101,7 +101,12 @@ import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
 import { readResourceFields } from './resource-fields.ts'
-import { headerResolver, sessionResolver, tokenTeamResolver } from './tenancy/resolver.ts'
+import {
+  headerResolver,
+  sessionResolver,
+  tenantHeaderName,
+  tokenTeamResolver,
+} from './tenancy/resolver.ts'
 import { tokenAbilitiesOf } from './token-abilities.ts'
 import { AuthMailerToken } from './tokens.ts'
 import { registerUserDeletion } from './user-deletion.ts'
@@ -117,6 +122,11 @@ export interface AppTenancyConfig {
   readonly enabled?: boolean
   readonly strategy?: 'shared' | 'schema' | 'database'
   readonly resolve?: string
+  /**
+   * The header trusted internal callers name a tenant in, and personal access tokens name their
+   * team in. Default `X-Tenant-Id`. One value for both, so they can never read different headers.
+   */
+  readonly header?: string
 }
 
 const MAX_BODY_BYTES = 16 * 1024
@@ -483,6 +493,9 @@ export function createAuthProvider(): Provider {
       let seedUserId: string | undefined
       const cookie = app.make(SessionCookieToken)
       const tenancyOn = tenancy?.enabled === true
+      // One tenant header for the header resolver and a token's team (checked: a bad name stops
+      // the boot here, with the fix, rather than at the first request).
+      const tenantHeader = tenantHeaderName(tenancy?.header)
       const testing = section<{ env?: string }>(app, 'app')?.env === 'testing'
       const mailer: AuthMailer = app.container.has(AuthMailerToken)
         ? app.make(AuthMailerToken)
@@ -518,6 +531,7 @@ export function createAuthProvider(): Provider {
         env: bootEnv,
         // APP_ENV as the app resolved it: the production TLS rules and the test database.
         environment: envName(section<{ env?: unknown }>(app, 'app')?.env) ?? appEnvironment(app),
+        tenantHeader,
         appKey:
           section<{ key?: string }>(app, 'app')?.key ||
           bootEnv?.['APP_KEY'] ||
@@ -667,6 +681,7 @@ export function createAuthProvider(): Provider {
                   // Only tenant-less service actors (internal callers) may pick a tenant by header;
                   // anonymous, session and token requests never can.
                   headerResolver({
+                    header: tenantHeader,
                     trust: ({ actor }) => actor?.type === 'service' && actor.tenantId === undefined,
                   }),
                 ],

@@ -46,7 +46,7 @@ import { isUserId } from '../engine/tokens/formats.ts'
 import { BEARER_SCHEME } from '../http/bearer.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
-import { DEFAULT_TENANT_HEADER } from '../tenancy/resolver.ts'
+import { tenantHeaderName } from '../tenancy/resolver.ts'
 import {
   TOKEN_ABILITIES_ATTR,
   TOKEN_TEAM_ATTR,
@@ -102,8 +102,20 @@ export interface NativeEngineOptions {
   readonly logger?: Pick<Logger, 'warn'>
   /** Unexpected failures (wire to the logger). Receives a context string and the error. */
   readonly onUnexpectedError?: ErrorReporter
-  /** Extra actor attributes for ABAC rules. `emailVerified` is always set by the engine. */
+  /**
+   * Extra actor attributes for ABAC rules. `emailVerified` is always set by the engine, and so are
+   * a token actor's `tokenAbilities` and `tokenTeam`: those two keys are dropped from what this
+   * returns, on token and session actors alike.
+   */
   readonly actorAttributes?: ActorAttributes
+  /**
+   * The header a token request names its team in: the same one the app's tenancy header resolver
+   * reads (`config/tenancy.ts` `header`; the provider passes it). Default `X-Tenant-Id`.
+   *
+   * @example
+   * createNativeEngine({ baseURL, tenantHeader: 'X-Team-Id', deliverPasswordReset })
+   */
+  readonly tenantHeader?: string
   /**
    * Roles outside any tenant. Default: the user's stored global roles (`user_roles`), else
    * `defaultRoles`. A function here replaces both (v1 compatibility). Names that are not role
@@ -158,9 +170,6 @@ export interface MemberInvitation {
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OWNER_ROLE = TEAM_OWNER_ROLE
-/** The header a token request names its team with (the tenancy header resolver's default). */
-// The same header (and default) tenancy's headerResolver reads; one source in tenancy/resolver.ts.
-const TENANT_HEADER = DEFAULT_TENANT_HEADER
 
 /** Engine error → contract code. Anything not listed is unexpected (`internal_error`). */
 const CODE_MAP: Partial<Record<AuthErrorCode, IdentityErrorCode>> = {
@@ -265,6 +274,8 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       'native identity engine: a persistent store needs `appKey` (APP_KEY); a random key would sign everyone out on restart',
     )
   const proxies = trustedProxies(options.trustedProxies)
+  // Checked at boot: a header name that is not one stops the engine (fail closed).
+  const tenantHeader = tenantHeaderName(options.tenantHeader)
   const clock: Clock | undefined = options.clock ?? (options.now ? { now: options.now } : undefined)
   const report: ErrorReporter = (context, error) => {
     try {
@@ -414,7 +425,7 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
    * ignored, as for every other caller.
    */
   const requestedTeam = (request: Request, bound: string | null): string | undefined => {
-    const header = request.headers.get(TENANT_HEADER)?.trim().toLowerCase()
+    const header = request.headers.get(tenantHeader)?.trim().toLowerCase()
     if (header !== undefined && UUID.test(header)) return header
     return bound ?? undefined
   }

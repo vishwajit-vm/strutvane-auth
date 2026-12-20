@@ -106,10 +106,33 @@ export function pathResolver(options: {
 }
 
 /**
- * The tenant header's name (`X-Tenant-Id`, lowercase as `Headers` reads it): {@link headerResolver}'s
- * default, and the header a personal access token names its bound team in (identity/native.ts).
+ * The tenant header's default name (`X-Tenant-Id`, lowercase as `Headers` reads it): what
+ * {@link headerResolver} and a personal access token's team (identity/native.ts) read unless
+ * `config/tenancy.ts` names another (`header`, through {@link tenantHeaderName}).
  */
 export const DEFAULT_TENANT_HEADER = 'x-tenant-id'
+
+/** An HTTP header field name (RFC 9110 `token`), at most 64 characters. */
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+
+/**
+ * The tenant header's name from `config/tenancy.ts` `header`, lowercased: one value for the
+ * provider's {@link headerResolver} and the native engine's token team, so both always read the
+ * same header. Missing means {@link DEFAULT_TENANT_HEADER}. Anything that is not a header name
+ * stops the boot (fail closed) instead of silently falling back to the default.
+ *
+ * @example
+ * tenantHeaderName(undefined) // 'x-tenant-id'
+ * tenantHeaderName('X-Team-Id') // 'x-team-id'
+ */
+export function tenantHeaderName(value: unknown): string {
+  if (value === undefined) return DEFAULT_TENANT_HEADER
+  if (typeof value !== 'string' || !HEADER_NAME.test(value))
+    throw new TypeError(
+      `config/tenancy.ts: header must be an HTTP header name such as "X-Tenant-Id" (letters, digits and - only, at most 64 characters); got ${JSON.stringify(value)}. Fix the value or remove it to use X-Tenant-Id.`,
+    )
+  return value.toLowerCase()
+}
 
 /**
  * `X-Tenant-Id: <uuid>`, **only from trusted callers** (internal services behind your network).
@@ -124,10 +147,10 @@ export const DEFAULT_TENANT_HEADER = 'x-tenant-id'
  */
 export function headerResolver(options: {
   readonly trust: (input: TenantResolveInput) => boolean
-  /** Header name. Default `x-tenant-id`. */
+  /** Header name. Default `x-tenant-id`. Checked with {@link tenantHeaderName}. */
   readonly header?: string
 }): TenantResolver {
-  const header = (options.header ?? DEFAULT_TENANT_HEADER).toLowerCase()
+  const header = tenantHeaderName(options.header)
   return {
     name: 'header',
     resolve: (input) => {

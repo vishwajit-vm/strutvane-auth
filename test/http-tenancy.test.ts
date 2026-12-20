@@ -8,6 +8,7 @@ import {
   resolveTenant,
   sessionResolver,
   subdomainResolver,
+  tenantHeaderName,
 } from '../src/tenancy/resolver.ts'
 import { actor, TENANT_A, TENANT_B } from './fixtures.ts'
 
@@ -145,6 +146,16 @@ describe('tenant resolvers', () => {
         input('https://x/', { 'x-tenant-id': TENANT_A }),
       ),
     ).toBeUndefined()
+  })
+
+  it('tenantHeaderName: the default, a configured name lowercased, and anything else refused', () => {
+    expect(tenantHeaderName(undefined)).toBe('x-tenant-id')
+    expect(tenantHeaderName('X-Team-Id')).toBe('x-team-id')
+    for (const bad of ['', 'X Team', 'x-team:1', 'x\nteam', 'a'.repeat(65), 42, null, ['x']])
+      expect(() => tenantHeaderName(bad), JSON.stringify(bad)).toThrow(
+        /config\/tenancy\.ts: header/,
+      )
+    expect(() => headerResolver({ trust: () => true, header: 'X Org' })).toThrow(TypeError)
   })
 
   it('session: the actor’s membership-verified tenant', async () => {

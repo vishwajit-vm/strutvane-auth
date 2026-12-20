@@ -36,6 +36,7 @@ interface SendInit {
   readonly requestId?: string
   readonly origin?: string
   readonly site?: string
+  readonly headers?: Readonly<Record<string, string>>
 }
 
 /** A browser-like client: keeps its cookies (session, XSRF) across requests. */
@@ -56,7 +57,7 @@ class Client {
   }
 }
 
-async function boot() {
+async function boot(tenancyExtra: Readonly<Record<string, unknown>> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'sv-auth-teams-api-'))
   dirs.push(root)
   const mails: AuthMail[] = []
@@ -69,7 +70,7 @@ async function boot() {
         tokens: { abilities: ['*'] },
         roles: { member: { scope: 'tenant', permissions: [] } },
       },
-      tenancy: { enabled: true },
+      tenancy: { enabled: true, ...tenancyExtra },
     },
     providers: [createAuthProvider()],
   })
@@ -94,6 +95,7 @@ async function boot() {
     if (init.authorization) headers.set('authorization', init.authorization)
     if (init.tenant) headers.set('x-tenant-id', init.tenant)
     if (init.accept) headers.set('accept', init.accept)
+    for (const [name, value] of Object.entries(init.headers ?? {})) headers.set(name, value)
     const request = new Request(`${BASE}${path}`, {
       method,
       headers,
@@ -514,5 +516,33 @@ describe('B-19: a token from the settings route is unbound and reaches no team',
       cookie: '',
     })
     expect(members.response?.status).toBe(403)
+  })
+})
+
+describe('the tenant header comes from config/tenancy.ts (one name for the resolver and tokens)', () => {
+  test('header: X-Team-Id makes tokens read X-Team-Id, and X-Tenant-Id is no longer read', async () => {
+    const { send, register, createTeam, mint } = await boot({ header: 'X-Team-Id' })
+    const ada = await register('ada@acme.test')
+    const acme = await createTeam(ada, 'Acme')
+    const bearer = `Bearer ${await mint(ada)}`
+    // An unbound token naming a team in the configured header is refused, as with X-Tenant-Id.
+    const named = await send('GET', '/api/projects', {
+      authorization: bearer,
+      headers: { 'x-team-id': acme.id },
+      cookie: '',
+    })
+    expect(named.response?.status).toBe(403)
+    // The default header is not the app's header any more: it asks for nothing.
+    const other = await send('GET', '/api/projects', {
+      authorization: bearer,
+      tenant: acme.id,
+      cookie: '',
+    })
+    expect(other.response).toBeUndefined()
+    expect(other.tenant).toBeUndefined()
+  })
+
+  test('a header value that is not a header name stops the boot with the fix', async () => {
+    await expect(boot({ header: 'X Tenant: evil' })).rejects.toThrow(/config\/tenancy\.ts: header/)
   })
 })
