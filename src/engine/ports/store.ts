@@ -17,9 +17,23 @@
  *   write (CONSISTENCY #117, auth#35). Locking reads see the latest commit at every isolation
  *   level; a plain read under REPEATABLE READ or SERIALIZABLE sees the transaction's older
  *   snapshot, and two writers could both pass. Where the database reports a serialization
- *   conflict instead, the store retries the whole transaction (it is idempotent) a few times, then
- *   fails closed with the error. Every future operation that takes a way to sign in away
- *   (unlinking a social account, RFC-0025) must lock the same user row.
+ *   conflict or picks the guard as a deadlock victim instead (PostgreSQL `40001`/`40P01`,
+ *   MySQL/MariaDB `ER_LOCK_DEADLOCK`, auth#38), the store retries the whole transaction (it is
+ *   idempotent) a few times, then fails closed with the error. Every future operation that takes
+ *   a way to sign in away (unlinking a social account, RFC-0025) must lock the same user row.
+ * - **Call the guards outside an app transaction.** Outside one, the guard owns its transaction
+ *   and retries it. Inside one:
+ *   - the MySQL/MariaDB store runs it once and the error goes up: a deadlock there rolls back the
+ *     WHOLE outer transaction, so a repeat would run outside any transaction, without its locks.
+ *     The app must stop writing in that transaction and retry the whole of it, on
+ *     `ER_LOCK_DEADLOCK` (1213) or, until framework#65 is fixed, `ER_SP_DOES_NOT_EXIST` (1305),
+ *     which is what surfaces today when the framework's savepoint rollback fails after the deadlock;
+ *   - the PostgreSQL store may retry inside the app's savepoint. That is safe: PostgreSQL rolls
+ *     back to the savepoint and keeps the outer transaction and its locks, so the retry still runs
+ *     inside it (under REPEATABLE READ or SERIALIZABLE it usually fails again and the error goes
+ *     up after the last attempt).
+ *   - Open transactions with the connection's `transaction()`, never a raw `BEGIN` (for example
+ *     inside `db.session()`): only transactions it opened are seen by `inTransaction()`.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.
@@ -302,6 +316,7 @@ export interface AuthStore {
    * one of the `counted` credentials other than this passkey (a password, another passkey).
    * Atomic (auth#35): the check and the delete run under one per-user lock, so two removals at
    * once (or a removal and any other operation that takes a way in away) cannot both pass it.
+   * Call it outside an app transaction: only there can a deadlock be retried (see the rules above).
    *
    * Resolves `'not-found'` when the passkey is not `userId`'s (or the user does not exist), and
    * `'last-sign-in-method'` when it is their last counted way in; neither changes anything. With
@@ -355,7 +370,8 @@ export interface AuthStore {
   removeMember(teamId: string, userId: string): Promise<void>
   /**
    * Change a member's role (`null` removes them), atomically refusing when it would leave the team
-   * with no admin.
+   * with no admin. Call it outside an app transaction: only there can a deadlock be retried (see
+   * the rules above).
    */
   changeMemberRole(
     teamId: string,
@@ -367,7 +383,7 @@ export interface AuthStore {
    * transaction, under the same last-owner guard as `changeMemberRole(teamId, userId, null)`.
    * `'not-found'` and `'last-admin'` change nothing; a failure part-way changes nothing either
    * (retry it). On a schema without the 0.5.3 token columns only the member row goes (no token can
-   * be bound there).
+   * be bound there). Call it outside an app transaction, like `changeMemberRole`.
    */
   removeMemberWithTokens(teamId: string, userId: string): Promise<'ok' | 'not-found' | 'last-admin'>
   /**
