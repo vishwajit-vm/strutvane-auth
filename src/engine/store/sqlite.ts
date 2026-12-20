@@ -27,6 +27,7 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
@@ -138,6 +139,8 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -152,6 +155,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -233,6 +237,10 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     db.prepare(sql).all(...params) as Row[]
   const run = (sql: string, ...params: SQLInputValue[]): number =>
     Number(db.prepare(sql).run(...params).changes)
+  // The "another owner remains" check is part of the write: SQLite runs the statement under the
+  // database write lock, so two connections demoting each other cannot both pass it.
+  const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
+    WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
   const tx = (fn: () => void): void => {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -462,9 +470,7 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
 
     async addToken(t) {
-      run(
-        `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      const values = [
         t.id,
         t.userId,
         t.name,
@@ -473,7 +479,22 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         t.createdAt,
         t.lastUsedAt,
         t.expiresAt,
-      )
+      ]
+      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
+      if (t.teamId)
+        run(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at, team_id, team_member_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...values,
+          t.teamId,
+          t.teamMemberSeq ?? null,
+        )
+      else
+        run(
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...values,
+        )
     },
     async findTokenByDigest(digest) {
       const row = get('SELECT * FROM personal_access_tokens WHERE token = ?', digest)
@@ -495,6 +516,18 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run('DELETE FROM personal_access_tokens WHERE user_id = ?', userId)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return run(
+          'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+          userId,
+          teamId,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {
@@ -565,11 +598,41 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
       })
       return changed
     },
+    async removeMemberWithTokens(teamId, userId) {
+      let outcome: 'ok' | 'not-found' | 'last-admin' = 'not-found'
+      // One write transaction: a failing token delete rolls the member row back too.
+      tx(() => {
+        if (
+          run(
+            `DELETE FROM team_members WHERE team_id = ? AND user_id = ? AND ${keepsAdmin}`,
+            teamId,
+            userId,
+          ) === 1
+        ) {
+          outcome = 'ok'
+          try {
+            run(
+              'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+              userId,
+              teamId,
+            )
+          } catch (error) {
+            // Not migrated to 0.5.3: no token can be bound, nothing to delete.
+            if (!isMissingTokenTeamColumn(error)) throw error
+          }
+          return
+        }
+        outcome = get(
+          'SELECT 1 AS x FROM team_members WHERE team_id = ? AND user_id = ?',
+          teamId,
+          userId,
+        )
+          ? 'last-admin'
+          : 'not-found'
+      })
+      return outcome
+    },
     async changeMemberRole(teamId, userId, role) {
-      // The "another admin remains" check is part of the write: SQLite runs the statement under the
-      // database write lock, so two connections demoting each other cannot both pass it.
-      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-        WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
       const changed =
         role === null
           ? run(

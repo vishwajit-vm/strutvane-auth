@@ -3,7 +3,7 @@
  * connections genuinely run in parallel. PGlite (the unit suites) runs one statement at a time,
  * so the races of CONSISTENCY #117 can only be shown here.
  */
-import pg from 'pg'
+import type pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { manualClock } from '../../src/engine/ports/clock.ts'
 import type { AuthStore, UserRecord } from '../../src/engine/ports/store.ts'
@@ -15,7 +15,13 @@ import {
 } from '../../src/engine/store/postgres.ts'
 import { Browser, harness, PASSWORD, rejectsWith, START } from '../engine/helpers/harness.ts'
 import { authSchema } from '../support/auth-schema.ts'
-import { createDatabase, ignoreForcedDrop, type TestDatabase } from './helpers.ts'
+import {
+  closePool,
+  createDatabase,
+  ignoreForcedDrop,
+  type TestDatabase,
+  testPool,
+} from './helpers.ts'
 
 let db: TestDatabase
 let client: PostgresClient
@@ -37,8 +43,7 @@ const user = (id: string): UserRecord => ({
 
 /** A second, independent pool on the same database: another app instance. */
 function instance(): AuthStore {
-  const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
-  pool.on('error', ignoreForcedDrop)
+  const pool = testPool({ connectionString: db.url(), max: 4 })
   pools.push(pool)
   return postgresAuthStore(pgPoolClient(pool))
 }
@@ -52,7 +57,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  for (const pool of pools) await pool.end().catch(() => undefined)
+  for (const pool of pools) await closePool(pool)
   await db?.drop()
 })
 
@@ -176,7 +181,7 @@ describe('PostgreSQL store on a real server: races (#117)', () => {
   it('counters are shared and atomic across instances', async () => {
     const clock = manualClock(START)
     const counters = Array.from({ length: 4 }, () => {
-      const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
+      const pool = testPool({ connectionString: db.url(), max: 4 })
       pools.push(pool)
       return postgresCounterStore(pgPoolClient(pool), clock)
     })
@@ -190,7 +195,7 @@ describe('PostgreSQL store on a real server: races (#117)', () => {
 
 describe('PostgreSQL store on a real server: failure handling', () => {
   it('a failed transaction rolls back and returns its connection to the pool', async () => {
-    const pool = new pg.Pool({ connectionString: db.url(), max: 1 })
+    const pool = testPool({ connectionString: db.url(), max: 1 })
     pools.push(pool)
     const tx = pgPoolClient(pool)
     await expect(
@@ -208,7 +213,7 @@ describe('PostgreSQL store on a real server: failure handling', () => {
   })
 
   it('a database that is down fails the call (closed), never a silent success', async () => {
-    const pool = new pg.Pool({
+    const pool = testPool({
       connectionString: 'postgres://nobody:wrong@127.0.0.1:1/none',
       connectionTimeoutMillis: 2000,
     })
@@ -221,7 +226,7 @@ describe('PostgreSQL store on a real server: failure handling', () => {
 
 describe('the engine end to end on a real server', () => {
   it('signs up, signs in, rotates sessions and limits across instances', async () => {
-    const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
+    const pool = testPool({ connectionString: db.url(), max: 4 })
     pools.push(pool)
     const shared = pgPoolClient(pool)
     const clock = manualClock(START)
@@ -260,5 +265,39 @@ describe('the engine end to end on a real server', () => {
     )
     await one.auth.idle()
     await two.auth.idle()
+  })
+})
+
+describe('test pools (helpers): nothing of ours is open when a database is dropped', () => {
+  // CI 2026-12-20: `pool.end()` resolved before its idle clients' sockets closed, the forced drop
+  // terminated them (57P01), and pools without an `error` listener crashed the run.
+  it('after closePool, a forced drop of the database reaches no client of the pool', async () => {
+    const scratch = await createDatabase()
+    const errors: Error[] = []
+    try {
+      const pool = testPool({ connectionString: scratch.url(), max: 3 })
+      pool.on('error', (error) => void errors.push(error))
+      const clients = await Promise.all([pool.connect(), pool.connect(), pool.connect()])
+      for (const c of clients) c.release()
+      expect(pool.idleCount).toBe(3)
+      await closePool(pool)
+      expect(pool.totalCount).toBe(0)
+      await closePool(pool) // twice is safe
+    } finally {
+      // Terminates whatever is still connected to it (57P01).
+      await scratch.drop()
+    }
+    // Give a late termination message time to arrive: there must be none.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(errors).toEqual([])
+  })
+
+  it('ignoreForcedDrop ignores only the forced-drop termination', () => {
+    expect(() =>
+      ignoreForcedDrop(Object.assign(new Error('terminated'), { code: '57P01' })),
+    ).not.toThrow()
+    expect(() => ignoreForcedDrop(Object.assign(new Error('other'), { code: '08006' }))).toThrow(
+      'other',
+    )
   })
 })

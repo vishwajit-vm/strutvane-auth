@@ -42,7 +42,30 @@ export function memoryAuthStore(): AuthStore {
   const tokens = new Map<string, TokenRecord>()
   const teams = new Map<string, TeamRecord>()
   const members = new Map<string, MemberRecord>()
+  // `team_members.seq`: a new row gets the next number; a role change keeps it (as in SQL).
+  let memberSeq = 0
+  const withSeq = (m: MemberRecord): MemberRecord => {
+    const existing = members.get(mKey(m.teamId, m.userId))
+    memberSeq++
+    return { ...m, seq: existing?.seq ?? memberSeq }
+  }
   const invitations = new Map<string, InvitationRecord>()
+  /** The last-owner guarded role change; synchronous between the check and the write. */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+  ): 'ok' | 'not-found' | 'last-admin' => {
+    const m = members.get(mKey(teamId, userId))
+    if (!m) return 'not-found'
+    const otherAdmin = [...members.values()].some(
+      (o) => o.teamId === teamId && o.userId !== userId && o.role === TEAM_OWNER_ROLE,
+    )
+    if (m.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherAdmin) return 'last-admin'
+    if (role === null) members.delete(mKey(teamId, userId))
+    else members.set(mKey(teamId, userId), { ...m, role })
+    return 'ok'
+  }
   const otKey = (digest: string, purpose: OneTimePurpose): string => `${purpose}:${digest}`
   const mKey = (teamId: string, userId: string): string => `${teamId}:${userId}`
 
@@ -176,6 +199,15 @@ export function memoryAuthStore(): AuthStore {
       if (!t || t.userId !== userId) return false
       return tokens.delete(id)
     },
+    async deleteTeamTokens(userId, teamId) {
+      let n = 0
+      for (const [id, t] of tokens)
+        if (t.userId === userId && t.teamId === teamId) {
+          tokens.delete(id)
+          n++
+        }
+      return n
+    },
     async deleteUserTokens(userId) {
       let n = 0
       for (const [id, t] of tokens)
@@ -189,7 +221,7 @@ export function memoryAuthStore(): AuthStore {
     async createTeam(team, owner) {
       if (team.slug !== null && [...teams.values()].some((t) => t.slug === team.slug)) return false
       teams.set(team.id, team)
-      members.set(mKey(owner.teamId, owner.userId), owner)
+      members.set(mKey(owner.teamId, owner.userId), withSeq(owner))
       return true
     },
     async findTeam(id) {
@@ -208,7 +240,7 @@ export function memoryAuthStore(): AuthStore {
       return [...members.values()].filter((m) => m.userId === userId)
     },
     async putMember(member) {
-      members.set(mKey(member.teamId, member.userId), member)
+      members.set(mKey(member.teamId, member.userId), withSeq(member))
     },
     async removeMember(teamId, userId) {
       members.delete(mKey(teamId, userId))
@@ -228,16 +260,15 @@ export function memoryAuthStore(): AuthStore {
       return changed
     },
     async changeMemberRole(teamId, userId, role) {
-      // Synchronous between the check and the write: atomic within the process.
-      const m = members.get(mKey(teamId, userId))
-      if (!m) return 'not-found'
-      const otherAdmin = [...members.values()].some(
-        (o) => o.teamId === teamId && o.userId !== userId && o.role === TEAM_OWNER_ROLE,
-      )
-      if (m.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherAdmin) return 'last-admin'
-      if (role === null) members.delete(mKey(teamId, userId))
-      else members.set(mKey(teamId, userId), { ...m, role })
-      return 'ok'
+      return changeRole(teamId, userId, role)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      // One synchronous step (no await between): the row and its tokens go together.
+      const outcome = changeRole(teamId, userId, null)
+      if (outcome === 'ok')
+        for (const [id, t] of tokens)
+          if (t.userId === userId && t.teamId === teamId) tokens.delete(id)
+      return outcome
     },
     async addInvitation(invitation) {
       invitations.set(invitation.id, invitation)

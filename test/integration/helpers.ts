@@ -9,14 +9,57 @@ export const TENANT_B = '0190f2a0-0000-7000-8000-0000000000b1'
 export const PER_TENANT = 5
 
 /**
- * Every test file ends with `DROP DATABASE … WITH (FORCE)`, which terminates the idle pooled
- * connections still open on it (SQLSTATE 57P01). A pg.Pool without an `error` listener turns
- * that expected termination into an unhandled error that fails the run, so test pools ignore
- * exactly that code; any other error is re-thrown and still fails loudly.
+ * Every test file ends with `DROP DATABASE … WITH (FORCE)`, which terminates the connections
+ * still open on it (SQLSTATE 57P01). A pg.Pool without an `error` listener turns that termination
+ * into an uncaught exception that fails the whole run, so test pools ignore exactly that code; any
+ * other error is re-thrown and still fails loudly.
  */
 export function ignoreForcedDrop(error: Error & { code?: string }): void {
   if (error.code === '57P01') return
   throw error
+}
+
+/** The clients each test pool has open, so {@link closePool} can wait for their sockets. */
+const openClients = new WeakMap<pg.Pool, Set<pg.PoolClient>>()
+
+/**
+ * A pg.Pool for integration tests. Always create pools through this (never `new pg.Pool`): it
+ * attaches {@link ignoreForcedDrop} and tracks the pool's clients for {@link closePool}.
+ *
+ * Why: `pool.end()` resolves as soon as the pool has *asked* its idle clients to disconnect,
+ * before their sockets are closed. A `DROP DATABASE … WITH (FORCE)` right after it can still reach
+ * those half-closed connections; the server's 57P01 then goes through the client's idle listener
+ * to the pool's `error` event, which crashed the run (CI, 2026-12-20) for pools that had no
+ * listener.
+ */
+export function testPool(config: pg.PoolConfig): pg.Pool {
+  const pool = new pg.Pool(config)
+  pool.on('error', ignoreForcedDrop)
+  const open = new Set<pg.PoolClient>()
+  pool.on('connect', (client) => void open.add(client))
+  pool.on('remove', (client) => void open.delete(client))
+  openClients.set(pool, open)
+  return pool
+}
+
+/**
+ * Ends a pool made by {@link testPool} and waits until every one of its connections is really
+ * closed (each client's socket emitted `close`), so a database drop after it terminates nothing of
+ * ours. Bounded: after `withinMs` it fails with the number of connections still open. Safe to call
+ * twice.
+ */
+export async function closePool(pool: pg.Pool, withinMs = 30_000): Promise<void> {
+  if (!pool.ending) await pool.end()
+  const open = openClients.get(pool)
+  if (!open) return
+  const deadline = Date.now() + withinMs
+  while (open.size > 0) {
+    if (Date.now() > deadline)
+      throw new Error(
+        `${open.size} test database connection(s) still open ${withinMs} ms after pool.end(): a client was checked out and never released`,
+      )
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
 }
 
 export interface TestDatabase {
@@ -43,14 +86,13 @@ export async function createDatabase(): Promise<TestDatabase> {
     }
     return u.toString()
   }
-  const admin = new pg.Pool({ connectionString: url(), max: 4 })
-  admin.on('error', ignoreForcedDrop)
+  const admin = testPool({ connectionString: url(), max: 4 })
   return {
     name,
     url,
     admin,
     drop: async () => {
-      await admin.end().catch(() => undefined)
+      await closePool(admin)
       const cleanup = new pg.Client({ connectionString: adminUrl })
       await cleanup.connect()
       await cleanup.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)
@@ -109,9 +151,7 @@ export async function tenancyFixture(db: TestDatabase): Promise<TenancyFixture> 
     }
   }
   const pool = (role: string, max = 8) => {
-    const created = new pg.Pool({ connectionString: db.url(role, password), max })
-    created.on('error', ignoreForcedDrop)
-    return created
+    return testPool({ connectionString: db.url(role, password), max })
   }
   return { owner, runtime, bypass, password, pool }
 }

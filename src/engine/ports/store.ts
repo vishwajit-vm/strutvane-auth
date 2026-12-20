@@ -129,6 +129,18 @@ export interface TokenRecord {
   readonly createdAt: number
   readonly lastUsedAt: number | null
   readonly expiresAt: number | null
+  /**
+   * The one team this token may act in (`personal_access_tokens.team_id`, added in 0.5.3), or
+   * `null`/absent: no team at all. Stores write the column only for a bound token, so an app that
+   * has not run the 0.5.3 migration keeps working with unbound tokens.
+   */
+  readonly teamId?: string | null
+  /**
+   * The `team_members.seq` of the membership the token was bound through. The token acts in its
+   * team only while that SAME membership row exists: a member removed and added back gets a new
+   * row (a new seq), so a token bound before the removal never comes back to life.
+   */
+  readonly teamMemberSeq?: number | null
 }
 
 /** A team row. */
@@ -149,6 +161,12 @@ export interface MemberRecord {
   readonly teamId: string
   readonly userId: string
   readonly role: string
+  /**
+   * The row's key (`team_members.seq`), set by the store when it reads a membership; a role change
+   * keeps it, a removal and re-add gives a new one. Token team bindings compare it (B-19). A store
+   * that leaves it out makes every team-bound token refuse (fail closed).
+   */
+  readonly seq?: number | undefined
 }
 
 /** A team invitation row; the token is stored as a digest and bound to `email`. */
@@ -235,6 +253,11 @@ export interface AuthStore {
   /** Delete one of `userId`'s tokens; false when it does not belong to them. */
   deleteToken(userId: string, id: string): Promise<boolean>
   deleteUserTokens(userId: string): Promise<number>
+  /**
+   * Delete `userId`'s tokens bound to `teamId` (their membership ended). Resolves to the number
+   * deleted; 0 on a schema without the 0.5.3 token columns (no token can be bound there).
+   */
+  deleteTeamTokens(userId: string, teamId: string): Promise<number>
 
   // Teams
   /**
@@ -260,6 +283,14 @@ export interface AuthStore {
     userId: string,
     role: string | null,
   ): Promise<'ok' | 'not-found' | 'last-admin'>
+  /**
+   * End a membership: delete the member row AND that user's tokens bound to the team, in ONE
+   * transaction, under the same last-owner guard as `changeMemberRole(teamId, userId, null)`.
+   * `'not-found'` and `'last-admin'` change nothing; a failure part-way changes nothing either
+   * (retry it). On a schema without the 0.5.3 token columns only the member row goes (no token can
+   * be bound there).
+   */
+  removeMemberWithTokens(teamId: string, userId: string): Promise<'ok' | 'not-found' | 'last-admin'>
   /**
    * Rename a team role on every membership and pending invitation, in one transaction. Idempotent
    * (a second call changes nothing); resolves to the number of rows changed. Used to move teams

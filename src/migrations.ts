@@ -22,6 +22,7 @@ export const AUTH_MIGRATIONS: readonly string[] = Object.freeze([
   '2026_11_18_000001_add_auth_columns_to_users_table.ts',
   '2026_11_18_000002_create_auth_tables.ts',
   '2026_11_27_000001_create_auth_locks_table.ts',
+  '2026_12_19_000001_add_team_id_to_personal_access_tokens_table.ts',
 ])
 
 /**

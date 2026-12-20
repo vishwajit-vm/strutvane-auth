@@ -43,9 +43,15 @@ import type { AuthMail, AuthMailer } from '../engine/ports/mailer.ts'
 import type { AuthStore } from '../engine/ports/store.ts'
 import { memoryAuthStore, memoryCounterStore } from '../engine/store/memory.ts'
 import { isUserId } from '../engine/tokens/formats.ts'
+import { BEARER_SCHEME } from '../http/bearer.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
-import { TOKEN_ABILITIES_ATTR } from '../token-abilities.ts'
+import { tenantHeaderName } from '../tenancy/resolver.ts'
+import {
+  TOKEN_ABILITIES_ATTR,
+  TOKEN_TEAM_ATTR,
+  withoutTokenAttributes,
+} from '../token-abilities.ts'
 import {
   type ActorAttributes,
   type Authentication,
@@ -96,8 +102,20 @@ export interface NativeEngineOptions {
   readonly logger?: Pick<Logger, 'warn'>
   /** Unexpected failures (wire to the logger). Receives a context string and the error. */
   readonly onUnexpectedError?: ErrorReporter
-  /** Extra actor attributes for ABAC rules. `emailVerified` is always set by the engine. */
+  /**
+   * Extra actor attributes for ABAC rules. `emailVerified` is always set by the engine, and so are
+   * a token actor's `tokenAbilities` and `tokenTeam`: those two keys are dropped from what this
+   * returns, on token and session actors alike.
+   */
   readonly actorAttributes?: ActorAttributes
+  /**
+   * The header a token request names its team in: the same one the app's tenancy header resolver
+   * reads (`config/tenancy.ts` `header`; the provider passes it). Default `X-Tenant-Id`.
+   *
+   * @example
+   * createNativeEngine({ baseURL, tenantHeader: 'X-Team-Id', deliverPasswordReset })
+   */
+  readonly tenantHeader?: string
   /**
    * Roles outside any tenant. Default: the user's stored global roles (`user_roles`), else
    * `defaultRoles`. A function here replaces both (v1 compatibility). Names that are not role
@@ -152,8 +170,6 @@ export interface MemberInvitation {
 const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OWNER_ROLE = TEAM_OWNER_ROLE
-/** `Authorization: Bearer …` (the scheme is case-insensitive, RFC 6750). */
-const BEARER = /^\s*bearer(\s|$)/i
 
 /** Engine error → contract code. Anything not listed is unexpected (`internal_error`). */
 const CODE_MAP: Partial<Record<AuthErrorCode, IdentityErrorCode>> = {
@@ -258,6 +274,8 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       'native identity engine: a persistent store needs `appKey` (APP_KEY); a random key would sign everyone out on restart',
     )
   const proxies = trustedProxies(options.trustedProxies)
+  // Checked at boot: a header name that is not one stops the engine (fail closed).
+  const tenantHeader = tenantHeaderName(options.tenantHeader)
   const clock: Clock | undefined = options.clock ?? (options.now ? { now: options.now } : undefined)
   const report: ErrorReporter = (context, error) => {
     try {
@@ -287,9 +305,10 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       if (options.mailer) await options.mailer.send(mail)
     },
   }
+  const store = options.store ?? memoryAuthStore()
   const auth = createAuth({
     config,
-    store: options.store ?? memoryAuthStore(),
+    store,
     counters: options.counters ?? memoryCounterStore(clock),
     appKey: options.appKey ?? `base64:${randomBytes(32).toString('base64')}`,
     mailer,
@@ -360,7 +379,10 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     const extra = options.actorAttributes
       ? await options.actorAttributes({ userId: state.user.id, tenantId })
       : {}
-    const attrs = Object.freeze({ ...extra, emailVerified: state.user.emailVerified })
+    const attrs = Object.freeze({
+      ...withoutTokenAttributes(extra),
+      emailVerified: state.user.emailVerified,
+    })
     // Inside a team the actor holds only its membership role, and only when it is a tenant role of
     // this app (a stale or hand-written row with a platform role name grants nothing).
     const roles = state.team
@@ -398,35 +420,87 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
   }
 
   /**
-   * The actor of a personal access token (`Authorization: Bearer svp_…`): the token's user with
-   * their platform roles, acting outside any team, with the token's effective abilities in
-   * `attrs.tokenAbilities` (see token-abilities.ts). That list is a CEILING, never a grant: auth's
-   * PermissionProvider allows an action only when the policy or role map allows it AND an ability
-   * covers it (Sanctum's `policy AND tokenCan`). `null` for a missing, malformed, expired or
-   * revoked token.
+   * The team a token request asks for (B-19): `X-Tenant-Id` when it holds a team id, else the
+   * team the token is BOUND to (`auth:token:create --team`), else none. A malformed header is
+   * ignored, as for every other caller.
    */
-  const tokenActor = async (authorization: string): Promise<Actor | null> => {
+  const requestedTeam = (request: Request, bound: string | null): string | undefined => {
+    const header = request.headers.get(tenantHeader)?.trim().toLowerCase()
+    if (header !== undefined && UUID.test(header)) return header
+    return bound ?? undefined
+  }
+
+  /**
+   * The team a token request may act in: only the team the token is bound to, only through the
+   * SAME membership row it was bound through (re-read on every request: a removed member's token
+   * loses the team at once, and adding the member back, even with another role, never revives
+   * it), only with teams on. `undefined` for anything else: an unbound token (every token made
+   * before 0.5.3), a header naming another team, or a membership that is gone or newer.
+   */
+  const tokenTeam = async (
+    requested: string | undefined,
+    bound: string | null,
+    memberSeq: number | null,
+    userId: string,
+  ): Promise<{ readonly id: string; readonly role: string } | undefined> => {
+    if (!config.features.teams || requested === undefined || requested !== bound) return undefined
+    const member = await store.findMember(requested, userId)
+    if (!member || memberSeq === null || member.seq !== memberSeq) return undefined
+    if (!(await store.findTeam(requested))) return undefined
+    return { id: requested, role: member.role }
+  }
+
+  /**
+   * The actor of a personal access token (`Authorization: Bearer svp_…`): the token's user, with
+   * the token's effective abilities in `attrs.tokenAbilities` (see token-abilities.ts). That list
+   * is a CEILING, never a grant: auth's PermissionProvider allows an action only when the policy
+   * or role map allows it AND an ability covers it (Sanctum's `policy AND tokenCan`).
+   *
+   * Teams (B-19): a token acts in a team only when it is bound to it and its user is still a
+   * member; then with the membership's role ONLY (never a platform role inside a team), the same
+   * actor a session in that team gets. When the request asks for a team it may not act in, the
+   * actor carries no team and no role, and `attrs.tokenTeam` names the team asked for, so tenant
+   * resolution resolves it and the request is refused (403). Without a team asked for, the token
+   * acts outside any team with its user's platform roles, exactly as before 0.5.3. `null` for a
+   * missing, malformed, expired or revoked token.
+   */
+  const tokenActor = async (authorization: string, request: Request): Promise<Actor | null> => {
     const token = await auth.tokens.authenticate(authorization)
     if (!token) return null
-    const roles = await globalRolesFor({
-      id: token.user.id,
-      email: token.user.email,
-      roles: await auth.system.rolesOf(token.user.id),
-    })
+    const bound = config.features.teams ? token.token.teamId : null
+    const requested = config.features.teams ? requestedTeam(request, bound) : undefined
+    const team = await tokenTeam(requested, bound, token.teamMemberSeq, token.user.id)
+    // Inside a team only a tenant role of this app counts (a stale row grants nothing); a team
+    // asked for but refused gets no role at all (fail closed). A team-bound token in an app whose
+    // teams are now off gets no role either: it was made for a team, never for platform access.
+    const roles = team
+      ? config.tenantRoles.includes(team.role)
+        ? [team.role]
+        : []
+      : requested !== undefined || token.token.teamId !== null
+        ? []
+        : await globalRolesFor({
+            id: token.user.id,
+            email: token.user.email,
+            roles: await auth.system.rolesOf(token.user.id),
+          })
     const extra = options.actorAttributes
-      ? await options.actorAttributes({ userId: token.user.id, tenantId: undefined })
+      ? await options.actorAttributes({ userId: token.user.id, tenantId: team?.id })
       : {}
-    return Object.freeze({
+    const actor = {
       id: token.user.id,
       type: 'user' as const,
-      // Set last, so an app's actorAttributes can never replace the token's ceiling.
+      // Set last, so an app's actorAttributes can never replace the token's ceiling or team.
       attrs: Object.freeze({
-        ...extra,
+        ...withoutTokenAttributes(extra),
         emailVerified: token.user.emailVerifiedAt !== null,
         [TOKEN_ABILITIES_ATTR]: Object.freeze([...token.effective]),
+        // Always set by the engine (null: no team asked for), never by the app.
+        [TOKEN_TEAM_ATTR]: requested ?? null,
       }),
       roles: Object.freeze([...roles]),
-    })
+    }
+    return Object.freeze(team ? { ...actor, tenantId: team.id } : actor)
   }
 
   const signedInActor = async (req: AuthRequest): Promise<{ readonly actor: Actor }> => {
@@ -448,9 +522,9 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       // never touches cookies, so a junk or revoked token next to a stolen cookie gets nobody
       // (the framework's own session lookup follows the same rule).
       const authorization = request.headers.get('authorization')
-      if (authorization !== null && BEARER.test(authorization)) {
+      if (authorization !== null && BEARER_SCHEME.test(authorization)) {
         try {
-          return { actor: await tokenActor(authorization), headers: new Headers() }
+          return { actor: await tokenActor(authorization, request), headers: new Headers() }
         } catch (error) {
           report('authenticate', error)
           return { actor: null, headers: new Headers() }

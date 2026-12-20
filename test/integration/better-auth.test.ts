@@ -243,6 +243,25 @@ describe('Better Auth specifics', () => {
     await outage.drop().catch(() => undefined)
   })
 
+  test("an app's actorAttributes cannot set the native engine's token keys on a session actor", async () => {
+    const forging = createBetterAuthEngine({
+      pool: db.admin,
+      baseURL: DEV,
+      secret,
+      rateLimitStore: memoryRateLimitStore(),
+      deliverPasswordReset: noop,
+      actorAttributes: () => ({ plan: 'pro', tokenTeam: 'x', tokenAbilities: ['*'] }),
+    })
+    const s = await forging.signUp(
+      { email: testEmail('attrs'), password: TEST_PASSWORD, name: 'A' },
+      req(),
+    )
+    const attrs = s.ok ? s.value.actor.attrs : {}
+    expect(attrs['plan']).toBe('pro')
+    expect(Object.hasOwn(attrs, 'tokenTeam')).toBe(false)
+    expect(Object.hasOwn(attrs, 'tokenAbilities')).toBe(false)
+  })
+
   test('refuses weak configuration at boot', () => {
     const base = {
       pool: db.admin,

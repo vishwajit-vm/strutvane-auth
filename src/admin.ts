@@ -34,6 +34,7 @@ import { pathToFileURL } from 'node:url'
 import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
+import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
 import {
   type AppDatabaseSection,
   createAppIdentity,
@@ -96,6 +97,34 @@ export interface UserCreateResult {
   readonly emailVerification: boolean
   /** The app's global roles (config/auth.ts), so a caller can say which ones exist. */
   readonly availableRoles: readonly string[]
+  /** Whether the account belongs to a team now (a personal team with `teams.personal`). */
+  readonly inTeam: boolean
+}
+
+/** A personal access token as an operator sees it (never its digest). */
+export interface AdminTokenView {
+  readonly id: string
+  readonly name: string
+  readonly abilities: readonly string[]
+  /** Epoch milliseconds. */
+  readonly createdAt: number
+  readonly lastUsedAt: number | null
+  readonly expiresAt: number | null
+  /** The one team the token may act in, or `null`: no team (B-19). */
+  readonly teamId: string | null
+}
+
+/** What {@link IdentityAdmin.createToken} made. `plainText` is shown once and stored nowhere. */
+export interface AdminTokenCreated {
+  readonly userId: string
+  readonly email: string
+  readonly token: AdminTokenView
+  /** The secret itself: print it once, never log it. */
+  readonly plainText: string
+  /** Whether the app has teams on. */
+  readonly teams: boolean
+  /** The team the token is bound to (it reaches that team's data only), or `null`. */
+  readonly team: { readonly id: string; readonly slug: string | null; readonly name: string } | null
 }
 
 /** Password issue codes with a message of their own (anything else reads as `invalid`). */
@@ -259,6 +288,46 @@ export interface IdentityAdmin {
     readonly email: string
     readonly password: string
   }): Promise<PasswordSetResult>
+  /**
+   * Create a personal access token for an existing account (`node strut auth:token:create`,
+   * B-16): the operator's way to get a first token without signing in over HTTP. The settings
+   * route's rules apply (name, abilities within `tokens.abilities`, expiry within
+   * `tokens.maxExpiryDays`); `plainText` is returned once and stored nowhere. Unknown email, API
+   * tokens off or a refused value: an {@link IdentityAdminError} whose message says how to fix it,
+   * and nothing is written. Native engine only.
+   *
+   * `team` (a team's slug or id) binds the token to that one team, which the account must belong
+   * to now: only a bound token reaches team data (B-19), and only that team's, while the account
+   * stays a member. Without `team` the token reaches no team, as every token made before 0.5.3.
+   *
+   * @example
+   * ```ts
+   * const { plainText } = await idp.createToken({ email: 'ci@acme.test', name: 'CI', abilities: ['invoice.view'] })
+   * const forAcme = await idp.createToken({ email: 'ci@acme.test', name: 'Acme sync', team: 'acme' })
+   * ```
+   */
+  createToken(input: {
+    readonly email: string
+    readonly name: string
+    readonly abilities?: readonly string[]
+    readonly expiresInDays?: number
+    readonly team?: string
+  }): Promise<AdminTokenCreated>
+  /**
+   * An account's personal access tokens (never a secret). Native engine only.
+   *
+   * @example
+   * const tokens = await idp.listTokens({ email: 'ci@acme.test' })
+   */
+  listTokens(input: { readonly email: string }): Promise<readonly AdminTokenView[]>
+  /**
+   * Revoke one of an account's tokens; it stops working at once. An id that is not one of THIS
+   * account's tokens is refused like an unknown one. Native engine only.
+   *
+   * @example
+   * await idp.revokeToken({ email: 'ci@acme.test', id: tokenId })
+   */
+  revokeToken(input: { readonly email: string; readonly id: string }): Promise<void>
   close(): Promise<void>
 }
 
@@ -369,6 +438,7 @@ export async function openIdentityAdmin(
           verified: false,
           emailVerification: false,
           availableRoles: Object.freeze([]),
+          inTeam: false,
         })
       }
       const config = native.auth.config
@@ -412,6 +482,7 @@ export async function openIdentityAdmin(
         verified: created.emailVerifiedAt !== null,
         emailVerification: config.features.emailVerification,
         availableRoles: Object.freeze([...config.roles]),
+        inTeam: created.currentTeamId !== null,
       })
     },
     async ensureTenant(input) {
@@ -478,6 +549,118 @@ export async function openIdentityAdmin(
         tokensRevoked: outcome.removed.personalAccessTokens.length,
       })
     },
+    async createToken(input) {
+      const { native, user } = await tokenOwner(input.email)
+      const config = native.auth.config
+      let team: {
+        readonly id: string
+        readonly slug: string | null
+        readonly name: string
+      } | null = null
+      if (input.team !== undefined) {
+        if (!config.features.teams)
+          throw new IdentityAdminError('validation_failed', passwordMessage('token_team_teams_off'))
+        const ref = input.team.trim()
+        const found = UUID.test(ref)
+          ? await native.auth.system.findTeam(ref.toLowerCase())
+          : await native.auth.system.findTeamBySlug(ref)
+        // The same refusal for an unknown team and one the account is not in (checked below).
+        team = found ? { id: found.id, slug: found.slug, name: found.name } : null
+        if (team === null)
+          throw new IdentityAdminError(
+            'validation_failed',
+            passwordMessage('token_team_not_member', { email: user.email, team: ref }),
+          )
+      }
+      try {
+        const created = await native.auth.system.createToken({
+          userId: user.id,
+          name: input.name,
+          ...(input.abilities !== undefined && input.abilities.length > 0
+            ? { abilities: input.abilities }
+            : {}),
+          ...(input.expiresInDays !== undefined ? { expiresInDays: input.expiresInDays } : {}),
+          ...(team !== null ? { teamId: team.id } : {}),
+        })
+        return Object.freeze({
+          userId: user.id,
+          email: user.email,
+          token: Object.freeze({ ...created.token }),
+          plainText: created.plainText,
+          teams: config.features.teams,
+          team: team === null ? null : Object.freeze(team),
+        })
+      } catch (error) {
+        if (team !== null && isMissingTokenTeamColumn(error))
+          throw new IdentityAdminError('validation_failed', passwordMessage('token_team_migration'))
+        throw refusedToken(error, config, { email: user.email, team: input.team ?? '' })
+      }
+    },
+    async listTokens(input) {
+      const { native, user } = await tokenOwner(input.email)
+      try {
+        return Object.freeze(
+          (await native.auth.system.listTokens(user.id)).map((t) => Object.freeze({ ...t })),
+        )
+      } catch (error) {
+        throw refusedToken(error, native.auth.config)
+      }
+    },
+    async revokeToken(input) {
+      const { native, user } = await tokenOwner(input.email)
+      let revoked: boolean
+      try {
+        revoked = await native.auth.system.revokeToken({ userId: user.id, tokenId: input.id })
+      } catch (error) {
+        throw refusedToken(error, native.auth.config)
+      }
+      if (!revoked)
+        throw new IdentityAdminError(
+          'validation_failed',
+          passwordMessage('token_not_found', { email: user.email, id: input.id }),
+        )
+    },
     close: () => identity.close(),
   }
+
+  /** The native engine and the account a token command is about (refused before any write). */
+  async function tokenOwner(email: string) {
+    const native = identity.native
+    if (!native) throw new IdentitySetupError(passwordMessage('token_native_only'))
+    if (!native.auth.config.features.apiTokens)
+      throw new IdentityAdminError('validation_failed', passwordMessage('tokens_off'))
+    const user = await native.auth.system.findUserByEmail(email)
+    if (!user)
+      throw new IdentityAdminError('validation_failed', passwordMessage('not_found', { email }))
+    return { native, user }
+  }
+}
+
+/** An engine refusal of a token request as an {@link IdentityAdminError} that says how to fix it. */
+function refusedToken(
+  error: unknown,
+  config: {
+    readonly tokens: { readonly abilities: readonly string[]; readonly maxExpiryMs: number }
+  },
+  about: { readonly email: string; readonly team: string } = { email: '', team: '' },
+): unknown {
+  if (!(error instanceof AuthError)) return error
+  if (error.code === 'not_found')
+    return new IdentityAdminError('validation_failed', passwordMessage('tokens_off'))
+  if (error.code !== 'validation_failed') return error
+  const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
+  const field = issues[0]?.field
+  const message =
+    field === 'team'
+      ? passwordMessage('token_team_not_member', about)
+      : field === 'name'
+        ? passwordMessage('token_invalid_name')
+        : field === 'expiresInDays'
+          ? passwordMessage('token_invalid_expiry', {
+              max: Math.floor(config.tokens.maxExpiryMs / 86_400_000),
+            })
+          : passwordMessage('token_invalid_abilities', {
+              allowed: config.tokens.abilities.join(', '),
+            })
+  return new IdentityAdminError('validation_failed', message, issues)
 }

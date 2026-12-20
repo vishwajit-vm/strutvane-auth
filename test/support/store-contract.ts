@@ -153,6 +153,120 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.deletePasskey('u1', 'p1')).toBe(true)
   })
 
+  it('B-19: a token bound to a team keeps its team; an unbound one reads as no team', async () => {
+    const s = await make()
+    const base = {
+      userId: 'u1',
+      name: 'x',
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+    } as const
+    await s.addToken({ ...base, id: 't-free', digest: 'd-free' })
+    await s.addToken({ ...base, id: 't-null', digest: 'd-null', teamId: null })
+    await s.addToken({
+      ...base,
+      id: 't-team',
+      digest: 'd-team',
+      teamId: UUID_1,
+      teamMemberSeq: 42,
+    })
+    expect((await s.findTokenByDigest('d-team'))?.teamMemberSeq).toBe(42)
+    expect((await s.findTokenByDigest('d-free'))?.teamMemberSeq ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-free'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-null'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-team'))?.teamId).toBe(UUID_1)
+    const listed = await s.listTokens('u1')
+    expect(Object.fromEntries(listed.map((t) => [t.id, t.teamId ?? null]))).toEqual({
+      't-free': null,
+      't-null': null,
+      't-team': UUID_1,
+    })
+  })
+
+  it('B-19: removeMemberWithTokens ends a membership and its team-bound tokens together', async () => {
+    const s = await make()
+    const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
+    await s.createTeam(
+      { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 },
+      { teamId: UUID_1, userId: 'u1', role: 'owner' },
+    )
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const token = (id: string, userId: string, teamId?: string) => ({
+      id,
+      userId,
+      name: id,
+      digest: `d-${id}`,
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+    })
+    await s.addToken(token('a', 'u2', UUID_1))
+    await s.addToken(token('b', 'u2', OTHER_TEAM))
+    await s.addToken(token('c', 'u2'))
+    await s.addToken(token('d', 'u1', UUID_1))
+    const ids = async (userId: string) => (await s.listTokens(userId)).map((t) => t.id).sort()
+    // The last owner cannot go: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u1')).toBe('last-admin')
+    expect(await s.findMember(UUID_1, 'u1')).toBeDefined()
+    expect(await ids('u1')).toEqual(['d'])
+    // Not a member: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u3')).toBe('not-found')
+    // The member goes with their tokens bound to this team only.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    expect(await s.findMember(UUID_1, 'u2')).toBeUndefined()
+    expect(await ids('u2')).toEqual(['b', 'c'])
+    expect(await ids('u1')).toEqual(['d'])
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('not-found')
+  })
+
+  it("B-19: deleteTeamTokens deletes only that user's tokens bound to that team", async () => {
+    const s = await make()
+    const token = (id: string, userId: string, teamId?: string) => ({
+      id,
+      userId,
+      name: id,
+      digest: `d-${id}`,
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+    })
+    const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
+    await s.addToken(token('a', 'u1', UUID_1))
+    await s.addToken(token('b', 'u1', OTHER_TEAM))
+    await s.addToken(token('c', 'u1'))
+    await s.addToken(token('d', 'u2', UUID_1))
+    expect(await s.deleteTeamTokens('u1', UUID_1)).toBe(1)
+    expect(await s.deleteTeamTokens('u1', UUID_1)).toBe(0)
+    expect((await s.listTokens('u1')).map((t) => t.id).sort()).toEqual(['b', 'c'])
+    expect((await s.listTokens('u2')).map((t) => t.id)).toEqual(['d'])
+  })
+
+  it('B-19: a membership keeps its seq through role changes; removed and added back, it gets a new one', async () => {
+    const s = await make()
+    const team = { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 }
+    await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const first = (await s.findMember(UUID_1, 'u2'))?.seq
+    expect(typeof first).toBe('number')
+    expect((await s.findMember(UUID_1, 'u1'))?.seq).not.toBe(first)
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'viewer' })
+    expect(await s.changeMemberRole(UUID_1, 'u2', 'owner')).toBe('ok')
+    expect((await s.findMember(UUID_1, 'u2'))?.seq).toBe(first)
+    expect((await s.listMembers(UUID_1)).find((m) => m.userId === 'u2')?.seq).toBe(first)
+    expect((await s.listUserTeams('u2'))[0]?.seq).toBe(first)
+    await s.removeMember(UUID_1, 'u2')
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const again = (await s.findMember(UUID_1, 'u2'))?.seq
+    expect(typeof again).toBe('number')
+    expect(again).not.toBe(first)
+  })
+
   it('team slugs are unique: a taken slug creates nothing and resolves false', async () => {
     const s = await make()
     const owner = (teamId: string) => ({ teamId, userId: 'u1', role: 'admin' })

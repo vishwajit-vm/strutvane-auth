@@ -19,6 +19,13 @@ import { assertPasswordAllowed } from '../password/rules.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
 import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
+import {
+  mintToken,
+  type TokenInput,
+  type TokenTeamBinding,
+  type TokenView,
+  tokenView,
+} from './tokens.ts'
 
 /** The outcome of a membership change: `last-admin` when it would leave a team without an owner. */
 export type MembershipOutcome = 'ok' | 'last-admin' | 'not-found'
@@ -98,6 +105,13 @@ export interface SystemService {
    */
   findTeamBySlug(slug: unknown): Promise<TeamRecord | undefined>
   /**
+   * A team by id (`undefined` for an unknown or malformed id).
+   *
+   * @example
+   * const acme = await auth.system.findTeam(teamId)
+   */
+  findTeam(id: unknown): Promise<TeamRecord | undefined>
+  /**
    * Add a member or replace their role (idempotent). The role must be a team role of the app.
    * The last-owner guard is atomic: demoting the only owner answers `last-admin` and changes
    * nothing. `not-found` for an unknown team or user.
@@ -164,7 +178,49 @@ export interface SystemService {
     readonly userId: string
     readonly password: unknown
   }): Promise<SetPasswordOutcome>
+  /**
+   * Create a personal access token for a user from the server (`node strut auth:token:create`):
+   * an operator who can already run code next to the database, like Sanctum's `createToken` from
+   * tinker. Same rules as the settings route (name, abilities within `tokens.abilities`, expiry
+   * within `tokens.maxExpiryDays`) but without the session, the password confirmation and the
+   * rate limit (no client is involved; the caller authorises the caller). The plain text is
+   * returned ONCE; only its keyed digest is stored. `not_found` for an unknown user or with
+   * `apiTokens` off.
+   *
+   * `teamId` binds the token to one team the user belongs to NOW (checked here, and again on
+   * every request): only such a token reaches team data, and only that team's. Without it the
+   * token reaches no team. A team the user is not in, an unknown id, or teams off is
+   * `validation_failed` on `team`, the same answer for each.
+   *
+   * @example
+   * ```ts
+   * const { plainText } = await auth.system.createToken({ userId: ada.id, name: 'Nightly export' })
+   * const ci = await auth.system.createToken({ userId: ada.id, name: 'CI', teamId: acme.id })
+   * ```
+   */
+  createToken(
+    input: TokenInput & { readonly userId: string; readonly teamId?: unknown },
+  ): Promise<{ readonly plainText: string; readonly token: TokenView }>
+  /**
+   * A user's tokens as listed in settings (never a secret or digest). `not_found` with
+   * `apiTokens` off.
+   *
+   * @example
+   * const tokens = await auth.system.listTokens(ada.id)
+   */
+  listTokens(userId: string): Promise<readonly TokenView[]>
+  /**
+   * Revoke one of a user's tokens; `false` when the user holds no token with that id (someone
+   * else's token id answers the same). Emits `token.revoked`.
+   *
+   * @example
+   * await auth.system.revokeToken({ userId: ada.id, tokenId })
+   */
+  revokeToken(input: { readonly userId: string; readonly tokenId: string }): Promise<boolean>
 }
+
+/** A team id as the engine writes them (UUID). */
+const TEAM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** Every one-time purpose (a deleted user keeps none of them). */
 const ONE_TIME_PURPOSES: readonly OneTimePurpose[] = [
@@ -265,6 +321,10 @@ export function systemService(deps: AuthDeps): SystemService {
       return team
     },
 
+    async findTeam(id) {
+      return typeof id === 'string' && TEAM_ID.test(id) ? await deps.store.findTeam(id) : undefined
+    },
+
     async findTeamBySlug(value) {
       try {
         const slug = parseTeamSlug(value)
@@ -298,7 +358,13 @@ export function systemService(deps: AuthDeps): SystemService {
     },
 
     async removeMember(input) {
-      const outcome = await deps.store.changeMemberRole(input.teamId, input.userId, null)
+      // The membership and its team-bound tokens end together, in one store transaction (B-19):
+      // adding the user back later never revives a token (they are also tied to the membership
+      // row, see native.ts). A failure changes nothing and the caller can retry.
+      const outcome = await deps.store.removeMemberWithTokens(input.teamId, input.userId)
+      // Already gone (removed elsewhere, or by an older version that deleted tokens separately):
+      // finish the cleanup, idempotently.
+      if (outcome === 'not-found') await deps.store.deleteTeamTokens(input.userId, input.teamId)
       if (outcome === 'ok')
         await emit(deps, undefined, {
           type: 'team.member.changed',
@@ -354,6 +420,43 @@ export function systemService(deps: AuthDeps): SystemService {
         removed,
       })
       return { status: 'ok', user, removed }
+    },
+
+    async createToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      const user =
+        typeof input.userId === 'string' ? await deps.store.findUserById(input.userId) : undefined
+      if (!user) throw new AuthError('not_found')
+      let team: TokenTeamBinding | null = null
+      if (input.teamId !== undefined) {
+        const id = typeof input.teamId === 'string' ? input.teamId.trim().toLowerCase() : ''
+        const member =
+          deps.config.features.teams && TEAM_ID.test(id)
+            ? await deps.store.findMember(id, user.id)
+            : undefined
+        if (!member || !(await deps.store.findTeam(id)))
+          throw new AuthError('validation_failed', {
+            issues: [{ field: 'team', code: 'not_member' }],
+          })
+        team = { teamId: id, memberSeq: member.seq ?? null }
+      }
+      return mintToken(deps, undefined, user.id, input, team)
+    },
+
+    async listTokens(userId) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      return (await deps.store.listTokens(userId)).map(tokenView)
+    },
+
+    async revokeToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      if (!(await deps.store.deleteToken(input.userId, input.tokenId))) return false
+      await emit(deps, undefined, {
+        type: 'token.revoked',
+        userId: input.userId,
+        tokenId: input.tokenId,
+      })
+      return true
     },
 
     async listMembers(teamId) {

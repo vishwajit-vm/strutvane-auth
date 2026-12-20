@@ -89,10 +89,28 @@ export interface TeamService {
     req: AuthRequest,
     input: { readonly teamId: unknown; readonly email: unknown; readonly role: unknown },
   ): Promise<InvitationView>
+  /**
+   * The team's pending invitations (team owners only), oldest first, without their tokens.
+   * Expired ones are left out: their links no longer work.
+   *
+   * @example
+   * ```ts
+   * const pending = await auth.teams.invitations(req, { teamId })
+   * ```
+   */
   invitations(
     req: AuthRequest,
     input: { readonly teamId: unknown },
   ): Promise<readonly InvitationView[]>
+  /**
+   * Withdraw a pending invitation (team owners only): its link stops working at once. An id that
+   * is not a pending invitation of THIS team answers `not_found`, like an unknown one.
+   *
+   * @example
+   * ```ts
+   * await auth.teams.revokeInvitation(req, { teamId, invitationId })
+   * ```
+   */
   revokeInvitation(
     req: AuthRequest,
     input: { readonly teamId: unknown; readonly invitationId: unknown },
@@ -294,7 +312,7 @@ export function teamService(deps: AuthDeps): TeamService {
         to: email,
         teamName: team.name,
         role,
-        url: `${deps.config.appUrl}/team-invitations/${token}`,
+        url: `${deps.config.appUrl}${deps.config.links.invitationPath}/${token}`,
       })
       await emit(deps, req, {
         type: 'team.invitation.created',
@@ -308,22 +326,30 @@ export function teamService(deps: AuthDeps): TeamService {
     async invitations(req, input) {
       const active = await signedIn(req)
       const { team } = await ownerOf(active, input.teamId)
-      return (await deps.store.listInvitations(team.id)).map((i) => ({
-        id: i.id,
-        email: i.email,
-        role: i.role,
-        expiresAt: i.expiresAt,
-      }))
+      const now = deps.clock.now()
+      return (await deps.store.listInvitations(team.id))
+        .filter((i) => i.expiresAt > now)
+        .map((i) => ({ id: i.id, email: i.email, role: i.role, expiresAt: i.expiresAt }))
     },
 
     async revokeInvitation(req, input) {
       const active = await signedIn(req)
       const { team } = await ownerOf(active, input.teamId)
-      const invitation = (await deps.store.listInvitations(team.id)).find(
-        (i) => i.id === input.invitationId,
-      )
+      // Looked up among THIS team's invitations only: an owner of team A cannot withdraw (or
+      // learn about) team B's invitations by sending its id under team A's path.
+      const invitation =
+        typeof input.invitationId === 'string'
+          ? (await deps.store.listInvitations(team.id)).find((i) => i.id === input.invitationId)
+          : undefined
       if (!invitation) throw new AuthError('not_found')
-      await deps.store.consumeInvitation(invitation.id)
+      // Single use: of two concurrent revokes (or a revoke racing the accept) only one wins.
+      if (!(await deps.store.consumeInvitation(invitation.id))) throw new AuthError('not_found')
+      await emit(deps, req, {
+        type: 'team.invitation.revoked',
+        userId: active.user.id,
+        teamId: team.id,
+        invitationId: invitation.id,
+      })
     },
 
     async accept(req, input) {
@@ -391,11 +417,17 @@ export function teamService(deps: AuthDeps): TeamService {
       if (typeof input.userId !== 'string') throw new AuthError('not_found')
       const leaving = input.userId === active.user.id
       if (!leaving && member.role !== TEAM_OWNER_ROLE) throw new AuthError('forbidden')
-      const outcome = await deps.store.changeMemberRole(team.id, input.userId, null)
-      if (outcome === 'not-found') throw new AuthError('not_found')
+      // The membership and the user's tokens bound to this team end together, in one store
+      // transaction (B-19): being added back later must not revive a token. The removed user's
+      // current team is re-checked per request (current() returns null), so their sessions lose
+      // the team immediately without touching them here.
+      const outcome = await deps.store.removeMemberWithTokens(team.id, input.userId)
+      if (outcome === 'not-found') {
+        // Already gone: finish any token cleanup left behind (idempotent), then say so.
+        await deps.store.deleteTeamTokens(input.userId, team.id)
+        throw new AuthError('not_found')
+      }
       if (outcome === 'last-admin') throw new AuthError('last_admin')
-      // The removed user's current team is re-checked per request (current() returns null), so
-      // their sessions lose the team immediately without touching them here.
       await emit(deps, req, {
         type: 'team.member.changed',
         userId: active.user.id,

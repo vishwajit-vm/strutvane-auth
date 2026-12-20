@@ -95,6 +95,13 @@ export type AuthEvent =
       readonly invitationId: string
     })
   | (Base & {
+      /** An owner withdrew a pending invitation; its link stops working at once. */
+      readonly type: 'team.invitation.revoked'
+      readonly userId: string
+      readonly teamId: string
+      readonly invitationId: string
+    })
+  | (Base & {
       readonly type: 'team.invitation.accepted'
       readonly userId: string
       readonly teamId: string

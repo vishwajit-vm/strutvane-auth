@@ -1,3 +1,145 @@
+# fix/0.5.3-acceptance: @strutvane/auth 0.5.3 (2026-12-19)
+
+Fixes the auth defects of the 2026-12-15 acceptance run (hub
+`packages/_work/_acceptance/ACCEPTANCE-2026-12-15-nodocker-api-teams.md`). Started 2026-12-15
+(WIP 268d80c, fc70b0d, untested), finished and tested 2026-12-19.
+
+- **B-05 done:** `GET|DELETE {api}/auth/teams/:team/invitations[/:id]` (owners only; expired not
+  listed; revoke single use, event `tenant.invitation.revoked`; another team's id → 404).
+  Tests: `test/engine/teams.test.ts` (3 stores), `test/teams-api.test.ts`.
+- **B-06 done (auth side):** mail links to `{api}/auth/team-invitations/<token>` (provider default;
+  `links.invitationPath` overrides, `checkLinkPath` refuses hosts/queries/`..`); GET shows a page
+  (reveals and accepts nothing), the page's button / a JSON POST accepts. Team screens in
+  `@strutvane/ui` are still not built (ui's part of B-06); installer/README wording is ui/installer's.
+- **B-07 done:** `src/http/problem.ts` renders every auth answer in the framework's problem shape
+  (registry + catalogs, `instance`, `traceId` from the hook payload's `requestId` when the framework
+  sends one: framework 0.5.0 does not, so `traceId` appears only with a framework that does).
+  Invitation tokens are replaced by `{token}` in `instance`.
+- **B-08 done:** team commands' `hidden` is a getter reading `config/tenancy.ts` as text
+  (`tenancyEnabledInSource`; the WIP's JSON.parse never matched the skeleton's file).
+- **B-09 done (2 of 3):** `POST /teams` takes `slug`; `auth:user:create` says when the account is
+  in no team. The `last_admin` CODE is kept (stable code, RFC-0003); only its title says owner.
+- **B-16 done:** `auth:token:create|list|revoke` + `IdentityAdmin.createToken|listTokens|revokeToken`
+  + `auth.system.createToken|listTokens|revokeToken` (shared `mintToken`). Tests:
+  `test/token-commands.test.ts`. The Ready-box mention is the installer's part.
+- **B-19 done (opt-in binding, the coordinator's decision of 2026-12-19):** a token reaches team
+  data only when created bound to one team: new nullable `personal_access_tokens.team_id`
+  (additive migration `2026_12_19_000001_add_team_id_to_personal_access_tokens_table.ts`, in
+  `AUTH_MIGRATIONS`, not in the boot column check), set by `auth:token:create --team <slug|id>`,
+  `IdentityAdmin.createToken({ team })`, `auth.system.createToken({ teamId })` (membership checked
+  at creation; `validation_failed` on `team`). The settings route keeps making unbound tokens.
+  `native.ts`: header (valid UUID) else bound team = requested; acts only if requested == bound,
+  teams on, member now, team exists; else no tenant, roles `[]`, `attrs.tokenTeam` = requested.
+  Provider resolvers: session → `tokenTeamResolver` → header (service actors only), so a refused
+  team is a 403. Unbound / pre-0.5.3 tokens: no team (403 with a team header, as before without).
+  Stores write `team_id` only for bound tokens, so an unmigrated app keeps working; `--team` on an
+  unmigrated app says to run `auth:migration` + `migrate`. Tests: `test/token-teams.test.ts`,
+  `test/teams-api.test.ts` (B-19 provider wiring), `test/token-commands.test.ts` (`--team`,
+  refused teams, unmigrated schema), store contract (3 stores + MySQL/MariaDB integration).
+- Security review (agent, 2026-12-19): 0 critical/high; 2 lows fixed (token-name control chars,
+  token in `instance`); the medium (pre-0.5.3 tokens gaining team reach) is fixed by the binding
+  above: existing tokens keep their old access.
+
+- Gate 2026-12-20 on 1436fc4 (agent-reported): lint + typecheck clean; `vitest run --coverage`
+  71 files / 1,218 tests, coverage 94.82 / 90.46 / 95.57 / 96.31; `tsdown` build OK;
+  `npm run test:integration` (Docker) 8 files / 116 tests, no containers left. Two full
+  `npm run ci` runs each stopped on one 30 s load timeout in a file this change does not touch
+  or that passed alone (`team-commands` B-08 on 9b1c4c5, then made lighter in 1436fc4;
+  `engine/storage-failures` on 1436fc4, 9/9 alone), so the coverage numbers above come from
+  `vitest run --coverage --testTimeout=120000`. The coordinator's 3x gate is the real check.
+- Security review of 4082b19 (agent, 2026-12-20): 0 critical/high; every finding fixed on this
+  branch (f476a1c WIP, finished and tested in 21ad81b, e8f28fe, af60d31, 54df7b1):
+  1. A token holds only the membership it was bound through: new nullable
+     `personal_access_tokens.team_member_seq` (same 0.5.3 migration) = the `team_members.seq` at
+     binding; the engine compares it on every request, so a member removed and added back (any
+     role) never revives an old token. Every membership-ending path deletes that user's tokens
+     bound to that team (`teams.removeMember`, which is also "leave", and `system.removeMember`;
+     auth has no team deletion, and a token for a deleted team is refused by `findTeam`;
+     `forgetUser` already deletes all tokens). `team_members` has no `created_at`, so the row key is
+     used instead of a timestamp compare. Tests: store contract (seq kept on role change, new on
+     re-add; `deleteTeamTokens`), `token-teams` attack tests (re-add through the engine and behind
+     it), `engine/teams` (remove, leave, last owner, system path), `token-commands`.
+  2. A team-bound token with teams off gets no roles (never platform roles). Test in `token-teams`.
+  3. `tokenTeam` is always set by the engine on token actors (`null` without a team);
+     `withoutTokenAttributes` strips `tokenTeam`/`tokenAbilities` from the app's `actorAttributes`
+     (token and session actors); `tokenTeamOf` needs both keys. Attack tests in `token-teams`.
+  4. README "Security notes": redact `/team-invitations/<token>` in proxy/CDN logs; auth's own
+     route-failure log names the pattern only (`problem-renderer` test, which now really reaches a
+     store failure); framework request log = framework#56.
+  5. `config/tenancy.ts` `header` (default `X-Tenant-Id`) feeds both the provider's
+     `headerResolver` and the engine's token team (`tenantHeaderName`, invalid name stops the
+     boot). Tests: `http-tenancy`, `teams-api`.
+  6. The invitation form's `_token` IS verified: the framework's CSRF check runs before auth's
+     hook and checks `_token` on cookie-carrying urlencoded posts (419 without/forged). Kept, and
+     pinned by `csrf-origins` (whole pipeline).
+- Gate 2026-12-20 on 54df7b1 (agent-reported, ONE run via the slot runner): `npm ci` + `npm run ci`
+  exit 0: 71 files / 1,239 tests, coverage 94.84 / 90.43 / 95.59 / 96.35, build OK.
+  `npm run test:integration` (Docker) 8 files / 120 tests, no containers or volumes left.
+- Follow-up review of e6a258d (coordinator, 2026-12-20): items 1-5 closed, no medium+. Done:
+  - L-1 (e6e963f): new store operation `removeMemberWithTokens` (memory, SQLite, PostgreSQL with a
+    savepoint for the unmigrated schema, MySQL/MariaDB): member row + that user's tokens bound to the
+    team in ONE transaction under the last-owner guard. `teams.removeMember` (remove/leave) and
+    `system.removeMember` use it; on `not-found` both still run `deleteTeamTokens` (idempotent
+    cleanup). The event is emitted after the removal commits; a failing token delete rolls the
+    removal back, so there is nothing to announce until the retry succeeds. Tests: store contract
+    (3 stores + MySQL/MariaDB integration), SQLite and PGlite triggers that fail the token delete
+    once (both rows kept, retry removes both), unmigrated schema (SQLite + PGlite), a cleanup that
+    fails once then succeeds (`token-teams`), the team route's not-found cleanup (`engine/teams`).
+  - L-3 (7856797): tenant header must match `^[A-Za-z0-9-]{1,64}$` (message says so) and may not be a
+    reserved header (authorization, proxy-authorization, cookie, host, forwarded, x-forwarded-*,
+    x-real-*, cf-*, x-xsrf-token, x-csrf-token, x-request-id, x-correlation-id, connection, te,
+    upgrade, transfer-encoding, content-*). Tests: `http-tenancy`.
+  - I-1 (91f49bf): the Better Auth adapter strips the token keys too (integration test).
+  - I-2 (8befaa5): `withoutTokenAttributes` uses `Object.fromEntries` (`__proto__` test).
+  - I-3 (aea44a4, 00a1d25): `isMissingTokenTeamColumn` matches PostgreSQL 42703, MySQL errno 1054 /
+    `ER_BAD_FIELD_ERROR`, node:sqlite's exact messages, only for the 0.5.3 columns, through `cause`
+    (`test/store-columns.test.ts` with real SQLite + PGlite errors); the code scan allow-lists the
+    two driver codes.
+  - L-2 deferred: issue https://github.com/vishwajit-vm/strutvane-auth/issues/32 (per-membership id).
+- **I-4, databases that ran the earlier 0.5.3 migration (acceptance/demo apps only, never
+  released):** the migration `2026_12_19_000001_add_team_id_to_personal_access_tokens_table` was
+  changed in place (it now also adds `team_member_seq`). A database that already ran the earlier
+  version records it as applied and lacks `team_member_seq`: binding a token then fails with the
+  "run auth:migration + migrate" message. Fix such a database with `node strut migrate:rollback --step=1`
+  when that migration is the most recently applied one (check `node strut migrate:status`), then
+  `node strut migrate`; otherwise `node strut migrate:fresh` (drops all data). Not in the CHANGELOG: no released version had it.
+- Gate 2026-12-20 on 00a1d25 (agent-reported, via the slot runner): `npm ci` + `npm run ci` exit
+  0: 72 files / 1,251 tests, coverage 94.91 / 90.52 / 95.62 / 96.42, build OK (the first run on
+  e72bef7 failed only on the error-code scan of the new driver codes, fixed in 00a1d25).
+  `npm run test:integration` (Docker) on e72bef7: 8 files / 123 tests, no containers or volumes
+  left (00a1d25 changes a unit test only).
+- **Test flakes fixed (304f8a3, 2026-12-20, test-only, no changeset):**
+  1. `test/app-database.test.ts` "PostgreSQL in the CLI" got `{}` from the recording server once in
+     the coordinator's 3x gate. Cause: the recording server runs in the same process as the pg
+     client; a worker stalled longer than `CONNECT_TIMEOUT_MS` (10 s) lets the client's connect
+     timer fire before the server reads the startup message. Reproduced by blocking the loop 10.5 s
+     after the server accepts (partial record, "Connection terminated due to connection timeout").
+     Not an SSLRequest (one plain connection, no TLS; checked) and not a second connection. Fix:
+     both PostgreSQL tests (CLI and provider) fake `setTimeout`/`clearTimeout` while connecting
+     (`withoutConnectTimeout`) and wait for the first complete record (`credentials()`, bounded by a
+     real timer). The server also answers SSLRequest/GSSENCRequest with `N`, and `PG*` env vars are
+     cleared like `DB_*`/`APP_*`. With the 10.5 s stall injected, both tests pass. New helper
+     tests: SSLRequest + startup in one write, `credentials()` failure message.
+  2. CI integration (run 50600060010) passed 123/123 but failed on 4 unhandled 57P01 errors from
+     `postgres-store.test.ts`. Cause: `pool.end()` resolves before idle clients' sockets close, so
+     `DROP DATABASE … WITH (FORCE)` reached them, and the pools made in the counters / failure /
+     end-to-end tests had no `error` listener. Fix: every test pool comes from `testPool()`
+     (listener + client tracking) and `closePool()` waits until all sockets are closed (also used
+     by `createDatabase().drop()` and the tenancy file). Regression test: a forced drop after
+     `closePool` reaches no client of the pool.
+- Gate 2026-12-20 on 304f8a3 (agent-reported, via the slot runner): `npm ci`, then `npm run ci` 3x
+  exit 0: 72 files / 1,253 tests each, coverage 94.91 / 90.5 / 95.62 / 96.42.
+  `npm run test:integration` (Docker) once: 8 files / 125 tests, no unhandled errors, no
+  containers left. GitHub CI run 50602074432: integration green; `verify (windows-latest, node 26)`
+  failed on two 30 s timeouts in untouched SQLite tests (`team-commands` B-08,
+  `user-deletion` sqlite hook) that stalled together on that runner (4.3 s / 3.8 s on Windows
+  Node 24 in the same run); the next push runs CI again.
+- PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
+
+**Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
+**Next:** coordinator gate 3x, PR review, merge. Possible later: a team picker for tokens in the
+settings screen (needs ui + a route field; not in 0.5.3).
+
 # fix/0.5.1-db-engines: @strutvane/auth 0.5.1 (2026-12-13)
 
 Fixes the auth blockers of the 2026-12-13 no-Docker acceptance run (hub

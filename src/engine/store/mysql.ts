@@ -50,6 +50,7 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
@@ -171,6 +172,8 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -185,6 +188,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -307,6 +311,47 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     return row ? toUser(row) : undefined
   }
 
+  /**
+   * The last-owner guarded role change (`role` null removes the member). With `withTokens`, the
+   * removed member's tokens bound to this team are deleted in the SAME transaction: a failure
+   * rolls both back. MySQL/MariaDB undo only the failing statement on an unknown column, so a
+   * schema without the 0.5.3 columns just skips the token delete.
+   */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+    withTokens: boolean,
+  ): Promise<'ok' | 'not-found' | 'last-admin'> =>
+    // Lock every member row of the team first: a concurrent change on the same team waits here,
+    // then sees this one's result, so two owners can't demote each other at once (#117).
+    db.transaction(async () => {
+      const members = (
+        await rows(
+          sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
+        )
+      ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+      const member = members.find((m) => m.userId === userId)
+      if (member === undefined) return 'not-found'
+      const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+      if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+        return 'last-admin'
+      const where = all(exact('team_id', teamId), exact('user_id', userId))
+      await run(
+        role === null
+          ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
+          : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
+      )
+      if (withTokens)
+        try {
+          await run(
+            sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+          )
+        } catch (error) {
+          if (!isMissingTokenTeamColumn(error)) throw error
+        }
+      return 'ok'
+    })
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -516,12 +561,22 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     },
 
     async addToken(t) {
-      await run(
-        sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
-            VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-             ${t.lastUsedAt}, ${t.expiresAt})`,
-      )
+      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
+      if (t.teamId)
+        await run(
+          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}, ${id('team_id')},
+               ${id('team_member_seq')})
+              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+               ${t.lastUsedAt}, ${t.expiresAt}, ${t.teamId}, ${t.teamMemberSeq ?? null})`,
+        )
+      else
+        await run(
+          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
+              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+               ${t.lastUsedAt}, ${t.expiresAt})`,
+        )
     },
     async findTokenByDigest(digest) {
       const row = await first(
@@ -550,6 +605,16 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run(sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)}`)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return await run(
+          sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {
@@ -620,27 +685,10 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
       )
     },
     async changeMemberRole(teamId, userId, role) {
-      // Lock every member row of the team first: a concurrent change on the same team waits here,
-      // then sees this one's result, so two owners can't demote each other at once (#117).
-      return db.transaction(async () => {
-        const members = (
-          await rows(
-            sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
-          )
-        ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
-        const member = members.find((m) => m.userId === userId)
-        if (member === undefined) return 'not-found'
-        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
-        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
-          return 'last-admin'
-        const where = all(exact('team_id', teamId), exact('user_id', userId))
-        await run(
-          role === null
-            ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
-            : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
-        )
-        return 'ok'
-      })
+      return changeRole(teamId, userId, role, false)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      return changeRole(teamId, userId, null, true)
     },
     async addInvitation(i) {
       await run(
