@@ -12,7 +12,9 @@
  * actor's roles join each policy as extra allow rules: `(policy allows OR role grants) AND NOT
  * policy denies` (see `compileRoleMap` for the full semantics). A resource WITHOUT a policy is then
  * decided by the role map alone; its schema (needed for `own` grants and the in-tenant wildcard
- * bound) comes from `options.schemas`, and is otherwise unknown, so those fail closed.
+ * bound) comes from `options.schemas`, else from the framework's resource catalog
+ * (`options.catalog`; see catalog.ts), and is otherwise unknown, so those fail
+ * closed.
  *
  * A personal access token's actor (`attrs.tokenAbilities`, see token-abilities.ts) is held to its
  * abilities as a CEILING on top of everything above: an action is allowed only when the rules
@@ -27,11 +29,15 @@ import type {
   Permission,
   PermissionProvider,
   QueryFilter,
+  ResourceCatalog,
   ResourceRef,
 } from '@strutvane/framework/contracts'
 import { abilityGranted } from '../engine/services/tokens.ts'
 import { PolicyDefinitionError } from '../errors.ts'
 import { tokenAbilitiesOf } from '../token-abilities.ts'
+import { ActorAttributeError } from './bind.ts'
+import { remember } from './bounded.ts'
+import { catalogSchemas, recordForSchema } from './catalog.ts'
 import { FALSE } from './filter.ts'
 import { definePolicy, type Explanation, type ExtraGrant, type Policy } from './policy.ts'
 import { compileRoleMap, type RoleLayer, type RoleMapConfig } from './roles.ts'
@@ -74,6 +80,17 @@ export interface PermissionProviderOptions {
    * view the resource; they grant nothing by themselves.
    */
   readonly resourceFields?: Readonly<Record<string, readonly string[]>>
+  /**
+   * The framework's resource catalog (`ResourceCatalogToken`, framework 0.5.6+), read lazily on
+   * every check of a resource that has neither a policy nor a `schemas` entry: its tenant column,
+   * owner column and comparable columns become that resource's schema (see catalog.ts for the
+   * checks). Return `undefined` when none is bound: the resource is then unknown, as without
+   * this option. A policy's schema and `schemas` always win over it.
+   *
+   * @example
+   * catalog: () => (app.container.has(ResourceCatalogToken) ? app.make(ResourceCatalogToken) : undefined)
+   */
+  readonly catalog?: () => ResourceCatalog | undefined
 }
 
 const isLayer = (v: RoleMapConfig | RoleLayer): v is RoleLayer =>
@@ -105,23 +122,43 @@ export function createPermissionProvider(
   const schemas = new Map<string, ModelSchema>()
   for (const [resource, schema] of Object.entries(options.schemas ?? {}))
     schemas.set(resource, defineSchema(schema))
+  // A role-only resource's schema from the catalog: lazy (the schema is known only after boot),
+  // cached per description. Without a catalog, never anything (today's fail-closed behaviour).
+  const catalogSchema =
+    options.catalog === undefined ? () => undefined : catalogSchemas(options.catalog)
   const resourceFields = new Map<string, readonly string[]>()
   for (const [resource, fields] of Object.entries(options.resourceFields ?? {}))
     resourceFields.set(resource, Object.freeze([...fields]))
 
   /**
    * An empty policy for a resource that only the role map grants: the same combination engine
-   * (bound, validated, explainable), with no rules of its own. Built once per resource type;
-   * resource types come from app code (model names), never from clients.
+   * (bound, validated, explainable), with no rules of its own. Built once per resource type and
+   * schema. Types are normally model names, but any well-formed name a caller asks about with a
+   * wildcard grant lands here, so the cache is capped (`remember`, bounded.ts).
    */
   const roleOnly = new Map<string, Policy>()
-  const roleOnlyPolicy = (type: string): Policy => {
+  const roleOnlyPolicy = (type: string, schema: ModelSchema | undefined): Policy => {
     let policy = roleOnly.get(type)
-    if (!policy) {
-      policy = definePolicy(type, { schema: schemas.get(type) ?? UNKNOWN_SCHEMA }, () => undefined)
-      roleOnly.set(type, policy)
+    // A catalog schema changes when the app registers a new schema: rebuilt then, else reused.
+    if (!policy || policy.schema !== (schema ?? UNKNOWN_SCHEMA)) {
+      policy = definePolicy(type, { schema: schema ?? UNKNOWN_SCHEMA }, () => undefined)
+      remember(roleOnly, type, policy)
     }
     return policy
+  }
+
+  /**
+   * The schema the role map uses for a resource without a policy: an explicit `schemas` entry,
+   * else the catalog's description (checked), else unknown. `fromCatalog` marks the second case,
+   * whose records are read through {@link recordForSchema}.
+   */
+  const roleOnlySchema = (
+    type: string,
+  ): { schema: ModelSchema | undefined; fromCatalog: boolean } => {
+    const explicit = schemas.get(type)
+    if (explicit) return { schema: explicit, fromCatalog: false }
+    const described = catalogSchema(type)
+    return { schema: described, fromCatalog: described !== undefined }
   }
 
   /**
@@ -132,7 +169,9 @@ export function createPermissionProvider(
     actor: Actor | null,
     action: Permission,
     resourceType: string | undefined,
-  ): { policy: Policy; name: string; grants: readonly ExtraGrant[] } | { reason: string } => {
+  ):
+    | { policy: Policy; name: string; grants: readonly ExtraGrant[]; fromCatalog: boolean }
+    | { reason: string } => {
     const match = typeof action === 'string' ? PERMISSION.exec(action) : null
     if (!match) return { reason: 'default-deny:invalid-permission' }
     const [, type = '', name = ''] = match
@@ -143,10 +182,14 @@ export function createPermissionProvider(
     if (abilities !== undefined && !abilityGranted(abilities, action))
       return { reason: 'default-deny:token-ability' }
     const policy = byResource.get(type)
-    const grants = layer.grantsFor(actor, type, name, policy?.schema ?? schemas.get(type))
-    if (policy) return { policy, name, grants }
+    if (policy) {
+      const grants = layer.grantsFor(actor, type, name, policy.schema)
+      return { policy, name, grants, fromCatalog: false }
+    }
+    const { schema, fromCatalog } = roleOnlySchema(type)
+    const grants = layer.grantsFor(actor, type, name, schema)
     if (grants.length === 0) return { reason: 'default-deny:no-policy' }
-    return { policy: roleOnlyPolicy(type), name, grants }
+    return { policy: roleOnlyPolicy(type, schema), name, grants, fromCatalog }
   }
 
   const explain = (
@@ -163,7 +206,28 @@ export function createPermissionProvider(
         rules: [],
       }
     }
-    return r.policy.explain(actor, r.name, resource?.record, r.grants)
+    // A catalog resource's record is read as its described column types: a value the engine
+    // can't compare (an id past 32 bits, a string in an integer column) becomes unknown (null),
+    // which a role grant never matches, instead of a server error.
+    const record =
+      r.fromCatalog && resource?.record !== undefined
+        ? recordForSchema(r.policy.schema, resource.record)
+        : resource?.record
+    if (!r.fromCatalog) return r.policy.explain(actor, r.name, record, r.grants)
+    try {
+      return r.policy.explain(actor, r.name, record, r.grants)
+    } catch (error) {
+      // An actor id the described owner column can't hold (a non-UUID id on a uuid column): the
+      // `own` grant can't match it. A refusal, not a server error (the column came from the
+      // catalog, not from the app's own policy code, where this error points at a real bug).
+      if (!(error instanceof ActorAttributeError)) throw error
+      return {
+        resource: r.policy.resource,
+        action: r.name,
+        decision: deny('default-deny:actor-id-type'),
+        rules: [],
+      }
+    }
   }
 
   return Object.freeze({
@@ -188,8 +252,11 @@ export function createPermissionProvider(
         (name) => !('reason' in resolve(actor, `${resourceType}.${name}`, resourceType)),
       )
       if (!views) return Object.freeze(new Set<string>())
-      const fields = schemas.has(resourceType)
-        ? roleOnlyPolicy(resourceType).filterableFields(actor)
+      // Unchanged by the catalog: its aliases are not API fields (the framework maps them), and
+      // the readable fields of a generated resource come from resources.json.
+      const explicit = schemas.get(resourceType)
+      const fields = explicit
+        ? roleOnlyPolicy(resourceType, explicit).filterableFields(actor)
         : (resourceFields.get(resourceType) ?? [])
       return Object.freeze(new Set(fields))
     },
@@ -200,7 +267,14 @@ export function createPermissionProvider(
     ): Promise<QueryFilter> {
       const r = resolve(actor, action, resourceType)
       if ('reason' in r) return FALSE
-      return r.policy.filterFor(actor, r.name, r.grants)
+      if (!r.fromCatalog) return r.policy.filterFor(actor, r.name, r.grants)
+      try {
+        return r.policy.filterFor(actor, r.name, r.grants)
+      } catch (error) {
+        // As in `explain`: an actor id the catalog's owner column can't hold lists nothing.
+        if (!(error instanceof ActorAttributeError)) throw error
+        return FALSE
+      }
     },
   })
 }

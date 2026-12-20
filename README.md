@@ -18,7 +18,7 @@
 
 Strutvane Auth is part of **[Strutvane](https://github.com/vishwajit-vm/strutvane)**, a TypeScript framework and package ecosystem for building enterprise B2B applications. It works **standalone** in any Node app, or **integrated** with `@strutvane/framework`, which talks to it only through the contracts `PermissionProvider` (so the two never import each other).
 
-It peer-depends on [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) (`^0.5.0`, the 0.5 core train), so an app has exactly one kernel. Its one runtime dependency is `@simplewebauthn/server` (MIT), for passkeys. `pg`, Hono, Vitest and `better-auth` (for the deprecated adapter) are optional peers, used only by the subpaths that need them. It needs Node.js 24.3 or newer.
+It peer-depends on [`@strutvane/framework`](https://github.com/vishwajit-vm/strutvane-framework) (`^0.5.6`, the 0.5 core train; 0.5.6 is the minimum since auth 0.5.4), so an app has exactly one kernel. Its one runtime dependency is `@simplewebauthn/server` (MIT), for passkeys. `pg`, Hono, Vitest and `better-auth` (for the deprecated adapter) are optional peers, used only by the subpaths that need them. It needs Node.js 24.3 or newer.
 
 ## What's inside
 
@@ -105,6 +105,15 @@ const permissions = createPermissionProvider([invoicePolicy], { roles })
 - No roles configured: exactly the policies, deny by default. Every mistake (unknown option, malformed pattern, `own` typo) fails at boot.
 
 In an app, write `config/auth.ts` with `defineAuthConfig` (typed, unknown keys are compile errors); the provider compiles its role map at boot. `permissions.filterableFields(actor, type)` returns the fields a client may filter and sort on (the readable fields; an unknown resource gets none). A resource with no auth policy is decided by the role map alone: an actor whose roles may view it gets every non-hidden field the app's generated `.strutvane/resources.json` lists for it (`createPermissionProvider` option `resourceFields`), anyone else none.
+
+**Generated resources without a policy (framework 0.5.6+).** With `generatedResources: 'role-map'` in `config/auth.ts`, the framework asks the role map about every generated CRUD resource that has no policy file. Two of the rules above need the resource's columns: the tenant wildcard bound (`tenantId`) and `{ own: true }` (`ownerId`). With that opt-in, and only then, the provider reads them lazily from the framework's resource catalog (`ResourceCatalogToken`; `createPermissionProvider` option `catalog`): the table's tenant column becomes `tenantId`, its owner column `ownerId`. Without the opt-in (`'admin-only'`, the default) auth never reads the catalog, so `permissions.can()` called from your own routes or screens opens nothing new either. The framework infers the owner column: `owner_id`, else `user_id`, when it references `users`. That is a naming convention, not a declaration. Before opting in, run `node strut permissions` and check what each role would reach. A policy's schema and an explicit `schemas` entry always win. The catalog's answer is checked, never trusted blindly. Each check fails closed:
+
+- a description of another resource is ignored, and so is one of an identity, tenancy, audit or framework table or resource type (`users`, `sessions`, `teams`, any `team_*` table, tokens, roles and permissions, the deprecated Better Auth tables), by table name and by type;
+- a tenant column must be a listed text or uuid column, else the resource counts as platform-wide (no tenant wildcard reaches it);
+- an owner column must be a listed text, uuid or integer column, else `own` never matches;
+- integer ids past 2^31-1, values of the wrong type and non-UUID actor ids on a uuid column never match. They are refused, never answered with a server error.
+
+Where nothing is bound under the token (the framework's v1 runtime), nothing changes: such resources have no known columns, so tenant wildcards and `own` grants on them fail closed.
 
 ## Tenancy with row-level security
 
