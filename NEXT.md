@@ -45,3 +45,12 @@ before any release that writes a new method value (`'social'`).
 
 `npm ci && npm run ci`, then `npm run test:integration` (Docker: PostgreSQL 18, MySQL 8.4,
 MariaDB 11.4).
+
+## Results (2026-12-20, agent-reported)
+
+- Gate (`npm ci` + `npm run ci`, slot runner, once): 74 files, 1,335 tests passed, type tests clean,
+  coverage 95.04 / 90.73 / 95.77 / 96.54 (stmts / branches / funcs / lines), build OK.
+- Integration (`npm run test:integration`, slot runner; PostgreSQL 18, MySQL 8.4, MariaDB 11.4):
+  8 files, 139 passed (125 before + 14 new). A first attempt failed in global setup only
+  (PostgreSQL container not ready within 90 s under machine load; no test ran); the re-run passed.
+  No containers left.
