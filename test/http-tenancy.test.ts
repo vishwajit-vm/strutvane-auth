@@ -156,6 +156,38 @@ describe('tenant resolvers', () => {
         /config\/tenancy\.ts: header/,
       )
     expect(() => headerResolver({ trust: () => true, header: 'X Org' })).toThrow(TypeError)
+    // Valid characters, but not RFC 9110's other token characters.
+    for (const bad of ['x_team', 'x.team', 'x!team', "x'team"])
+      expect(() => tenantHeaderName(bad), bad).toThrow(/letters, digits and - only/)
+  })
+
+  it('tenantHeaderName refuses headers HTTP, proxies or the framework already use', () => {
+    const reserved = [
+      'Authorization',
+      'proxy-authorization',
+      'Cookie',
+      'HOST',
+      'Forwarded',
+      'X-Forwarded-For',
+      'x-forwarded-host',
+      'X-Real-IP',
+      'CF-Connecting-IP',
+      'X-XSRF-TOKEN',
+      'x-csrf-token',
+      'X-Request-Id',
+      'x-correlation-id',
+      'Connection',
+      'TE',
+      'Upgrade',
+      'Transfer-Encoding',
+      'Content-Type',
+      'content-length',
+    ]
+    for (const name of reserved)
+      expect(() => tenantHeaderName(name), name).toThrow(/already used by HTTP/)
+    // Look-alikes that are not reserved stay usable.
+    for (const ok of ['X-Tenant', 'X-Hostname-Tenant', 'Tenant-Content', 'X-Team-Id', 'Tee'])
+      expect(tenantHeaderName(ok)).toBe(ok.toLowerCase())
   })
 
   it('session: the actor’s membership-verified tenant', async () => {

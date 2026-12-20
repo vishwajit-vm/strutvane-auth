@@ -112,14 +112,25 @@ export function pathResolver(options: {
  */
 export const DEFAULT_TENANT_HEADER = 'x-tenant-id'
 
-/** An HTTP header field name (RFC 9110 `token`), at most 64 characters. */
-const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+/** A tenant header name: letters, digits and `-` only, 1 to 64 characters. */
+const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/
+
+/**
+ * Header names that already mean something to HTTP, browsers, proxies or the framework, refused
+ * as the tenant header: credentials (`authorization`, `cookie`, the CSRF headers), routing and
+ * client-address headers proxies set or rewrite (`host`, `forwarded`, `x-forwarded-*`,
+ * `x-real-*`, `cf-*`), request ids, and the connection and body framing headers.
+ */
+const RESERVED_HEADER =
+  /^(?:authorization|proxy-authorization|cookie|host|forwarded|x-forwarded-.*|x-real-.*|cf-.*|x-xsrf-token|x-csrf-token|x-request-id|x-correlation-id|connection|te|upgrade|transfer-encoding|content-.*)$/
 
 /**
  * The tenant header's name from `config/tenancy.ts` `header`, lowercased: one value for the
  * provider's {@link headerResolver} and the native engine's token team, so both always read the
- * same header. Missing means {@link DEFAULT_TENANT_HEADER}. Anything that is not a header name
- * stops the boot (fail closed) instead of silently falling back to the default.
+ * same header. Missing means {@link DEFAULT_TENANT_HEADER}. A value that is not a plain header
+ * name (letters, digits and `-`), or that names a header HTTP, proxies or the framework already
+ * use (`Authorization`, `Cookie`, `Host`, `X-Forwarded-*`, `Content-*`, …), stops the boot (fail
+ * closed) instead of silently falling back to the default.
  *
  * @example
  * tenantHeaderName(undefined) // 'x-tenant-id'
@@ -129,9 +140,14 @@ export function tenantHeaderName(value: unknown): string {
   if (value === undefined) return DEFAULT_TENANT_HEADER
   if (typeof value !== 'string' || !HEADER_NAME.test(value))
     throw new TypeError(
-      `config/tenancy.ts: header must be an HTTP header name such as "X-Tenant-Id" (letters, digits and - only, at most 64 characters); got ${JSON.stringify(value)}. Fix the value or remove it to use X-Tenant-Id.`,
+      `config/tenancy.ts: header must be a header name made of letters, digits and - only (at most 64 characters), such as "X-Tenant-Id"; got ${JSON.stringify(value)}. Fix the value or remove it to use X-Tenant-Id.`,
     )
-  return value.toLowerCase()
+  const name = value.toLowerCase()
+  if (RESERVED_HEADER.test(name))
+    throw new TypeError(
+      `config/tenancy.ts: header "${value}" is already used by HTTP, proxies or the framework (credentials, routing, client address, request ids or body framing), so it cannot name the tenant. Use a header of your own, such as "X-Tenant-Id" or "X-Team-Id".`,
+    )
+  return name
 }
 
 /**
