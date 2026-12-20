@@ -7,6 +7,9 @@
  *   create (the skeleton's users migration plus auth's, run by the framework's migrator);
  * - the atomic operations under truly parallel connections (single use, the last-owner guard,
  *   counters), which only a real server shows;
+ * - auth#38: a guard InnoDB picks as a deadlock victim is retried as a whole transaction, on a
+ *   one-connection pool (a connection not released would hang the retry), and decides from the
+ *   rows the other transaction left; inside an app transaction it is not retried;
  * - `createAppIdentity` from the skeleton's flat config/database.ts, with the password only in the
  *   environment the app booted with (not in `process.env`, N-02): a persistent store, a sign-in,
  *   and a second instance that sees the account; never an in-memory fallback.
@@ -27,7 +30,11 @@ import {
 import mysql from 'mysql2/promise'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { manualClock } from '../../src/engine/ports/clock.ts'
-import { mysqlAuthStore, mysqlCounterStore } from '../../src/engine/store/mysql.ts'
+import {
+  type MysqlConnectionLike,
+  mysqlAuthStore,
+  mysqlCounterStore,
+} from '../../src/engine/store/mysql.ts'
 import { createAppIdentity } from '../../src/identity/app-identity.ts'
 import { Browser, PASSWORD, START } from '../engine/helpers/harness.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
@@ -77,6 +84,29 @@ async function waitForServer(uri: string, timeoutMs: number): Promise<void> {
     }
   }
   throw new Error(`the server did not become ready: ${String(last)}`)
+}
+
+/** A framework connection that counts the transactions the store opens on it. */
+function counting(c: Connection): { readonly conn: MysqlConnectionLike; attempts(): number } {
+  let attempts = 0
+  const conn: MysqlConnectionLike = {
+    grammar: c.grammar,
+    run: c.run.bind(c),
+    inTransaction: () => c.inTransaction(),
+    transaction: <T>(fn: () => Promise<T>, options?: Parameters<Connection['transaction']>[1]) => {
+      attempts++
+      return c.transaction(fn, options)
+    },
+  }
+  return { conn, attempts: () => attempts }
+}
+
+/** A promise's outcome, observed at once (so a rejection is never reported as unhandled). */
+function settle<T>(p: Promise<T>): Promise<{ value?: T; error?: unknown }> {
+  return p.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  )
 }
 
 const ENGINES = [
@@ -254,6 +284,173 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     )
     expect(results.filter((r) => r === 'ok')).toHaveLength(5)
     expect(await mysqlAuthStore(db).listPasskeys(userId)).toHaveLength(1)
+  })
+
+  /**
+   * auth#38: make InnoDB pick a guard as the deadlock victim, deterministically. The guards lock
+   * in one order among themselves, so the cycle comes from `other`, a writer that holds a row the
+   * guard needs next and then asks for a row the guard already holds. `other` has written rows
+   * first, so it is the heavier transaction and InnoDB rolls the guard back (1213).
+   */
+  const rawConnection = () => mysql.createConnection({ uri: server.uri })
+  const heavyTransaction = async (other: mysql.Connection, tag: string): Promise<void> => {
+    await other.query('START TRANSACTION')
+    for (let i = 0; i < 40; i++)
+      await other.query('INSERT INTO auth_counters (`key`, value, expires_at) VALUES (?, 1, 0)', [
+        `${tag}-${i}`,
+      ])
+  }
+  /** Wait until some transaction waits for a row lock (the guard, blocked on `other`). */
+  const waitForLockWait = async (): Promise<void> => {
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      const row = await db.run(
+        sql`SELECT COUNT(*) AS ${sql.id('n')} FROM information_schema.INNODB_TRX WHERE trx_state = ${'LOCK WAIT'}`,
+      )
+      if (Number(row.rows[0]?.['n']) > 0) return
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    throw new Error('the guard never waited for the row lock: the deadlock was not set up')
+  }
+  /** A pool of ONE connection: an attempt that kept its connection would make the retry hang. */
+  const openSingle = async (): Promise<Connection> => {
+    const c = new Connection(await connectMysqlFamily({ uri: server.uri, connectionLimit: 1 }))
+    connections.push(c)
+    return c
+  }
+
+  test('auth#38: a last-owner change picked as a deadlock victim is retried and decides from the new rows', async () => {
+    await wipe()
+    const single = await openSingle()
+    for (const end of ['ROLLBACK', 'COMMIT'] as const) {
+      const team = `dl-${end.toLowerCase()}`
+      await mysqlAuthStore(db).createTeam(
+        { id: team, name: 'T', slug: null, personal: false, createdAt: 1 },
+        { teamId: team, userId: 'u1', role: 'owner' },
+      )
+      await mysqlAuthStore(db).putMember({ teamId: team, userId: 'u2', role: 'owner' })
+      const { conn, attempts } = counting(single)
+      const other = await rawConnection()
+      let guard: ReturnType<typeof settle<'ok' | 'not-found' | 'last-admin'>>
+      try {
+        await heavyTransaction(other, team)
+        const lockMember = (userId: string) =>
+          other.query(
+            'SELECT role FROM team_members WHERE team_id = ? AND user_id = ? FOR UPDATE',
+            [team, userId],
+          )
+        await lockMember('u2')
+        // The guard locks u1, then waits for u2.
+        guard = settle(mysqlAuthStore(conn).changeMemberRole(team, 'u1', 'member'))
+        await waitForLockWait()
+        // Closes the cycle: InnoDB rolls the (lighter) guard back, and this lock is granted.
+        await lockMember('u1')
+        if (end === 'COMMIT')
+          await other.query(
+            "UPDATE team_members SET role = 'member' WHERE team_id = ? AND user_id = ?",
+            [team, 'u2'],
+          )
+        await other.query(end)
+      } finally {
+        await other.end()
+      }
+      const outcome = await guard
+      expect(outcome.error).toBeUndefined()
+      // Rolled back: the retry demotes u1 (u2 is still an owner). Committed: u2 was demoted in the
+      // meantime, so the retry sees u1 as the last owner and refuses.
+      expect(outcome.value).toBe(end === 'COMMIT' ? 'last-admin' : 'ok')
+      expect(attempts()).toBe(2)
+      const owners = (await mysqlAuthStore(db).listMembers(team)).filter((m) => m.role === 'owner')
+      expect(owners.map((m) => m.userId)).toEqual([end === 'COMMIT' ? 'u1' : 'u2'])
+    }
+  })
+
+  test('auth#38: a passkey removal picked as a deadlock victim is retried and keeps a way in', async () => {
+    await wipe()
+    const single = await openSingle()
+    const BOTH = ['password', 'passkey'] as const
+    for (const end of ['ROLLBACK', 'COMMIT'] as const) {
+      const prefix = `dl-${end.toLowerCase()}`
+      const userId = await userWithPasskeys(
+        mysqlAuthStore(db),
+        `${prefix}@acme.test`,
+        2,
+        false,
+        prefix,
+      )
+      const { conn, attempts } = counting(single)
+      const other = await rawConnection()
+      let guard: ReturnType<typeof settle<string>>
+      try {
+        await heavyTransaction(other, prefix)
+        await other.query("UPDATE passkeys SET name = 'held' WHERE id = ?", [`${prefix}-2`])
+        // The guard locks the users row and passkey 1, then waits for passkey 2.
+        guard = settle(removeKeeping(mysqlAuthStore(conn))(userId, `${prefix}-1`, BOTH))
+        await waitForLockWait()
+        // Closes the cycle: InnoDB rolls the (lighter) guard back, and this lock is granted.
+        await other.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [Number(userId)])
+        if (end === 'COMMIT')
+          await other.query('DELETE FROM passkeys WHERE id = ?', [`${prefix}-2`])
+        await other.query(end)
+      } finally {
+        await other.end()
+      }
+      const outcome = await guard
+      expect(outcome.error).toBeUndefined()
+      // Rolled back: passkey 2 stays, so passkey 1 may go. Committed: passkey 2 went meanwhile,
+      // so passkey 1 is the last way in and stays.
+      expect(outcome.value).toBe(end === 'COMMIT' ? 'last-sign-in-method' : 'ok')
+      expect(attempts()).toBe(2)
+      const left = await mysqlAuthStore(db).listPasskeys(userId)
+      expect(left.map((p) => p.id)).toEqual([end === 'COMMIT' ? `${prefix}-1` : `${prefix}-2`])
+    }
+  })
+
+  test('auth#38: inside an app transaction a deadlocked guard is not retried; nothing changes', async () => {
+    await wipe()
+    const single = await openSingle()
+    const team = 'dl-app'
+    await mysqlAuthStore(db).createTeam(
+      { id: team, name: 'Before', slug: null, personal: false, createdAt: 1 },
+      { teamId: team, userId: 'u1', role: 'owner' },
+    )
+    await mysqlAuthStore(db).putMember({ teamId: team, userId: 'u2', role: 'owner' })
+    const { conn, attempts } = counting(single)
+    const other = await rawConnection()
+    let app: ReturnType<typeof settle<string>>
+    try {
+      await heavyTransaction(other, team)
+      await other.query(
+        'SELECT role FROM team_members WHERE team_id = ? AND user_id = ? FOR UPDATE',
+        [team, 'u2'],
+      )
+      // The app's own transaction: some work, then the guard (which should not be called here).
+      app = settle(
+        single.transaction(async () => {
+          await single.run(
+            sql`UPDATE ${sql.id('teams')} SET ${sql.id('name')} = ${'After'} WHERE ${sql.id('id')} = ${team}`,
+          )
+          return mysqlAuthStore(conn).changeMemberRole(team, 'u1', 'member')
+        }),
+      )
+      await waitForLockWait()
+      await other.query(
+        'SELECT role FROM team_members WHERE team_id = ? AND user_id = ? FOR UPDATE',
+        [team, 'u1'],
+      )
+      await other.query('ROLLBACK')
+    } finally {
+      await other.end()
+    }
+    const outcome = await app
+    // The server rolled the whole app transaction back: the guard ran once and the error went up.
+    expect(outcome.error).toBeDefined()
+    expect(attempts()).toBe(1)
+    expect((await mysqlAuthStore(db).findTeam(team))?.name).toBe('Before')
+    const roles = (await mysqlAuthStore(db).listMembers(team)).map((m) => m.role)
+    expect(roles).toEqual(['owner', 'owner'])
+    // The one pooled connection came back: the same guard now runs (and owns its transaction).
+    expect(await mysqlAuthStore(single).changeMemberRole(team, 'u1', 'member')).toBe('ok')
   })
 
   test("auth#36: a session row with a newer method reads as 'unknown' with one warning", async () => {

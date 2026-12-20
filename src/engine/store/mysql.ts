@@ -24,6 +24,11 @@
  * - "another way to sign in remains" (auth#35): a transaction that locks the user's `users` row
  *   and their passkey rows (locking reads, which always see the latest commit), so two removals
  *   of one user's passkeys are serialised;
+ * - both guards run in {@link transactionWithRetry} (auth#38): when InnoDB picks the guard as a
+ *   deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the whole transaction is rolled back), the whole
+ *   transaction runs again (at most four attempts), so the request answers instead of failing
+ *   with a 500. A lock wait timeout (1205) is not retried (see `retry.ts`). Call the guards
+ *   outside an app transaction: inside one they run once and never retry;
  * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
  *
  * **Exact comparisons.** A MySQL or MariaDB text column usually has a case- and accent-insensitive
@@ -58,6 +63,7 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { transactionWithRetry } from './retry.ts'
 import {
   methodToStore,
   type SessionMethodReader,
@@ -66,8 +72,15 @@ import {
 } from './session-method.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
-/** The part of the framework's `Connection` the store uses (the app's, or one auth opened). */
-export type MysqlConnectionLike = Pick<Connection, 'run' | 'transaction' | 'grammar'>
+/**
+ * The part of the framework's `Connection` the store uses (the app's, or one auth opened).
+ * `inTransaction` tells the guards whether they own their transaction (only then is a deadlock
+ * retried, auth#38).
+ */
+export type MysqlConnectionLike = Pick<
+  Connection,
+  'run' | 'transaction' | 'grammar' | 'inTransaction'
+>
 
 type Row = Readonly<Record<string, unknown>>
 
@@ -342,6 +355,9 @@ export function mysqlAuthStore(
    * removed member's tokens bound to this team are deleted in the SAME transaction: a failure
    * rolls both back. MySQL/MariaDB undo only the failing statement on an unknown column, so a
    * schema without the 0.5.3 columns just skips the token delete.
+   *
+   * A deadlock victim is retried as a whole (auth#38): every attempt locks and reads the member
+   * rows again, so a retry decides from what the other transaction committed.
    */
   const changeRole = (
     teamId: string,
@@ -351,7 +367,7 @@ export function mysqlAuthStore(
   ): Promise<'ok' | 'not-found' | 'last-admin'> =>
     // Lock every member row of the team first: a concurrent change on the same team waits here,
     // then sees this one's result, so two owners can't demote each other at once (#117).
-    db.transaction(async () => {
+    transactionWithRetry(db, async () => {
       const members = (
         await rows(
           sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
@@ -588,7 +604,8 @@ export function mysqlAuthStore(
     async deletePasskeyKeepingSignIn(userId, passkeyId, counted, options = {}) {
       const key = userKey(userId)
       if (key === undefined) return 'not-found'
-      return db.transaction(async (): Promise<PasskeyRemoval> => {
+      // A deadlock victim is retried as a whole (auth#38); each attempt locks and reads again.
+      return transactionWithRetry(db, async (): Promise<PasskeyRemoval> => {
         // Lock the user's row, then all their passkey rows: a concurrent removal waits here, and
         // these LOCKING reads see its commit (a plain read could use an older snapshot under
         // REPEATABLE READ). Two removals of the last two passkeys cannot both pass (auth#35).

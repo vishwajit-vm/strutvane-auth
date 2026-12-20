@@ -59,6 +59,8 @@ const NOT_OURS: ReadonlySet<string> = new Set([
   // Driver codes for a missing 0.5.3 token column (mysql2, node:sqlite), compared by the stores.
   'engine/store/columns.ts:ER_BAD_FIELD_ERROR',
   'engine/store/columns.ts:ERR_SQLITE_ERROR',
+  // mysql2's code for a deadlock (MySQL and MariaDB), which the guards retry (auth#38).
+  'engine/store/retry.ts:ER_LOCK_DEADLOCK',
   // A Node process-warning code (`process.emitWarning`), uppercase by Node convention like the
   // framework's `STRUTVANE_UPPERCASE_ERROR_CODE`; it never reaches a client.
   'identity/better-auth.ts:STRUTVANE_AUTH_BETTER_AUTH',
