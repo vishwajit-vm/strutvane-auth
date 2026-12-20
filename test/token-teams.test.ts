@@ -12,7 +12,12 @@ import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import { createNativeEngine } from '../src/identity/native.ts'
 import { authenticateRequest } from '../src/middleware/core.ts'
 import { headerResolver, sessionResolver, tokenTeamResolver } from '../src/tenancy/resolver.ts'
-import { TOKEN_ABILITIES_ATTR, TOKEN_TEAM_ATTR, tokenTeamOf } from '../src/token-abilities.ts'
+import {
+  TOKEN_ABILITIES_ATTR,
+  TOKEN_TEAM_ATTR,
+  tokenTeamOf,
+  withoutTokenAttributes,
+} from '../src/token-abilities.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 
 const BASE = 'http://localhost:3000'
@@ -328,6 +333,17 @@ describe("attack: an app's actorAttributes cannot fake a token's team or ceiling
     expect(Object.hasOwn(actor?.attrs ?? {}, TOKEN_ABILITIES_ATTR)).toBe(false)
     expect(actor?.attrs['plan']).toBe('pro')
     expect(tokenTeamOf(actor)).toBeUndefined()
+  })
+
+  test('withoutTokenAttributes drops only the engine keys and keeps a __proto__ key as plain data', () => {
+    const attrs = JSON.parse(
+      '{"__proto__": {"polluted": true}, "plan": "pro", "tokenTeam": "x", "tokenAbilities": ["*"]}',
+    ) as Record<string, unknown>
+    const out = withoutTokenAttributes(attrs)
+    expect(Object.keys(out).sort()).toEqual(['__proto__', 'plan'])
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype)
+    expect((out as { polluted?: unknown }).polluted).toBeUndefined()
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined()
   })
 
   test('tokenTeamOf answers only for an actor that carries both engine keys', () => {

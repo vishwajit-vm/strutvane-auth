@@ -69,8 +69,10 @@ export function tokenTeamOf(actor: Actor | null): string | undefined {
 export function withoutTokenAttributes(
   attrs: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(attrs))
-    if (key !== TOKEN_ABILITIES_ATTR && key !== TOKEN_TEAM_ATTR) out[key] = value
-  return out
+  // Object.fromEntries defines own properties, so a `__proto__` key stays a plain key (no setter).
+  return Object.fromEntries(
+    Object.entries(attrs).filter(
+      ([key]) => key !== TOKEN_ABILITIES_ATTR && key !== TOKEN_TEAM_ATTR,
+    ),
+  )
 }
