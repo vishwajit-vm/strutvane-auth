@@ -56,6 +56,9 @@ const NOT_OURS: ReadonlySet<string> = new Set([
   // mysql2's error codes for a missing table or column (MySQL and MariaDB), compared at boot.
   'identity/app-identity.ts:ER_NO_SUCH_TABLE',
   'identity/app-identity.ts:ER_BAD_FIELD_ERROR',
+  // Driver codes for a missing 0.5.3 token column (mysql2, node:sqlite), compared by the stores.
+  'engine/store/columns.ts:ER_BAD_FIELD_ERROR',
+  'engine/store/columns.ts:ERR_SQLITE_ERROR',
   // A Node process-warning code (`process.emitWarning`), uppercase by Node convention like the
   // framework's `STRUTVANE_UPPERCASE_ERROR_CODE`; it never reaches a client.
   'identity/better-auth.ts:STRUTVANE_AUTH_BETTER_AUTH',
