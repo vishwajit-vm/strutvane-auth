@@ -19,6 +19,18 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 - `src/resource-catalog.ts` + `src/provider.ts`: the app provider reads `ResourceCatalogToken` from
   the `@strutvane/framework/core` namespace at runtime, so auth still loads on framework 0.5.0–0.5.5
   (no token → exactly today's behaviour).
+- Review of PR #33 (2026-12-20), fixed on this branch:
+  - M-1 (d8f72ee): the catalog is wired only with `generatedResources: 'role-map'`
+    (`generatedResourcesOptIn`, `src/resource-catalog.ts`); unset/`admin-only`/anything else never
+    reads it, so `permissions.can()` from hand-written code opens nothing new either.
+  - L-1 (be7ad61): undescribed/refused types are never cached, a type the catalog stops
+    describing is dropped, both per-type maps capped at 1024 (`src/policy/bounded.ts`).
+  - L-2: internal tables and types (`src/policy/internal-resources.ts`): the framework's internal
+    list + auth's tables + `team_`/`auth_`/`strutvane_` prefixes + the Better Auth tables (by table
+    name only), and the matching resource types (+ `apiToken`, `membership`, `team*`/`auth*`/
+    `strutvane*` prefixes).
+  - L-3 (framework side): README/config TSDoc say the owner column is inferred and to check
+    `node strut permissions` before opting in.
 - `AuthConfig.generatedResources?: 'admin-only' | 'role-map'`: the framework reads it; auth wires the
   catalog only when it is exactly `'role-map'` (`generatedResourcesOptIn`, review M-1).
 - Tests: `test/resource-catalog.test.ts` (attack cases: tenant wildcard vs global table, own with

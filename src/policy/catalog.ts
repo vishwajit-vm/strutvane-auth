@@ -15,8 +15,9 @@
  *
  * **Fail closed (normative):** the description is checked, never trusted blindly, because the
  * token is a container binding any provider may replace:
- * - a description of another type than the one asked for, an unsafe or identity table name
- *   (`users`, `teams`, `auth_sessions`, …), or two columns with one name: no schema at all;
+ * - a description of another type than the one asked for, an internal type or table (identity,
+ *   tenancy, audit and framework bookkeeping: `users`, `teams`, `team_*`, `auth_sessions`, …; see
+ *   internal-resources.ts), an unsafe table name, or two columns with one name: no schema at all;
  * - a column whose name is not a plain lower-case identifier, or whose type is unknown: left out;
  * - `tenantColumn` must be a listed `text` or `uuid` column (tenant ids are strings), else the
  *   resource counts as platform-wide (no tenant wildcard reaches it inside a tenant);
@@ -38,6 +39,7 @@
  * @module
  */
 import { remember } from './bounded.ts'
+import { isInternalTable, isInternalType } from './internal-resources.ts'
 import { type ColumnDef, type ColumnType, fitsType, type ModelSchema } from './schema.ts'
 
 /** A column's value type as the catalog describes it (mirror of `ResourceColumnType`). */
@@ -75,26 +77,6 @@ export interface ResourceCatalogLike {
 /** The reserved field names (RFC-0027 §3.1): the framework maps them to the real columns. */
 export const TENANT_FIELD = 'tenantId'
 export const OWNER_FIELD = 'ownerId'
-
-/**
- * Tables the role map must never be pointed at through a catalog: the app's `users` and every
- * table auth's own migrations create. The framework never describes them (they are internal);
- * this is the same rule kept on auth's side, so a rebound catalog can't describe them either.
- */
-const IDENTITY_TABLES: ReadonlySet<string> = new Set([
-  'users',
-  'auth_counters',
-  'auth_locks',
-  'auth_one_time_tokens',
-  'auth_sessions',
-  'passkeys',
-  'personal_access_tokens',
-  'team_invitations',
-  'team_members',
-  'teams',
-  'two_factor_recovery_codes',
-  'user_roles',
-])
 
 /** The identifier rule of `schema.ts` (`quoteIdent`): lower case, at most 63 characters. */
 const IDENT = /^[a-z_][a-z0-9_]{0,62}$/
@@ -146,9 +128,8 @@ function own(value: Readonly<Record<string, unknown>>, key: string): unknown {
 export function schemaFromDescription(type: string, description: unknown): ModelSchema | undefined {
   if (!isRecord(description)) return undefined
   const table = own(description, 'table')
-  if (own(description, 'type') !== type) return undefined
-  if (typeof table !== 'string' || !IDENT.test(table) || IDENTITY_TABLES.has(table))
-    return undefined
+  if (own(description, 'type') !== type || isInternalType(type)) return undefined
+  if (typeof table !== 'string' || !IDENT.test(table) || isInternalTable(table)) return undefined
   const listed = own(description, 'columns')
   if (!Array.isArray(listed) || listed.length > MAX_COLUMNS) return undefined
   const columns: Record<string, ColumnDef> = Object.create(null) as Record<string, ColumnDef>

@@ -14,6 +14,12 @@ import {
   recordForSchema,
   schemaFromDescription,
 } from '../src/policy/catalog.ts'
+import {
+  INTERNAL_TABLES,
+  INTERNAL_TYPES,
+  isInternalTable,
+  isInternalType,
+} from '../src/policy/internal-resources.ts'
 import { definePolicy } from '../src/policy/policy.ts'
 import { createPermissionProvider } from '../src/policy/provider.ts'
 import { defineSchema } from '../src/policy/schema.ts'
@@ -125,9 +131,62 @@ describe('schemaFromDescription', () => {
     ).toBeUndefined()
   })
 
-  it('never describes an identity table or an unsafe table name', () => {
-    for (const table of ['users', 'auth_sessions', 'teams', 'team_members', 'user_roles'])
+  it('never describes an internal table, by name or by prefix', () => {
+    const tables = [...INTERNAL_TABLES, 'team_projects', 'auth_anything', 'strutvane_locks']
+    for (const table of tables)
       expect(schemaFromDescription('project', { ...PROJECT, table }), table).toBeUndefined()
+    // Sanity: the list covers the framework's identity tables and the legacy adapter's.
+    for (const table of [
+      'sessions',
+      'password_reset_tokens',
+      'roles',
+      'permissions',
+      'role_permissions',
+      'audit_events',
+      'user',
+      'session',
+      'account',
+      'verification',
+      'member',
+      'organization',
+      'invitation',
+      'strutvane_rate_limits',
+    ])
+      expect(isInternalTable(table), table).toBe(true)
+  })
+
+  it('never describes an internal resource type, whatever table it names', () => {
+    const types = [
+      ...INTERNAL_TYPES,
+      'teamMember',
+      'teamInvitation',
+      'authSession',
+      'strutvaneRateLimit',
+    ]
+    for (const type of types)
+      expect(
+        schemaFromDescription(type, { ...PROJECT, type, table: 'projects' }),
+        type,
+      ).toBeUndefined()
+    for (const type of ['user', 'session', 'personalAccessToken', 'apiToken', 'role', 'permission'])
+      expect(isInternalType(type), type).toBe(true)
+  })
+
+  it('still describes business resources whose names resemble internal ones', () => {
+    const pairs: readonly (readonly [string, string])[] = [
+      ['account', 'accounts'],
+      ['member', 'members'],
+      ['organization', 'organizations'],
+      ['invitation', 'invitations'],
+      ['author', 'authors'],
+      ['teammate', 'teammates'],
+      ['userProfile', 'user_profiles'],
+    ]
+    for (const [type, table] of pairs)
+      expect(schemaFromDescription(type, { ...PROJECT, type, table }), type).toBeDefined()
+  })
+
+  it('never describes an unsafe table name', () => {
     for (const table of ['Projects', 'app.projects', 'projects"; drop table users;--', '', 7])
       expect(schemaFromDescription('project', { ...PROJECT, table })).toBeUndefined()
   })
@@ -448,6 +507,29 @@ describe('createPermissionProvider with a catalog', () => {
         })
       ).allowed,
     ).toBe(false)
+  })
+
+  it('a rebound catalog cannot open an identity resource to a tenant wildcard or own grant', async () => {
+    const hostile = providerWith(() => ({
+      describe: (type) => ({ ...PROJECT, type, table: 'projects' }),
+    }))
+    for (const type of [
+      'user',
+      'session',
+      'teamMember',
+      'teamInvitation',
+      'personalAccessToken',
+      'apiToken',
+      'role',
+    ]) {
+      expect((await hostile.can(inTeam(['owner']), `${type}.view`)).allowed, type).toBe(false)
+      expect(
+        (await hostile.can(inTeam(['member']), `${type}.update`, { type, record: row(7) })).allowed,
+        type,
+      ).toBe(false)
+    }
+    // A business resource through the same catalog is opened as designed.
+    expect((await hostile.can(inTeam(['owner']), 'project.view')).allowed).toBe(true)
   })
 
   it('a rebound catalog cannot describe another type, an identity table or a contradiction', async () => {

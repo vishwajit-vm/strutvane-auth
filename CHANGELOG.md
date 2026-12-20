@@ -8,7 +8,7 @@
   
   - **The role map reads the framework's resource catalog.** A resource with no policy file used to have no known schema, so inside a team the `owner`'s `'*'` and a member's `'*.view'` never reached it, and `{ own: true }` never matched. On framework 0.5.6+, and only when the app opts in with `generatedResources: 'role-map'` in `config/auth.ts`, the provider reads each such resource's tenant and owner columns from the framework's `ResourceCatalogToken`, lazily, so they apply. Without the opt-in (unset, `'admin-only'`, anything else) auth never reads the catalog, so nothing new opens, not even through `permissions.can()` in hand-written routes. The owner column is inferred by the framework (`owner_id`, else `user_id` referencing `users`): run `node strut permissions` before opting in. A policy's schema and an explicit `schemas` entry still win. New `createPermissionProvider` option `catalog`.
   - **Fail closed.** The catalog's answer is checked, not trusted:
-    - a description of another resource, or of `users` or an auth table, is ignored;
+    - a description of another resource is ignored, and so is one of an identity, tenancy, audit or framework table or resource type (`users`, `sessions`, `teams`, any `team_*` table, tokens, roles and permissions, the deprecated Better Auth tables), by table name and by type;
     - a tenant column must be a listed text or uuid column, else the resource counts as platform-wide, so tenant wildcards never reach it;
     - an owner column must be a listed text, uuid or integer column;
     - integer ids past 2^31-1, row values of the wrong type and non-UUID actor ids on a uuid owner column never match. They are refused, not answered with a server error.
