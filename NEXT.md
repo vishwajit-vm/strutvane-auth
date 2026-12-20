@@ -53,6 +53,16 @@ losing request answered 500 (fail closed: nothing changed; availability only).
 `npm ci && npm run ci`, then `npm run test:integration` (Docker: PostgreSQL 18, MySQL 8.4,
 MariaDB 11.4).
 
-## Results (2026-12-20, agent-reported)
+## Results (2026-12-21, agent-reported)
 
-(filled in below after the runs)
+Once each, through the slot runner, on the version commit (0.5.6):
+
+- Gate (`npm ci` + `npm run ci`): 75 files, 1,367 tests passed (1,357 before + 10), type tests
+  clean, coverage 95.07 / 90.92 / 95.83 / 96.57 (stmts / branches / funcs / lines), build OK.
+- Integration (`npm run test:integration`; PostgreSQL 18, MySQL 8.4, MariaDB 11.4): 8 files,
+  168 passed (162 before + 6 new: 3 tests × 2 engines). No containers left.
+- Mutation check: with the MySQL guards put back on a plain `db.transaction` (no retry), the 4
+  deadlock-victim tests fail on both engines with `ER_LOCK_DEADLOCK` (errno 1213); restored after.
+- Lesson: the first runs of the new tests failed at setup, not in the code: `INNODB_TRX` is only
+  refreshed when it was last read more than 0.1 s ago, so polling it every 20 ms kept returning
+  the stale first snapshot. The tests now poll every 250 ms (comment in the test).
