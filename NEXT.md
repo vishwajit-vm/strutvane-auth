@@ -108,6 +108,32 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
   e72bef7 failed only on the error-code scan of the new driver codes, fixed in 00a1d25).
   `npm run test:integration` (Docker) on e72bef7: 8 files / 123 tests, no containers or volumes
   left (00a1d25 changes a unit test only).
+- **Test flakes fixed (304f8a3, 2026-12-20, test-only, no changeset):**
+  1. `test/app-database.test.ts` "PostgreSQL in the CLI" got `{}` from the recording server once in
+     the coordinator's 3x gate. Cause: the recording server runs in the same process as the pg
+     client; a worker stalled longer than `CONNECT_TIMEOUT_MS` (10 s) lets the client's connect
+     timer fire before the server reads the startup message. Reproduced by blocking the loop 10.5 s
+     after the server accepts (partial record, "Connection terminated due to connection timeout").
+     Not an SSLRequest (one plain connection, no TLS; checked) and not a second connection. Fix:
+     both PostgreSQL tests (CLI and provider) fake `setTimeout`/`clearTimeout` while connecting
+     (`withoutConnectTimeout`) and wait for the first complete record (`credentials()`, bounded by a
+     real timer). The server also answers SSLRequest/GSSENCRequest with `N`, and `PG*` env vars are
+     cleared like `DB_*`/`APP_*`. With the 10.5 s stall injected, both tests pass. New helper
+     tests: SSLRequest + startup in one write, `credentials()` failure message.
+  2. CI integration (run 50600060010) passed 123/123 but failed on 4 unhandled 57P01 errors from
+     `postgres-store.test.ts`. Cause: `pool.end()` resolves before idle clients' sockets close, so
+     `DROP DATABASE … WITH (FORCE)` reached them, and the pools made in the counters / failure /
+     end-to-end tests had no `error` listener. Fix: every test pool comes from `testPool()`
+     (listener + client tracking) and `closePool()` waits until all sockets are closed (also used
+     by `createDatabase().drop()` and the tenancy file). Regression test: a forced drop after
+     `closePool` reaches no client of the pool.
+- Gate 2026-12-20 on 304f8a3 (agent-reported, via the slot runner): `npm ci`, then `npm run ci` 3x
+  exit 0: 72 files / 1,253 tests each, coverage 94.91 / 90.5 / 95.62 / 96.42.
+  `npm run test:integration` (Docker) once: 8 files / 125 tests, no unhandled errors, no
+  containers left. GitHub CI run 50602074432: integration green; `verify (windows-latest, node 26)`
+  failed on two 30 s timeouts in untouched SQLite tests (`team-commands` B-08,
+  `user-deletion` sqlite hook) that stalled together on that runner (4.3 s / 3.8 s on Windows
+  Node 24 in the same run); the next push runs CI again.
 - PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
 
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
