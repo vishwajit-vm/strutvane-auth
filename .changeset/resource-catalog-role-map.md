@@ -12,3 +12,4 @@ Tenant wildcards and `{ own: true }` grants now reach generated resources in tea
   - integer ids past 2^31-1, row values of the wrong type and non-UUID actor ids on a uuid owner column never match. They are refused, not answered with a server error.
 - **Older frameworks are unchanged.** On a framework without the token, resources without a policy behave exactly as before. The token is looked up at runtime, so auth still loads on framework 0.5.0–0.5.5.
 - `defineAuthConfig` accepts `generatedResources: 'admin-only' | 'role-map'`. The framework reads it; auth only types it.
+- Auth's own database connection now also passes `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` from the app's `.env`. The framework has read both since 0.5.1; before, auth dropped them when they were set only in `.env`.
