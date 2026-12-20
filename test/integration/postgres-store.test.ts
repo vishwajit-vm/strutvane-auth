@@ -15,6 +15,7 @@ import {
 } from '../../src/engine/store/postgres.ts'
 import { Browser, harness, PASSWORD, rejectsWith, START } from '../engine/helpers/harness.ts'
 import { authSchema } from '../support/auth-schema.ts'
+import { session, userWithPasskeys } from '../support/store-contract.ts'
 import {
   closePool,
   createDatabase,
@@ -190,6 +191,67 @@ describe('PostgreSQL store on a real server: races (#117)', () => {
     )
     expect(new Set(values).size).toBe(40)
     expect(Math.max(...values.map((v) => v ?? 0))).toBe(40)
+  })
+})
+
+describe('PostgreSQL store on a real server: keep a way to sign in (auth#35)', () => {
+  const BOTH = ['password', 'passkey'] as const
+
+  it('a removal that waits on another instance sees its commit (the users row lock)', async () => {
+    const userId = await userWithPasskeys(store, 'lock@acme.test', 2, false, 'lock')
+    // Another instance is mid-way through removing passkey 1: it holds the user's lock and has
+    // deleted, but not committed.
+    const other = await db.admin.connect()
+    try {
+      await other.query('BEGIN')
+      await other.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId])
+      await other.query('DELETE FROM passkeys WHERE id = $1', ['lock-1'])
+      const pending = instance().deletePasskeyKeepingSignIn(userId, 'lock-2', BOTH)
+      await new Promise((r) => setTimeout(r, 200))
+      await other.query('COMMIT')
+      // Passkey 2 is now the last way in: refused, and it stays.
+      expect(await pending).toBe('last-sign-in-method')
+    } finally {
+      other.release()
+    }
+    expect((await store.listPasskeys(userId)).map((p) => p.id)).toEqual(['lock-2'])
+  })
+
+  it('race: two instances removing the last two passkeys at once never leave zero', async () => {
+    const [one, two] = [instance(), instance()]
+    for (let i = 0; i < 25; i++) {
+      const userId = await userWithPasskeys(store, `race${i}@acme.test`, 2, false, `race${i}`)
+      const results = await Promise.all([
+        one.deletePasskeyKeepingSignIn(userId, `race${i}-1`, BOTH),
+        two.deletePasskeyKeepingSignIn(userId, `race${i}-2`, BOTH),
+      ])
+      expect([...results].sort()).toEqual(['last-sign-in-method', 'ok'])
+      expect(await store.listPasskeys(userId)).toHaveLength(1)
+    }
+  })
+
+  it('race: six instances removing six passkeys of one passwordless user leave exactly one', async () => {
+    const takers = Array.from({ length: 6 }, () => instance())
+    const userId = await userWithPasskeys(store, 'six@acme.test', 6, false, 'six')
+    const results = await Promise.all(
+      takers.map((s, i) => s.deletePasskeyKeepingSignIn(userId, `six-${i + 1}`, BOTH)),
+    )
+    expect(results.filter((r) => r === 'ok')).toHaveLength(5)
+    expect(results.filter((r) => r === 'last-sign-in-method')).toHaveLength(1)
+    expect(await store.listPasskeys(userId)).toHaveLength(1)
+  })
+})
+
+describe('PostgreSQL store on a real server: unknown session methods (auth#36)', () => {
+  it("a session row with a newer method reads as 'unknown' with one warning", async () => {
+    const warnings: unknown[] = []
+    const reader = postgresAuthStore(client, { logger: { warn: (_m, c) => void warnings.push(c) } })
+    await store.createSession(session('it-social', 'u-36', 'social'))
+    expect((await reader.findSession('it-social'))?.method).toBe('unknown')
+    expect((await reader.listUserSessions('u-36')).map((x) => x.method)).toEqual(['unknown'])
+    expect(warnings).toEqual([
+      { store: 'postgres', column: 'auth_sessions.method', value: 'social' },
+    ])
   })
 })
 

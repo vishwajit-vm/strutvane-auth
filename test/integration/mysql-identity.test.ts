@@ -31,7 +31,7 @@ import { mysqlAuthStore, mysqlCounterStore } from '../../src/engine/store/mysql.
 import { createAppIdentity } from '../../src/identity/app-identity.ts'
 import { Browser, PASSWORD, START } from '../engine/helpers/harness.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
-import { storeContract } from '../support/store-contract.ts'
+import { session, storeContract, userWithPasskeys } from '../support/store-contract.ts'
 
 const APP_KEY = `base64:${Buffer.alloc(32, 5).toString('base64')}`
 
@@ -221,6 +221,44 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     expect(await counters[2]?.get('k')).toBe(7)
     await counters[0]?.delete('k')
     expect(await counters[2]?.get('k')).toBeUndefined()
+  })
+
+  test("auth#35: parallel removals of one passwordless user's passkeys always leave one", async () => {
+    await wipe()
+    const instances = await Promise.all(Array.from({ length: 6 }, () => open()))
+    const stores = instances.map((c) => mysqlAuthStore(c))
+    const BOTH = ['password', 'passkey'] as const
+    for (let i = 0; i < 10; i++) {
+      const userId = await userWithPasskeys(
+        mysqlAuthStore(db),
+        `r${i}@acme.test`,
+        2,
+        false,
+        `r${i}`,
+      )
+      const results = await Promise.all([
+        stores[i % 6]?.deletePasskeyKeepingSignIn(userId, `r${i}-1`, BOTH),
+        stores[(i + 1) % 6]?.deletePasskeyKeepingSignIn(userId, `r${i}-2`, BOTH),
+      ])
+      expect([...results].sort()).toEqual(['last-sign-in-method', 'ok'])
+      expect(await mysqlAuthStore(db).listPasskeys(userId)).toHaveLength(1)
+    }
+    const userId = await userWithPasskeys(mysqlAuthStore(db), 'six@acme.test', 6, false, 'six')
+    const results = await Promise.all(
+      stores.map((s, i) => s.deletePasskeyKeepingSignIn(userId, `six-${i + 1}`, BOTH)),
+    )
+    expect(results.filter((r) => r === 'ok')).toHaveLength(5)
+    expect(await mysqlAuthStore(db).listPasskeys(userId)).toHaveLength(1)
+  })
+
+  test("auth#36: a session row with a newer method reads as 'unknown' with one warning", async () => {
+    await wipe()
+    const warnings: unknown[] = []
+    const store = mysqlAuthStore(db, { logger: { warn: (_m, c) => void warnings.push(c) } })
+    await store.createSession(session('it-social', 'u-36', 'social'))
+    expect((await store.findSession('it-social'))?.method).toBe('unknown')
+    expect((await store.listUserSessions('u-36')).map((x) => x.method)).toEqual(['unknown'])
+    expect(warnings).toEqual([{ store: 'mysql', column: 'auth_sessions.method', value: 'social' }])
   })
 
   test('createAppIdentity: the password only in the app environment, a sign-in, a second instance sees it', async () => {
