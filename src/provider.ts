@@ -63,8 +63,6 @@ import {
   XSRF_COOKIE,
 } from '@strutvane/framework'
 import { type Actor, HTTP_HOOKS, type HttpRequestHookPayload } from '@strutvane/framework/contracts'
-// The namespace too: `ResourceCatalogToken` exists only from framework 0.5.6 (resource-catalog.ts).
-import * as frameworkCore from '@strutvane/framework/core'
 import {
   type Application,
   defineProvider,
@@ -490,9 +488,7 @@ export function createAuthProvider(): Provider {
         // with `generatedResources: 'role-map'` (the same `auth` config tree the framework reads):
         // without the opt-in nothing new opens, not even through `permissions.can()` called from
         // hand-written routes or screens. Absent or any other value: as before.
-        ...(generatedResourcesOptIn(cfg)
-          ? { catalog: appResourceCatalog(app.container, frameworkCore) }
-          : {}),
+        ...(generatedResourcesOptIn(cfg) ? { catalog: appResourceCatalog(app.container) } : {}),
       })
       // Field-level read/write rules ride on the framework's resource hooks (integration map §4).
       registerFieldRules(app.make(HooksToken), permissions)

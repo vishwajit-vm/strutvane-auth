@@ -40,22 +40,18 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 
 ## Not done / must follow
 
-- **Peer range:** `@strutvane/framework` peer, dev dependency and `strutvane.compat` stay `^0.5.0` /
-  `0.5.0`, because 0.5.6 is not on npm yet. Once it is published: move the peer and `compat` to
-  `^0.5.6`, the dev dependency to `0.5.6`, import `ResourceCatalogToken` and the contract types
-  directly (drop the namespace lookup and the mirrored types in `catalog.ts`), and drop the
-  `skipIf` in `test/resource-catalog.test.ts`.
-- CI (dev dependency 0.5.0) skips the one real-token test; it ran locally against a 0.5.6 tarball
-  packed from `fw-teams` d2c10e4.
+- **Peer range (done 2026-12-20, after framework 0.5.6 reached npm `latest`, gitHead 74168d4):**
+  peer and `strutvane.compat` `^0.5.6`, dev dependency `0.5.6` from the registry (lockfile
+  resolved from registry.npmjs.org); `ResourceCatalogToken` and the contract types are imported
+  directly (namespace lookup and mirrored types removed); the real-token tests run unskipped.
 - No int8 in auth: owner ids past 2^31-1 never match `own` grants (narrows). Open question.
 - Not checkable by auth: that a described column really exists in the table (trusted app code
   binds the token; see the module docs of `catalog.ts`).
 
 ## How to verify
 
-`npm ci && npm run ci`; to exercise the real token, `npm pack` framework 0.5.6 and
-`npm install --no-save <tgz>` first, then `npx vitest run test/resource-catalog.test.ts`
-(the "uses the catalog bound under the framework token" test must run, not skip).
+`npm ci && npm run ci` and `npm run test:integration` (Docker). Every test in
+`test/resource-catalog.test.ts` runs (none skipped).
 
 ## Results (2026-12-20, agent-reported)
 
@@ -76,3 +72,11 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 - Integration (slot runner, same tarball): 8 files, 125 passed.
 - With the committed framework 0.5.0: `tsc` clean; `test/resource-catalog.test.ts` 35 passed,
   1 skipped (the `'role-map'` real-token test, as designed).
+
+## Results on the published framework 0.5.6 (2026-12-20, agent-reported)
+
+- `npm ci` (framework 0.5.6 from the registry), gate via the slot runner: 73 files, 1,289 tests
+  passed, 0 skipped, coverage 94.98 / 90.66 / 95.69 / 96.50, build OK. A first run had one
+  30 s timeout under load in `test/team-commands.test.ts` (untouched); that file passed alone
+  (6/6) and the full re-run was green.
+- Integration (slot runner): 8 files, 125 passed.

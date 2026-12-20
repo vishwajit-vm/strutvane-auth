@@ -12,7 +12,7 @@
     - a tenant column must be a listed text or uuid column, else the resource counts as platform-wide, so tenant wildcards never reach it;
     - an owner column must be a listed text, uuid or integer column;
     - integer ids past 2^31-1, row values of the wrong type and non-UUID actor ids on a uuid owner column never match. They are refused, not answered with a server error.
-  - **Older frameworks are unchanged.** On a framework without the token, resources without a policy behave exactly as before. The token is looked up at runtime, so auth still loads on framework 0.5.0–0.5.5.
+  - **Needs `@strutvane/framework` 0.5.6 or newer.** The peer dependency and `strutvane.compat` are now `^0.5.6`: auth imports `ResourceCatalogToken` and the `ResourceCatalog` contract, which 0.5.6 introduced. Upgrade the framework to 0.5.6 together with auth. Where nothing is bound under the token (the framework's v1 runtime), resources without a policy behave exactly as before.
   - `defineAuthConfig` accepts `generatedResources: 'admin-only' | 'role-map'`. The framework reads it, and auth reads the catalog only when it is exactly `'role-map'`.
   - Auth's own database connection now also passes `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` from the app's `.env`. The framework has read both since 0.5.1; before, auth dropped them when they were set only in `.env`.
 

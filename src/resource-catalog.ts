@@ -1,22 +1,16 @@
 /**
- * Finds the framework's resource catalog in an app's container, when the framework has one
- * (`ResourceCatalogToken` in `@strutvane/framework/core`, framework 0.5.6+; RFC-0027 §3.2).
- *
- * Why a lookup instead of a plain import: auth's peer range still accepts framework 0.5.0–0.5.5,
- * which have no such token. A named import of a missing export fails when the module loads, so the
- * token is read from the `/core` namespace at runtime. Without it (an older framework, or a v1
- * runtime that doesn't bind it) the lookup answers `undefined` and the role map behaves exactly as
- * before: resources without a policy have no known schema, and `own` grants and tenant wildcards
- * on them fail closed. Once the peer range requires `^0.5.6`, import the token directly.
- *
- * Used only when the app opts in ({@link generatedResourcesOptIn}).
+ * The app's resource catalog for the role map (`ResourceCatalogToken` in
+ * `@strutvane/framework/core`, framework 0.5.6+; RFC-0027 §3.2), used only when the app opts in.
  *
  * Read lazily: the framework describes resources from the schema registered at boot, after auth's
- * `register()`, and again whenever a new schema is registered.
+ * `register()`, and again whenever a new schema is registered. The framework's v1 runtime doesn't
+ * bind the token; without a binding the role map behaves exactly as before: resources without a
+ * policy have no known schema, and `own` grants and tenant wildcards on them fail closed.
  *
  * @module
  */
-import type { ResourceCatalogLike } from './policy/catalog.ts'
+import type { ResourceCatalog } from '@strutvane/framework/contracts'
+import { type Application, ResourceCatalogToken } from '@strutvane/framework/core'
 
 /**
  * Whether the app opted in to the role map for generated resources: `generatedResources` is
@@ -43,43 +37,27 @@ export function generatedResourcesOptIn(authConfig: unknown): boolean {
   }
 }
 
-/** The two container methods the lookup uses (the framework's `Resolver`). */
-export interface CatalogContainer {
-  has(token: never): boolean
-  make(token: never): unknown
-}
+/** The two container methods the lookup uses. */
+export type CatalogContainer = Pick<Application['container'], 'has' | 'make'>
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null
 
-/** A framework token: `{ id: symbol, name: string }` (core's `token()`). */
-function isToken(value: unknown): boolean {
-  return isRecord(value) && typeof value['id'] === 'symbol' && typeof value['name'] === 'string'
-}
-
 /**
- * A function returning the app's resource catalog, or `undefined` when the framework has none.
- * `core` is the `@strutvane/framework/core` namespace (a parameter, so tests can pass a fake one).
- * A container or catalog that throws, or binds something that is not a catalog, also answers
- * `undefined` (fail closed).
+ * A function returning the app's resource catalog, or `undefined` when none is bound. A container
+ * that throws, or a binding that is not a catalog (any provider may rebind the token), also
+ * answers `undefined` (fail closed).
  *
  * @example
- * import * as core from '@strutvane/framework/core'
- * createPermissionProvider(policies, { roles, catalog: appResourceCatalog(app.container, core) })
+ * createPermissionProvider(policies, { roles, catalog: appResourceCatalog(app.container) })
  */
-export function appResourceCatalog(
-  container: CatalogContainer,
-  core: object,
-): () => ResourceCatalogLike | undefined {
-  const token: unknown = Reflect.get(core, 'ResourceCatalogToken')
-  if (!isToken(token)) return () => undefined
-  const key = token as never
+export function appResourceCatalog(container: CatalogContainer): () => ResourceCatalog | undefined {
   return () => {
     try {
-      if (!container.has(key)) return undefined
-      const catalog = container.make(key)
+      if (!container.has(ResourceCatalogToken)) return undefined
+      const catalog: unknown = container.make(ResourceCatalogToken)
       return isRecord(catalog) && typeof catalog['describe'] === 'function'
-        ? (catalog as unknown as ResourceCatalogLike)
+        ? (catalog as unknown as ResourceCatalog)
         : undefined
     } catch {
       return undefined

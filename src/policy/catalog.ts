@@ -32,47 +32,15 @@
  * with the same trust as one that binds `PermissionProviderToken` itself. The checks above make
  * sure a description can't contradict itself, nor point the role map at an identity table.
  *
- * The types below mirror the contract in `@strutvane/framework/contracts` (0.5.6). They are
- * structural copies so auth keeps working on a framework without the contract: switch to the
- * contract's types once the peer range requires `^0.5.6`.
+ * The types are the framework's contract (`@strutvane/framework/contracts`, 0.5.6+). The checks
+ * below still read every description as untrusted data, whatever its static type says.
  *
  * @module
  */
+import type { ResourceCatalog, ResourceColumnType } from '@strutvane/framework/contracts'
 import { remember } from './bounded.ts'
 import { isInternalTable, isInternalType } from './internal-resources.ts'
 import { type ColumnDef, type ColumnType, fitsType, type ModelSchema } from './schema.ts'
-
-/** A column's value type as the catalog describes it (mirror of `ResourceColumnType`). */
-export type CatalogColumnType = 'text' | 'uuid' | 'integer' | 'float' | 'boolean'
-
-/** One described column (mirror of `ResourceColumn`). */
-export interface CatalogColumn {
-  readonly name: string
-  readonly type: CatalogColumnType
-}
-
-/** One described resource (mirror of `ResourceDescription`). */
-export interface CatalogDescription {
-  /** The permission resource name: `project` in `project.update`. */
-  readonly type: string
-  readonly table: string
-  readonly columns: readonly CatalogColumn[]
-  /** The tenant column; absent for platform-wide data. */
-  readonly tenantColumn?: string
-  /** The column holding the owning user's id (`owner_id`, `user_id`). */
-  readonly ownerColumn?: string
-}
-
-/**
- * The framework's resource catalog (mirror of `ResourceCatalog`): what the role map needs to know
- * about a resource without a policy.
- *
- * @example
- * const catalog: ResourceCatalogLike = { describe: (type) => (type === 'project' ? projects : undefined) }
- */
-export interface ResourceCatalogLike {
-  describe(type: string): CatalogDescription | undefined
-}
 
 /** The reserved field names (RFC-0027 §3.1): the framework maps them to the real columns. */
 export const TENANT_FIELD = 'tenantId'
@@ -84,7 +52,7 @@ const IDENT = /^[a-z_][a-z0-9_]{0,62}$/
 /** More columns than any real table has: a description past this is refused, not scanned. */
 const MAX_COLUMNS = 1600
 
-const TYPES: Readonly<Record<CatalogColumnType, ColumnType>> = Object.freeze({
+const TYPES: Readonly<Record<ResourceColumnType, ColumnType>> = Object.freeze({
   text: 'text',
   uuid: 'uuid',
   integer: 'int4',
@@ -101,7 +69,7 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
 /** A catalog column type as auth's, or `undefined` for anything else. */
 function columnType(value: unknown): ColumnType | undefined {
   return typeof value === 'string' && Object.hasOwn(TYPES, value)
-    ? TYPES[value as CatalogColumnType]
+    ? TYPES[value as ResourceColumnType]
     : undefined
 }
 
@@ -240,9 +208,7 @@ export type CatalogSchemaLookup = ((type: string) => ModelSchema | undefined) & 
  * const schemaOf = catalogSchemas(() => app.make(ResourceCatalogToken))
  * schemaOf('project')?.columns.tenantId // { column: 'tenant_id', type: 'uuid' }
  */
-export function catalogSchemas(
-  catalog: () => ResourceCatalogLike | undefined,
-): CatalogSchemaLookup {
+export function catalogSchemas(catalog: () => ResourceCatalog | undefined): CatalogSchemaLookup {
   const cache = new Map<string, Cached>()
   const lookup = (type: string): ModelSchema | undefined => {
     let description: unknown
@@ -252,7 +218,7 @@ export function catalogSchemas(
         cache.delete(type)
         return undefined
       }
-      description = (current as unknown as ResourceCatalogLike).describe(type)
+      description = (current as unknown as ResourceCatalog).describe(type)
     } catch {
       cache.delete(type)
       return undefined

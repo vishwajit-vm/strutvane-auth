@@ -2,18 +2,16 @@
 // without a policy gets its tenant and owner columns from the catalog, so tenant wildcards and
 // `{ own: true }` grants reach generated resources in teams apps. Every case where the catalog is
 // missing, wrong or hostile must leave access exactly as narrow as before (fail closed).
-import type { Actor } from '@strutvane/framework/contracts'
-import * as core from '@strutvane/framework/core'
-import { createApp, PermissionProviderToken } from '@strutvane/framework/core'
+import type { Actor, ResourceCatalog, ResourceDescription } from '@strutvane/framework/contracts'
+import {
+  createApp,
+  createContainer,
+  PermissionProviderToken,
+  ResourceCatalogToken,
+} from '@strutvane/framework/core'
 import { describe, expect, it } from 'vitest'
 import { MAX_CACHED_TYPES, remember } from '../src/policy/bounded.ts'
-import {
-  type CatalogDescription,
-  catalogSchemas,
-  type ResourceCatalogLike,
-  recordForSchema,
-  schemaFromDescription,
-} from '../src/policy/catalog.ts'
+import { catalogSchemas, recordForSchema, schemaFromDescription } from '../src/policy/catalog.ts'
 import {
   INTERNAL_TABLES,
   INTERNAL_TYPES,
@@ -30,7 +28,7 @@ const TENANT = '0190f2a0-0000-7000-8000-0000000000a1'
 const ALICE = '7'
 
 /** A generated, team-owned resource, as the framework describes `projects`. */
-const PROJECT: CatalogDescription = Object.freeze({
+const PROJECT: ResourceDescription = Object.freeze({
   type: 'project',
   table: 'projects',
   tenantColumn: 'tenant_id',
@@ -41,21 +39,21 @@ const PROJECT: CatalogDescription = Object.freeze({
     { name: 'owner_id', type: 'integer' },
     { name: 'title', type: 'text' },
   ]),
-}) as CatalogDescription
+}) as ResourceDescription
 
 /** A platform-wide generated resource (no tenant column). */
-const SETTING: CatalogDescription = Object.freeze({
+const SETTING: ResourceDescription = Object.freeze({
   type: 'setting',
   table: 'settings',
   columns: Object.freeze([
     { name: 'id', type: 'integer' },
     { name: 'key', type: 'text' },
   ]),
-}) as CatalogDescription
+}) as ResourceDescription
 
 const catalogOf =
-  (...descriptions: CatalogDescription[]) =>
-  (): ResourceCatalogLike => ({
+  (...descriptions: ResourceDescription[]) =>
+  (): ResourceCatalog => ({
     describe: (type) => descriptions.find((d) => d.type === type),
   })
 
@@ -89,7 +87,7 @@ const row = (owner: unknown, extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
-const providerWith = (catalog: () => ResourceCatalogLike | undefined) =>
+const providerWith = (catalog: () => ResourceCatalog | undefined) =>
   createPermissionProvider([], { roles: { roles: ROLES }, catalog })
 
 describe('schemaFromDescription', () => {
@@ -301,7 +299,7 @@ describe('remember', () => {
 
 describe('catalogSchemas', () => {
   it('builds a schema once per description, and again when the description changes', () => {
-    let current: CatalogDescription = PROJECT
+    let current: ResourceDescription = PROJECT
     let calls = 0
     const schemaOf = catalogSchemas(() => ({
       describe: (type) => {
@@ -315,7 +313,7 @@ describe('catalogSchemas', () => {
     current = { ...PROJECT, columns: [...PROJECT.columns] }
     expect(schemaOf('project')).toBe(first)
     // A new registration without the owner column: a new schema, without ownerId.
-    current = { ...PROJECT, ownerColumn: undefined } as unknown as CatalogDescription
+    current = { ...PROJECT, ownerColumn: undefined } as unknown as ResourceDescription
     const second = schemaOf('project')
     expect(second).not.toBe(first)
     expect(second?.columns['ownerId']).toBeUndefined()
@@ -361,10 +359,10 @@ describe('catalogSchemas', () => {
     expect(catalogSchemas(() => undefined)('project')).toBeUndefined()
     expect(catalogSchemas(throwing)('project')).toBeUndefined()
     expect(
-      catalogSchemas(() => ({ describe: throwing }) as unknown as ResourceCatalogLike)('project'),
+      catalogSchemas(() => ({ describe: throwing }) as unknown as ResourceCatalog)('project'),
     ).toBeUndefined()
     expect(
-      catalogSchemas(() => ({ describe: 'x' }) as unknown as ResourceCatalogLike)('project'),
+      catalogSchemas(() => ({ describe: 'x' }) as unknown as ResourceCatalog)('project'),
     ).toBeUndefined()
   })
 })
@@ -442,7 +440,7 @@ describe('createPermissionProvider with a catalog', () => {
         columns: [...PROJECT.columns, { name: 'flag', type: 'boolean' }],
       },
     ]) {
-      const p = providerWith(catalogOf(description as CatalogDescription))
+      const p = providerWith(catalogOf(description as ResourceDescription))
       expect((await update(p, row(7))).allowed).toBe(false)
       expect(await p.filterFor(member, 'project.update', 'project')).toEqual({ op: 'false' })
     }
@@ -610,12 +608,12 @@ describe('createPermissionProvider with a catalog', () => {
   })
 
   it('follows a new schema registration (the catalog is read on every check)', async () => {
-    let described: CatalogDescription | undefined
+    let described: ResourceDescription | undefined
     const p = providerWith(() => ({ describe: () => described }))
     expect((await p.can(inTeam(['owner']), 'project.view')).allowed).toBe(false)
     described = PROJECT
     expect((await p.can(inTeam(['owner']), 'project.view')).allowed).toBe(true)
-    described = { ...PROJECT, tenantColumn: undefined } as unknown as CatalogDescription
+    described = { ...PROJECT, tenantColumn: undefined } as unknown as ResourceDescription
     expect((await p.can(inTeam(['owner']), 'project.view')).allowed).toBe(false)
   })
 
@@ -630,52 +628,35 @@ describe('createPermissionProvider with a catalog', () => {
 })
 
 describe('appResourceCatalog', () => {
-  const catalog: ResourceCatalogLike = { describe: () => PROJECT }
-  const fakeToken = Object.freeze({
-    id: Symbol('strutvane.resources'),
-    name: 'strutvane.resources',
-  })
-  const container = (bound: unknown, has = true) => ({
-    has: (token: never) => has && token === (fakeToken as never),
-    make: () => bound,
+  const catalog: ResourceCatalog = { describe: () => PROJECT }
+
+  it('reads the catalog bound under the framework token, lazily', () => {
+    const container = createContainer()
+    const lookup = appResourceCatalog(container)
+    expect(lookup()).toBeUndefined()
+    container.value(ResourceCatalogToken, catalog)
+    expect(lookup()).toBe(catalog)
   })
 
-  it('reads the token from the core namespace, lazily', () => {
-    expect(appResourceCatalog(container(catalog), { ResourceCatalogToken: fakeToken })()).toBe(
-      catalog,
-    )
-  })
-
-  it('answers undefined on a framework without the token, or with a broken binding', () => {
-    expect(appResourceCatalog(container(catalog), {})()).toBeUndefined()
-    expect(appResourceCatalog(container(catalog), { ResourceCatalogToken: 'x' })()).toBeUndefined()
-    const core = { ResourceCatalogToken: fakeToken }
-    expect(appResourceCatalog(container(catalog, false), core)()).toBeUndefined()
-    expect(appResourceCatalog(container({ describe: 1 }), core)()).toBeUndefined()
-    expect(appResourceCatalog(container(null), core)()).toBeUndefined()
-    const throwing = {
-      has: () => true,
-      make: () => {
-        throw new Error('boom')
-      },
+  it('answers undefined for a binding that is not a catalog, or a container that throws', () => {
+    for (const bound of [{ describe: 1 }, null, 'catalog']) {
+      const container = createContainer()
+      container.value(ResourceCatalogToken, bound as unknown as ResourceCatalog)
+      expect(appResourceCatalog(container)(), String(bound)).toBeUndefined()
     }
-    expect(appResourceCatalog(throwing, core)()).toBeUndefined()
+    const throwing = createContainer()
+    throwing.singleton(ResourceCatalogToken, () => {
+      throw new Error('boom')
+    })
+    expect(appResourceCatalog(throwing)()).toBeUndefined()
   })
 })
 
-// The real wiring: the auth provider reads the framework's own token from the container. Runs when
-// the installed framework has the token (0.5.6+); on an older one the provider behaves as before,
-// which the last test checks.
-const token: unknown = Reflect.get(core, 'ResourceCatalogToken')
-const hasToken = token !== undefined
-
+// The real wiring: the auth provider reads the framework's own token from the app's container.
 const BOUND = { describe: (type: string) => catalogOf(PROJECT, SETTING)().describe(type) }
 
 /** An app with a catalog bound under the framework's token, and `auth` settings `extra`. */
-async function bootWith(
-  catalog: ResourceCatalogLike | undefined,
-  extra: Record<string, unknown> = {},
-) {
+async function bootWith(catalog: ResourceCatalog | undefined, extra: Record<string, unknown> = {}) {
   const app = createApp({
     config: {
       app: { root: process.cwd(), url: 'http://localhost:3000' },
@@ -685,8 +666,7 @@ async function bootWith(
       {
         name: 'test-catalog',
         register(registered) {
-          if (catalog !== undefined && hasToken)
-            registered.container.value(token as never, catalog as never)
+          if (catalog !== undefined) registered.container.value(ResourceCatalogToken, catalog)
         },
       },
       createAuthProvider(),
@@ -720,20 +700,17 @@ const CLOSED = {
 }
 
 describe('the auth provider and ResourceCatalogToken', () => {
-  it.skipIf(!hasToken)(
-    "with generatedResources: 'role-map', uses the catalog bound under the framework token",
-    async () => {
-      const permissions = await bootWith(BOUND, { generatedResources: 'role-map' })
-      expect(await teamAccess(permissions)).toEqual({
-        ownerWildcard: true,
-        memberWildcard: true,
-        own: true,
-        ownList: { op: 'eq', field: 'ownerId', value: 7 },
-        viewList: { op: 'true' },
-        global: false,
-      })
-    },
-  )
+  it("with generatedResources: 'role-map', uses the catalog bound under the framework token", async () => {
+    const permissions = await bootWith(BOUND, { generatedResources: 'role-map' })
+    expect(await teamAccess(permissions)).toEqual({
+      ownerWildcard: true,
+      memberWildcard: true,
+      own: true,
+      ownList: { op: 'eq', field: 'ownerId', value: 7 },
+      viewList: { op: 'true' },
+      global: false,
+    })
+  })
 
   it('without the opt-in (unset, admin-only or anything else) the catalog is never read', async () => {
     for (const extra of [

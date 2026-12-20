@@ -13,7 +13,7 @@
  * policy denies` (see `compileRoleMap` for the full semantics). A resource WITHOUT a policy is then
  * decided by the role map alone; its schema (needed for `own` grants and the in-tenant wildcard
  * bound) comes from `options.schemas`, else from the framework's resource catalog
- * (`options.catalog`, framework 0.5.6+; see catalog.ts), and is otherwise unknown, so those fail
+ * (`options.catalog`; see catalog.ts), and is otherwise unknown, so those fail
  * closed.
  *
  * A personal access token's actor (`attrs.tokenAbilities`, see token-abilities.ts) is held to its
@@ -29,6 +29,7 @@ import type {
   Permission,
   PermissionProvider,
   QueryFilter,
+  ResourceCatalog,
   ResourceRef,
 } from '@strutvane/framework/contracts'
 import { abilityGranted } from '../engine/services/tokens.ts'
@@ -36,7 +37,7 @@ import { PolicyDefinitionError } from '../errors.ts'
 import { tokenAbilitiesOf } from '../token-abilities.ts'
 import { ActorAttributeError } from './bind.ts'
 import { remember } from './bounded.ts'
-import { catalogSchemas, type ResourceCatalogLike, recordForSchema } from './catalog.ts'
+import { catalogSchemas, recordForSchema } from './catalog.ts'
 import { FALSE } from './filter.ts'
 import { definePolicy, type Explanation, type ExtraGrant, type Policy } from './policy.ts'
 import { compileRoleMap, type RoleLayer, type RoleMapConfig } from './roles.ts'
@@ -83,13 +84,13 @@ export interface PermissionProviderOptions {
    * The framework's resource catalog (`ResourceCatalogToken`, framework 0.5.6+), read lazily on
    * every check of a resource that has neither a policy nor a `schemas` entry: its tenant column,
    * owner column and comparable columns become that resource's schema (see catalog.ts for the
-   * checks). Return `undefined` when there is none (an older framework): the resource is then
-   * unknown, as without this option. A policy's schema and `schemas` always win over it.
+   * checks). Return `undefined` when none is bound: the resource is then unknown, as without
+   * this option. A policy's schema and `schemas` always win over it.
    *
    * @example
    * catalog: () => (app.container.has(ResourceCatalogToken) ? app.make(ResourceCatalogToken) : undefined)
    */
-  readonly catalog?: () => ResourceCatalogLike | undefined
+  readonly catalog?: () => ResourceCatalog | undefined
 }
 
 const isLayer = (v: RoleMapConfig | RoleLayer): v is RoleLayer =>
