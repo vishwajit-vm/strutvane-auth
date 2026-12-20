@@ -318,7 +318,7 @@ describe('B-16: auth:token:create', () => {
     const list = cli(root, { args: { email: CI } })
     await command('auth:token:list').run(list.ctx)
     expect(list.lines.join('\n')).toContain(`team ${acme}`)
-    // Removed from Acme: the token no longer acts there.
+    // Removed from Acme: the membership's bound token is deleted with it (B-19).
     const idp = await openIdentityAdmin({ root })
     try {
       const user = await idp.engine.findUserAsSystem({ email: CI })
@@ -332,7 +332,7 @@ describe('B-16: auth:token:create', () => {
     } finally {
       await idp.close()
     }
-    expect((await act(root, plainText)).tenantId).toBeUndefined()
+    expect(await whoIs(root, plainText)).toBeNull()
   })
 
   test('--team is refused for a team the account is not in, an unknown team, or teams off', async () => {

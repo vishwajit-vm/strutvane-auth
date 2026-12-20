@@ -12,7 +12,7 @@ import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import { createNativeEngine } from '../src/identity/native.ts'
 import { authenticateRequest } from '../src/middleware/core.ts'
 import { headerResolver, sessionResolver, tokenTeamResolver } from '../src/tenancy/resolver.ts'
-import { TOKEN_TEAM_ATTR } from '../src/token-abilities.ts'
+import { TOKEN_ABILITIES_ATTR, TOKEN_TEAM_ATTR, tokenTeamOf } from '../src/token-abilities.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 
 const BASE = 'http://localhost:3000'
@@ -256,6 +256,97 @@ describe('the engine actor of a token that asks for a team it may not act in', (
     expect(result.actor?.tenantId).toBeUndefined()
     expect(result.actor?.roles).toEqual([])
     expect(result.actor?.attrs[TOKEN_TEAM_ATTR]).toBe(globex?.id)
+  })
+})
+
+describe("attack: an app's actorAttributes cannot fake a token's team or ceiling", () => {
+  /** An engine whose `actorAttributes` returns both engine-only keys, pointing at `team`. */
+  async function forging(team: () => string | undefined) {
+    const store = memoryAuthStore()
+    const native = createNativeEngine({
+      baseURL: BASE,
+      store,
+      appKey: APP_KEY,
+      config: { features: { teams: true, apiTokens: true }, tokens: { abilities: ['*'] } },
+      actorAttributes: () => ({
+        plan: 'pro',
+        [TOKEN_TEAM_ATTR]: team(),
+        [TOKEN_ABILITIES_ATTR]: ['*'],
+      }),
+    })
+    const { system } = native.auth
+    const ada = await system.createUser({ name: 'Ada', email: 'ada@acme.test', password: PASSWORD })
+    const bob = await system.createUser({
+      name: 'Bob',
+      email: 'bob@globex.test',
+      password: PASSWORD,
+    })
+    const acme = await system.createTeam({ name: 'Acme', slug: 'acme', ownerId: ada.id })
+    const globex = await system.createTeam({ name: 'Globex', slug: 'globex', ownerId: bob.id })
+    return { native, system, ada, acme, globex }
+  }
+
+  test("a token actor keeps the engine's tokenTeam (null without a header), never the app's", async () => {
+    let target: string | undefined
+    const { native, system, ada, acme, globex } = await forging(() => target)
+    target = globex.id
+    const { plainText } = await system.createToken({ userId: ada.id, name: 't', teamId: acme.id })
+    const plain = await native.authenticate(
+      new Request(`${BASE}/api/projects`, { headers: { authorization: `Bearer ${plainText}` } }),
+    )
+    // Bound to Acme, no header: the engine names Acme (the bound team), the app's Globex is gone.
+    expect(plain.actor?.attrs[TOKEN_TEAM_ATTR]).toBe(acme.id)
+    expect(plain.actor?.attrs['plan']).toBe('pro')
+    expect(plain.actor?.tenantId).toBe(acme.id)
+    // Through the provider's resolvers, Globex is never reached.
+    const outcome = await authenticateRequest(
+      new Request(`${BASE}/api/projects`, { headers: { authorization: `Bearer ${plainText}` } }),
+      { engine: native, tenancy: { resolvers: RESOLVERS } },
+    )
+    expect(outcome.ok ? outcome.state.tenant?.id : 'refused').toBe(acme.id)
+    // An unbound token with no header: tokenTeam is set by the engine, to null.
+    const free = await system.createToken({ userId: ada.id, name: 'free' })
+    const unbound = await native.authenticate(
+      new Request(`${BASE}/api/projects`, {
+        headers: { authorization: `Bearer ${free.plainText}` },
+      }),
+    )
+    expect(Object.hasOwn(unbound.actor?.attrs ?? {}, TOKEN_TEAM_ATTR)).toBe(true)
+    expect(unbound.actor?.attrs[TOKEN_TEAM_ATTR]).toBeNull()
+    expect(tokenTeamOf(unbound.actor ?? null)).toBeUndefined()
+  })
+
+  test('a session actor never carries the token keys, so no resolver treats it as a token', async () => {
+    const { native, globex } = await forging(() => globex.id)
+    const signIn = await native.signIn(
+      { email: 'ada@acme.test', password: PASSWORD },
+      new Request(`${BASE}/api/auth/login`, { method: 'POST' }),
+    )
+    const actor = signIn.ok ? signIn.value.actor : null
+    expect(actor).not.toBeNull()
+    expect(Object.hasOwn(actor?.attrs ?? {}, TOKEN_TEAM_ATTR)).toBe(false)
+    expect(Object.hasOwn(actor?.attrs ?? {}, TOKEN_ABILITIES_ATTR)).toBe(false)
+    expect(actor?.attrs['plan']).toBe('pro')
+    expect(tokenTeamOf(actor)).toBeUndefined()
+  })
+
+  test('tokenTeamOf answers only for an actor that carries both engine keys', () => {
+    const team = '0190f2a0-0000-7000-8000-00000000000a'
+    const actor = (attrs: Record<string, unknown>): Actor => ({
+      type: 'user',
+      id: '1',
+      roles: [],
+      attrs,
+    })
+    expect(tokenTeamOf(actor({ [TOKEN_TEAM_ATTR]: team }))).toBeUndefined()
+    expect(tokenTeamOf(actor({ [TOKEN_TEAM_ATTR]: team, [TOKEN_ABILITIES_ATTR]: [] }))).toBe(team)
+    expect(
+      tokenTeamOf(actor({ [TOKEN_TEAM_ATTR]: null, [TOKEN_ABILITIES_ATTR]: [] })),
+    ).toBeUndefined()
+    expect(
+      tokenTeamOf(actor({ [TOKEN_TEAM_ATTR]: '', [TOKEN_ABILITIES_ATTR]: [] })),
+    ).toBeUndefined()
+    expect(tokenTeamOf(null)).toBeUndefined()
   })
 })
 

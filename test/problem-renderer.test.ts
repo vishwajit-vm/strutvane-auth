@@ -166,35 +166,65 @@ describe('authenticateRequest renderProblem', () => {
 describe('auth never logs an invitation token from the path', () => {
   test('an unexpected failure on /team-invitations/<token> reports the route pattern only', async () => {
     const base = memoryAuthStore()
+    // The database goes away after the visitor signed in: every page and accept then fails
+    // unexpectedly, which is exactly when the handler reports the route.
+    let broken = false
     const store: AuthStore = {
       ...base,
+      findSession: async (digest) => {
+        if (broken) throw new Error('database unavailable')
+        return await base.findSession(digest)
+      },
       findInvitationByDigest: async () => {
         throw new Error('database unavailable')
       },
     }
+    const APP = 'http://localhost:3000'
     const native = createNativeEngine({
-      baseURL: 'http://localhost:3000',
+      baseURL: APP,
       store,
       appKey: `base64:${Buffer.alloc(32, 5).toString('base64')}`, // trufflehog:ignore
       config: { features: { teams: true } },
     })
+    const password = 'a long enough password for the log test' // trufflehog:ignore
+    await native.auth.system.createUser({ name: 'Ada', email: 'ada@acme.test', password })
     const logged: string[] = []
     const handle = createAuthHandler(native.auth, {
       onError: (route, error) => logged.push(`${route} ${String(error)}`),
     })
+    const signIn = await handle(
+      new Request(`${APP}/login`, {
+        method: 'POST',
+        headers: { origin: APP, 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'ada@acme.test', password }),
+      }),
+      { ip: '203.0.113.9' },
+    )
+    expect(signIn.status).toBe(200)
+    const cookie = signIn.headers
+      .getSetCookie()
+      .map((line) => line.split(';')[0] ?? '')
+      .join('; ')
+    broken = true
     const secret = 'inv_0123456789abcdefghijklmnopqrstuv'
     for (const method of ['GET', 'POST']) {
       const response = await handle(
-        new Request(`http://localhost:3000/team-invitations/${secret}`, {
+        new Request(`${APP}/team-invitations/${secret}`, {
           method,
-          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            origin: APP,
+            cookie,
+          },
           ...(method === 'POST' ? { body: '{}' } : {}),
         }),
         { ip: '203.0.113.9' },
       )
+      expect(response.status, method).toBe(500)
       expect(await response.text()).not.toContain(secret)
     }
-    expect(logged.length).toBeGreaterThan(0)
+    expect(logged).toHaveLength(2)
     for (const line of logged) {
       expect(line).toContain('/team-invitations/:token')
       expect(line).not.toContain(secret)
