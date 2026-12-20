@@ -1,5 +1,17 @@
 # @strutvane/auth
 
+## 0.5.5
+
+### Patch Changes
+
+- Removing a passkey keeps a way to sign in (#35), and a session sign-in method this version does not know no longer fails to load (#36).
+  
+  - **Keep a way to sign in (#35).** `DELETE {api}/auth/user/passkeys/:id` is refused with 409 `last_sign_in_method` ("Add another way to sign in before removing this one"), removing nothing, when the passkey is the account's last way to sign in: no password and no other passkey. A password counts only while password sign-in is on. With email links on, every account keeps that way in, so the guard does not apply. A password reset by email is recovery, not a way in.
+  - **Atomic.** The check and the delete are one store operation, `AuthStore.deletePasskeyKeepingSignIn(userId, id, counted)`, under one per-user lock: the user's `users` row (`SELECT … FOR UPDATE` on PostgreSQL, MySQL and MariaDB; the write lock on SQLite). Two removals at once can no longer both pass the check and leave zero passkeys. Custom `AuthStore` implementations must add this method (the store contract in `test/support/store-contract.ts` shows what it must do).
+  - **Operators.** New `auth.system.removePasskey({ userId, passkeyId, allowLastSignInMethod? })` answers `'ok' | 'not-found' | 'last-sign-in-method'`. It goes through the same guard by default; only an explicit `allowLastSignInMethod: true` removes the last way in, for a lost or compromised device, after which the operator gives the user a way back (`node strut auth:user:password`). Deleting a user (`forgetUser`) and a password reset still remove passkeys without the guard, as before.
+  - **Unknown session methods (#36).** A session row whose `method` this version does not know (written by a newer auth, then rolled back) now reads as `'unknown'` instead of throwing, so those sessions keep working instead of failing with a server error. `'unknown'` is never treated as a known method: nothing grants, skips or shortens a check because of it. The SQL stores log one warning per unknown value through the framework logger (never `console`). An unknown session `state` still fails closed.
+  - **Types.** New `SessionMethod = LoginMethod | 'unknown'`: `AuthState.session.method`, `SessionView.method`, `SessionRecord.method` and the `login` event's `method` are now `SessionMethod`. Code that switches over them must handle `'unknown'`. New `SignInCredential`, `PasskeyRemoval`, and store options `{ logger }` on `sqliteAuthStore`, `postgresAuthStore`, `mysqlAuthStore` and `memoryAuthStore` (the app provider passes the framework logger).
+
 ## 0.5.4
 
 ### Patch Changes
