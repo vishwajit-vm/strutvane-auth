@@ -11,6 +11,7 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
@@ -19,10 +20,18 @@ import type {
   OneTimeRecord,
   PasskeyRecord,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { sessionMethodReader } from './session-method.ts'
+
+/** Options for {@link memoryAuthStore}. */
+export interface MemoryAuthStoreOptions {
+  /** Where the store reports rows it reads in a safe way instead of throwing (auth#36). */
+  readonly logger?: AuthLogger
+}
 
 /**
  * A fresh, empty in-memory auth store.
@@ -32,7 +41,10 @@ import type {
  * const store = memoryAuthStore()
  * ```
  */
-export function memoryAuthStore(): AuthStore {
+export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore {
+  const methodOf = sessionMethodReader('memory', options.logger)
+  /** A session as the SQL stores would read it back (an unknown method reads as `'unknown'`). */
+  const read = (s: SessionRecord): SessionRecord => ({ ...s, method: methodOf(s.method) })
   const users = new Map<string, UserRecord>()
   const roles = new Map<string, readonly string[]>()
   const sessions = new Map<string, SessionRecord>()
@@ -103,7 +115,8 @@ export function memoryAuthStore(): AuthStore {
       sessions.set(session.digest, session)
     },
     async findSession(digest) {
-      return sessions.get(digest)
+      const s = sessions.get(digest)
+      return s ? read(s) : undefined
     },
     async updateSession(digest, patch) {
       const s = sessions.get(digest)
@@ -122,7 +135,7 @@ export function memoryAuthStore(): AuthStore {
       return n
     },
     async listUserSessions(userId) {
-      return [...sessions.values()].filter((s) => s.userId === userId)
+      return [...sessions.values()].filter((s) => s.userId === userId).map(read)
     },
 
     async putOneTime(record) {
@@ -178,6 +191,19 @@ export function memoryAuthStore(): AuthStore {
       const p = passkeys.get(id)
       if (!p || p.userId !== userId) return false
       return passkeys.delete(id)
+    },
+    async deletePasskeyKeepingSignIn(userId, id, counted) {
+      // One synchronous step (no await between the check and the delete): atomic in-process.
+      const p = passkeys.get(id)
+      const user = users.get(userId)
+      if (!p || p.userId !== userId || !user) return 'not-found'
+      const otherWayIn: Record<SignInCredential, () => boolean> = {
+        password: () => user.passwordHash !== null,
+        passkey: () => [...passkeys.values()].some((o) => o.userId === userId && o.id !== id),
+      }
+      if (!counted.some((kind) => otherWayIn[kind]())) return 'last-sign-in-method'
+      passkeys.delete(id)
+      return 'ok'
     },
 
     async addToken(token) {

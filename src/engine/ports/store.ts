@@ -12,16 +12,26 @@
  *   callers (SQL: `DELETE … RETURNING` / a conditional `UPDATE`).
  * - **Guards are atomic.** `changeMemberRole` decides "would this leave the team without an
  *   admin?" in the same statement that writes (a conditional `UPDATE`/`DELETE`, or a row lock),
- *   never as a read followed by a write (CONSISTENCY #117).
+ *   never as a read followed by a write (CONSISTENCY #117). `deletePasskeyKeepingSignIn` decides
+ *   "does the user keep another way to sign in?" the same way: under one per-user lock (SQL: the
+ *   user's `users` row, `SELECT … FOR UPDATE`; SQLite: the write lock), so two removals at once
+ *   can never both pass the check (auth#35). Every future operation that takes a way to sign in
+ *   away (unlinking a social account, RFC-0025) must take the same lock.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.
- * - **Unknown enum values fail closed.** A row whose `state` or `method` is not one of the known
- *   values must throw, never map to a default (an unknown state read as `active` signs in a pending
- *   two-factor session).
+ * - **Unknown enum values fail closed.** A row whose `state` (or a one-time `purpose`) is not one
+ *   of the known values must throw, never map to a default (an unknown state read as `active` signs
+ *   in a pending two-factor session).
+ * - **Except a session's `method`** (auth#36): it only says how the user signed in, for the
+ *   sessions list and `state()`, and nothing grants anything because of it. A value this version
+ *   does not know (written by a newer auth, then rolled back) reads as `'unknown'`, never as one of
+ *   the known methods, and the store logs ONE warning per value through the logger it was given
+ *   (never `console`). Throwing would sign out every session a newer version created.
  *
  * @module
  */
+import type { SessionMethod } from './events.ts'
 
 /** A user row. */
 export interface UserRecord {
@@ -71,7 +81,7 @@ export interface SessionRecord {
   readonly idleMs: number
   readonly remember: boolean
   /** How the user proved who they are at sign-in (shown in the sessions list). */
-  readonly method: 'password' | 'email-link' | 'passkey'
+  readonly method: SessionMethod
   readonly passwordConfirmedAt: number | null
   /** The admin who is impersonating `userId`, or `null`. */
   readonly impersonatorId: string | null
@@ -118,6 +128,18 @@ export interface PasskeyRecord {
   readonly createdAt: number
   readonly lastUsedAt: number | null
 }
+
+/**
+ * A stored credential that signs a user in on its own, for the "keep a way to sign in" guard
+ * (auth#35). The service passes the kinds that count under the app's config (a password counts
+ * only with `features.password` on). A new kind (a linked social account, RFC-0025) is added
+ * here, and every store must then say how it counts it: the stores key their checks by this
+ * union, so a store that forgets one does not compile.
+ */
+export type SignInCredential = 'password' | 'passkey'
+
+/** What {@link AuthStore.deletePasskeyKeepingSignIn} did. */
+export type PasskeyRemoval = 'ok' | 'not-found' | 'last-sign-in-method'
 
 /** A personal access token row (Sanctum's `personal_access_tokens`). */
 export interface TokenRecord {
@@ -242,8 +264,33 @@ export interface AuthStore {
     expected: number,
     patch: { readonly counter: number; readonly lastUsedAt: number; readonly backedUp: boolean },
   ): Promise<boolean>
-  /** Delete one of `userId`'s passkeys; false when it does not belong to them. */
+  /**
+   * Delete one of `userId`'s passkeys, unguarded; false when it does not belong to them. For
+   * removals that do not depend on another way in remaining (the account is being deleted, or a
+   * password reset just set a password). A user's own removal uses
+   * {@link deletePasskeyKeepingSignIn}.
+   */
   deletePasskey(userId: string, id: string): Promise<boolean>
+  /**
+   * Delete one of `userId`'s passkeys only if the user still has another way to sign in after it:
+   * one of the `counted` credentials other than this passkey (a password, another passkey).
+   * Atomic (auth#35): the check and the delete run under one per-user lock, so two removals at
+   * once (or a removal and any other operation that takes a way in away) cannot both pass it.
+   *
+   * Resolves `'not-found'` when the passkey is not `userId`'s (or the user does not exist), and
+   * `'last-sign-in-method'` when it is their last counted way in; neither changes anything.
+   *
+   * @example
+   * ```ts
+   * const outcome = await store.deletePasskeyKeepingSignIn(user.id, passkeyId, ['password', 'passkey'])
+   * if (outcome === 'last-sign-in-method') throw new AuthError('last_sign_in_method')
+   * ```
+   */
+  deletePasskeyKeepingSignIn(
+    userId: string,
+    id: string,
+    counted: readonly SignInCredential[],
+  ): Promise<PasskeyRemoval>
 
   // Personal access tokens
   addToken(token: TokenRecord): Promise<void>

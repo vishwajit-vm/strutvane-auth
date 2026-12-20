@@ -7,9 +7,16 @@ import { manualClock } from '../../src/engine/ports/clock.ts'
 import type { AuthStore } from '../../src/engine/ports/store.ts'
 import { memoryAuthStore, memoryCounterStore } from '../../src/engine/store/memory.ts'
 import { postgresAuthStore, postgresCounterStore } from '../../src/engine/store/postgres.ts'
+import { sessionMethodReader } from '../../src/engine/store/session-method.ts'
 import { sqliteAuthStore, sqliteCounterStore } from '../../src/engine/store/sqlite.ts'
 import { sqliteWithAuthSchema } from '../support/auth-schema.ts'
-import { storeContract, UUID_1, user } from '../support/store-contract.ts'
+import {
+  session,
+  storeContract,
+  UUID_1,
+  user,
+  userWithPasskeys,
+} from '../support/store-contract.ts'
 import { Browser, harness, rejectsWith, START } from './helpers/harness.ts'
 import { pgliteSchemaClient } from './helpers/pg.ts'
 
@@ -189,13 +196,13 @@ describe('PostgreSQL: several app instances on one database, rows that fail clos
     expect(results.find((r) => r !== undefined)?.payload).toEqual({ nonce: 'n' })
   })
 
-  it('unknown session states, methods and one-time purposes fail closed', async () => {
+  it('unknown session states and one-time purposes fail closed', async () => {
     const client = pgliteSchemaClient()
     const store = postgresAuthStore(client)
     for (const [state, method] of [
       ['Two-Factor', 'password'],
       ['pending', 'password'],
-      ['active', 'sso'],
+      ['pending', 'sso'],
     ] as const) {
       await client.query(
         `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember)
@@ -252,7 +259,7 @@ describe('SQLite across connections (several app processes on one database)', ()
     expect(await a.advanceTotpStep(id, 5)).toBe(false)
   })
 
-  it('an unknown session state or method in a row fails closed (never read as an active session)', async () => {
+  it('an unknown session state in a row fails closed (never read as an active session)', async () => {
     // An ORM store or a hand-edited row may hold values the schema CHECK would refuse (a
     // case-insensitive column, a new state from a later version). Mapping "anything else" to
     // 'active' would turn a pending two-factor session into a signed-in one.
@@ -262,7 +269,8 @@ describe('SQLite across connections (several app processes on one database)', ()
       ['Two-Factor', 'password'],
       ['pending', 'password'],
       ['two-factor ', 'password'],
-      ['active', 'sso'],
+      // An unknown method does not rescue an unknown state: the row still throws.
+      ['pending', 'sso'],
     ] as const) {
       db.prepare(
         `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember)
@@ -376,5 +384,132 @@ describe('SQLite across connections (several app processes on one database)', ()
       await counters.delete('k')
       expect(await counters.get('k')).toBeUndefined()
     }
+  })
+})
+
+/** A logger that records each warning's context. */
+const recorder = () => {
+  const warnings: Readonly<Record<string, unknown>>[] = []
+  return {
+    warnings,
+    logger: {
+      warn: (_message: string, context?: Readonly<Record<string, unknown>>) =>
+        void warnings.push(context ?? {}),
+    },
+  }
+}
+
+describe("auth#36: an unknown session method reads as 'unknown' with one warning, never a throw", () => {
+  const ROWS = [
+    ['d-social-1', 'social'],
+    ['d-social-2', 'social'],
+    ['d-sso', 'SSO'],
+    ['d-ok', 'email-link'],
+  ] as const
+
+  /** Every row read twice (find + list): each unknown VALUE is warned about exactly once. */
+  const check = async (store: AuthStore, warnings: Readonly<Record<string, unknown>>[]) => {
+    for (const [digest, method] of ROWS) {
+      const found = await store.findSession(digest)
+      expect(found?.method, method).toBe(method === 'email-link' ? 'email-link' : 'unknown')
+      expect(found?.state).toBe('active')
+    }
+    expect((await store.listUserSessions('u')).map((x) => x.method).sort()).toEqual([
+      'email-link',
+      'unknown',
+      'unknown',
+      'unknown',
+    ])
+    expect(warnings.map((w) => w['value']).sort()).toEqual(['SSO', 'social'])
+    expect(warnings.every((w) => w['column'] === 'auth_sessions.method')).toBe(true)
+  }
+
+  it('SQLite', async () => {
+    const db = sqliteWithAuthSchema()
+    try {
+      const { warnings, logger } = recorder()
+      const store = sqliteAuthStore(db, { logger })
+      for (const [digest, method] of ROWS)
+        db.prepare(
+          `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember)
+           VALUES (?, 'u', 'active', ?, 1, 1, 9999999999999, 1000, 0)`,
+        ).run(digest, method)
+      await check(store, warnings)
+      expect(warnings[0]?.['store']).toBe('sqlite')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('PostgreSQL', async () => {
+    const client = pgliteSchemaClient()
+    const { warnings, logger } = recorder()
+    const store = postgresAuthStore(client, { logger })
+    for (const [digest, method] of ROWS)
+      await client.query(
+        `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember)
+         VALUES ($1, 'u', 'active', $2, 1, 1, 9999999999999, 1000, false)`,
+        [digest, method],
+      )
+    await check(store, warnings)
+    expect(warnings[0]?.['store']).toBe('postgres')
+  })
+
+  it('memory', async () => {
+    const { warnings, logger } = recorder()
+    const store = memoryAuthStore({ logger })
+    for (const [digest, method] of ROWS) await store.createSession(session(digest, 'u', method))
+    await check(store, warnings)
+  })
+
+  it('the reader: inert log values, a bounded memory, and a broken or missing logger never throws', () => {
+    const { warnings, logger } = recorder()
+    const read = sessionMethodReader('test', logger)
+    expect(read('social\u0000\n<script>'.repeat(10))).toBe('unknown')
+    expect(warnings[0]?.['value']).toMatch(/^[\x20-\x7e]{1,40}$/)
+    expect(read(42)).toBe('unknown')
+    expect(warnings[1]?.['value']).toBe('(number)')
+    for (let i = 0; i < 100; i++) expect(read(`m${i}`)).toBe('unknown')
+    expect(warnings.length).toBe(32)
+    const broken = sessionMethodReader('test', {
+      warn: () => {
+        throw new Error('logger down')
+      },
+    })
+    expect(broken('social')).toBe('unknown')
+    expect(sessionMethodReader('test', undefined)('social')).toBe('unknown')
+    expect(read('password')).toBe('password')
+  })
+})
+
+describe('auth#35: two removals at once of the last two passkeys leave one (every store)', () => {
+  /** Remove both of a passwordless user's two passkeys at once, through two store instances. */
+  const race = async (first: AuthStore, second: AuthStore, email: string) => {
+    const userId = await userWithPasskeys(first, email, 2, false, email.split('@')[0])
+    const prefix = email.split('@')[0] ?? ''
+    const results = await Promise.all([
+      first.deletePasskeyKeepingSignIn(userId, `${prefix}-1`, ['password', 'passkey']),
+      second.deletePasskeyKeepingSignIn(userId, `${prefix}-2`, ['password', 'passkey']),
+    ])
+    expect([...results].sort()).toEqual(['last-sign-in-method', 'ok'])
+    expect(await first.listPasskeys(userId)).toHaveLength(1)
+  }
+
+  it('memory', async () => {
+    const store = memoryAuthStore()
+    for (let i = 0; i < 5; i++) await race(store, store, `m${i}@acme.test`)
+  })
+
+  it('SQLite, two connections to one file (two app processes)', async () => {
+    const file = join(dir, 'passkey-race.sqlite')
+    const a = sqliteAuthStore(openFile(file))
+    const b = sqliteAuthStore(openFile(file))
+    for (let i = 0; i < 5; i++) await race(a, b, `s${i}@acme.test`)
+  })
+
+  it('PostgreSQL (PGlite: serialised; the real-server race is in the integration suite)', async () => {
+    const shared = pgliteSchemaClient()
+    const [a, b] = [postgresAuthStore(shared), postgresAuthStore(shared)]
+    for (let i = 0; i < 5; i++) await race(a, b, `p${i}@acme.test`)
   })
 })

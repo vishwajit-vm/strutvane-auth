@@ -16,6 +16,7 @@ export {
   frameworkDatabaseClient,
   type PGliteLike,
   type PgPoolLike,
+  type PostgresAuthStoreOptions,
   type PostgresClient,
   type PostgresRow,
   pgliteClient,

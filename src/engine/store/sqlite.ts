@@ -16,19 +16,23 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
   MemberRecord,
   OneTimeRecord,
   PasskeyRecord,
+  PasskeyRemoval,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { type SessionMethodReader, sessionMethodReader } from './session-method.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 type Row = Record<string, unknown>
@@ -79,7 +83,6 @@ const toUser = (r: Row): UserRecord => ({
 })
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
-const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
 
 /** Exactly one of `allowed`, or a TypeError: an unknown value is never mapped to a default. */
 function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): T {
@@ -89,13 +92,14 @@ function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): 
   return found
 }
 
-const toSession = (r: Row): SessionRecord => {
+const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => {
   return {
     digest: str(r, 'id'),
     userId: str(r, 'user_id'),
     // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
     state: oneOf(r, 'state', SESSION_STATES),
-    method: oneOf(r, 'method', SESSION_METHODS),
+    // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
+    method: methodOf(r['method']),
     createdAt: num(r, 'created_at'),
     lastSeenAt: num(r, 'last_activity'),
     expiresAt: num(r, 'expires_at'),
@@ -219,6 +223,15 @@ function setClause(
   return { sql: parts.join(', '), values }
 }
 
+/** Options for {@link sqliteAuthStore}. */
+export interface SqliteAuthStoreOptions {
+  /**
+   * Where the store reports rows it reads in a safe way instead of throwing (a session `method`
+   * this version does not know, auth#36). The app provider passes the framework's logger.
+   */
+  readonly logger?: AuthLogger
+}
+
 /**
  * An {@link AuthStore} on a `node:sqlite` database. The tables must exist: the app's migrations
  * create them (`node strut migrate`); this store never creates or alters one.
@@ -226,10 +239,12 @@ function setClause(
  * @example
  * ```ts
  * import { DatabaseSync } from 'node:sqlite'
- * const store = sqliteAuthStore(new DatabaseSync('database/database.sqlite'))
+ * const store = sqliteAuthStore(new DatabaseSync('database/database.sqlite'), { logger })
  * ```
  */
-export function sqliteAuthStore(db: DatabaseSync): AuthStore {
+export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOptions = {}): AuthStore {
+  const methodOf = sessionMethodReader('sqlite', options.logger)
+  const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const get = (sql: string, ...params: SQLInputValue[]): Row | undefined =>
     db.prepare(sql).get(...params) as Row | undefined
@@ -241,11 +256,12 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
   // database write lock, so two connections demoting each other cannot both pass it.
   const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
     WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
-  const tx = (fn: () => void): void => {
+  const tx = <T>(fn: () => T): T => {
     db.exec('BEGIN IMMEDIATE')
     try {
-      fn()
+      const result = fn()
       db.exec('COMMIT')
+      return result
     } catch (error) {
       db.exec('ROLLBACK')
       throw error
@@ -345,7 +361,7 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
     async findSession(digest) {
       const row = get('SELECT * FROM auth_sessions WHERE id = ?', digest)
-      return row ? toSession(row) : undefined
+      return row ? toSessionRow(row) : undefined
     },
     async updateSession(digest, patch) {
       const set = setClause(patch, SESSION_COLUMNS)
@@ -360,7 +376,7 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         : run('DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?', userId, exceptDigest)
     },
     async listUserSessions(userId) {
-      return all('SELECT * FROM auth_sessions WHERE user_id = ?', userId).map(toSession)
+      return all('SELECT * FROM auth_sessions WHERE user_id = ?', userId).map(toSessionRow)
     },
 
     async putOneTime(r) {
@@ -467,6 +483,26 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
     async deletePasskey(userId, id) {
       return run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId) === 1
+    },
+    async deletePasskeyKeepingSignIn(userId, id, counted) {
+      const key = userKey(userId)
+      if (key === undefined) return 'not-found'
+      // BEGIN IMMEDIATE takes the database write lock before the check: a removal on another
+      // connection waits (busy_timeout) and then sees this one's result (auth#35).
+      return tx((): PasskeyRemoval => {
+        const user = get('SELECT password FROM users WHERE id = ?', key)
+        if (!user || !get('SELECT 1 FROM passkeys WHERE id = ? AND user_id = ?', id, userId))
+          return 'not-found'
+        const otherWayIn: Record<SignInCredential, () => boolean> = {
+          password: () => strOrNull(user, 'password') !== null,
+          passkey: () =>
+            get('SELECT 1 FROM passkeys WHERE user_id = ? AND id <> ? LIMIT 1', userId, id) !==
+            undefined,
+        }
+        if (!counted.some((kind) => otherWayIn[kind]())) return 'last-sign-in-method'
+        run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId)
+        return 'ok'
+      })
     },
 
     async addToken(t) {

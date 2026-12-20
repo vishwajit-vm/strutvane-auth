@@ -59,6 +59,7 @@ describe('createProblemRenderer', () => {
       'signature_expired',
       'password_confirmation_required',
       'last_admin',
+      'last_sign_in_method',
     ])
       expect(r.get(code)?.title, code).toMatch(/^[A-Z][^.]*[^.]$/)
   })

@@ -12,6 +12,15 @@
 /** How a user proved who they are. */
 export type LoginMethod = 'password' | 'email-link' | 'passkey'
 
+/**
+ * How a session's user proved who they are: a {@link LoginMethod}, or `'unknown'` for a stored
+ * value this version does not know (auth#36: a newer auth wrote it, then the app rolled back).
+ * `'unknown'` is never treated as any known method: nothing grants, skips or shortens a check
+ * because of a session's method (the password-confirmation window, two-factor and step-up read
+ * other fields), and code that branches on it must handle `'unknown'` as the weakest case.
+ */
+export type SessionMethod = LoginMethod | 'unknown'
+
 /** The second factor used, when there was one. */
 export type SecondFactor = 'totp' | 'recovery-code' | 'passkey' | 'trusted-device'
 
@@ -42,7 +51,11 @@ export type AuthEvent =
   | (Base & {
       readonly type: 'login'
       readonly userId: string
-      readonly method: LoginMethod
+      /**
+       * `'unknown'` only when a pending two-factor sign-in was started by a newer auth with a
+       * first factor this version does not know (auth#36).
+       */
+      readonly method: SessionMethod
       readonly secondFactor: SecondFactor | null
     })
   | (Base & {

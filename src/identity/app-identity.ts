@@ -455,7 +455,7 @@ async function mysqlIdentity(
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
     const { mysqlAuthStore, mysqlCounterStore } = await import('../engine/store/mysql.ts')
-    const store = mysqlAuthStore(connection)
+    const store = mysqlAuthStore(connection, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: mysqlCounterStore(connection) })
     return { engine, native: engine, driver: 'database', dialect: 'mysql', tablesMissing, close }
@@ -534,7 +534,7 @@ async function postgresIdentity(
     }
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
-    const store = postgresAuthStore(client)
+    const store = postgresAuthStore(client, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: postgresCounterStore(client) })
     return {
@@ -581,7 +581,7 @@ async function sqliteIdentity(
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
     const { sqliteAuthStore, sqliteCounterStore } = await import('../engine/store/sqlite.ts')
-    const store = sqliteAuthStore(db)
+    const store = sqliteAuthStore(db, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: sqliteCounterStore(db) })
     return {

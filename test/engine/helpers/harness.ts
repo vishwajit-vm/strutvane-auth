@@ -108,7 +108,17 @@ export function harness(options: HarnessOptions = {}): Harness {
   const kind = options.store ?? 'memory'
   const db = options.db ?? (kind === 'sqlite' ? sqliteWithAuthSchema() : undefined)
   const pg = options.pg ?? (kind === 'postgres' ? pgliteSchemaClient() : undefined)
-  const store = db ? sqliteAuthStore(db) : pg ? postgresAuthStore(pg) : memoryAuthStore()
+  const logs: string[] = []
+  const logger = {
+    warn: (message: string, context?: Readonly<Record<string, unknown>>) =>
+      void logs.push(`${message} ${JSON.stringify(context ?? {})}`),
+  }
+  // The stores log through the same logger as the engine (the redaction tests scan both).
+  const store = db
+    ? sqliteAuthStore(db, { logger })
+    : pg
+      ? postgresAuthStore(pg, { logger })
+      : memoryAuthStore({ logger })
   const counters = db
     ? sqliteCounterStore(db, clock)
     : pg
@@ -116,7 +126,6 @@ export function harness(options: HarnessOptions = {}): Harness {
       : memoryCounterStore(clock)
   const mails: AuthMail[] = []
   const events: AuthEvent[] = []
-  const logs: string[] = []
   const secrets = new Set<string>()
   const auth = createAuth({
     config: defineAuthConfig({ appUrl: 'http://localhost:3000', ...options.config }),
@@ -132,9 +141,7 @@ export function harness(options: HarnessOptions = {}): Harness {
       },
     },
     events: { emit: (e) => void events.push(e) },
-    logger: {
-      warn: (message, context) => void logs.push(`${message} ${JSON.stringify(context ?? {})}`),
-    },
+    logger,
     ...(options.passwordCheck ? { passwordCheck: options.passwordCheck } : {}),
   })
   const h: Harness = {

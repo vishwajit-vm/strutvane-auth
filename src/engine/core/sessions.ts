@@ -15,7 +15,7 @@ import { randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { normalizeIp } from '../limits/ip.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
-import type { LoginMethod } from '../ports/events.ts'
+import type { SessionMethod } from '../ports/events.ts'
 import type { SessionRecord, SessionState, UserRecord } from '../ports/store.ts'
 import { parseSecret } from '../tokens/formats.ts'
 import { type AuthDeps, cookieName } from './deps.ts'
@@ -81,7 +81,8 @@ export async function readSession(
 export interface StartSessionInput {
   readonly userId: string
   readonly state: SessionState
-  readonly method: LoginMethod
+  /** A sign-in's own method, or a session's carried over (impersonation, a second factor). */
+  readonly method: SessionMethod
   readonly remember: boolean
   readonly impersonatorId?: string | null
   /** Override the absolute lifetime (pending 2FA, impersonation). */
