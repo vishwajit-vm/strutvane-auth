@@ -6,6 +6,7 @@ import type { Actor } from '@strutvane/framework/contracts'
 import * as core from '@strutvane/framework/core'
 import { createApp, PermissionProviderToken } from '@strutvane/framework/core'
 import { describe, expect, it } from 'vitest'
+import { MAX_CACHED_TYPES, remember } from '../src/policy/bounded.ts'
 import {
   type CatalogDescription,
   catalogSchemas,
@@ -224,6 +225,21 @@ describe('recordForSchema', () => {
   })
 })
 
+describe('remember', () => {
+  it('keeps the newest entries up to the cap, oldest dropped first', () => {
+    const map = new Map<string, number>()
+    for (const [i, key] of ['a', 'b', 'c', 'd'].entries()) remember(map, key, i, 3)
+    expect([...map.keys()]).toEqual(['b', 'c', 'd'])
+    remember(map, 'b', 9, 3) // storing again makes it the newest
+    remember(map, 'e', 4, 3)
+    expect([...map.entries()]).toEqual([
+      ['d', 3],
+      ['b', 9],
+      ['e', 4],
+    ])
+  })
+})
+
 describe('catalogSchemas', () => {
   it('builds a schema once per description, and again when the description changes', () => {
     let current: CatalogDescription = PROJECT
@@ -246,6 +262,37 @@ describe('catalogSchemas', () => {
     expect(second?.columns['ownerId']).toBeUndefined()
     expect(schemaOf('nothing')).toBeUndefined()
     expect(calls).toBe(5)
+  })
+
+  it('never caches an unknown or refused type, and drops a type no longer described', () => {
+    let described = true
+    const schemaOf = catalogSchemas(() => ({
+      describe: (type) =>
+        type === 'project' && described
+          ? PROJECT
+          : type === 'account'
+            ? { ...PROJECT, type: 'account', table: 'users' }
+            : undefined,
+    }))
+    for (let i = 0; i < 5000; i++) expect(schemaOf(`unknown${i}`)).toBeUndefined()
+    expect(schemaOf('account')).toBeUndefined()
+    expect(schemaOf.size).toBe(0)
+    expect(schemaOf('project')).toBeDefined()
+    expect(schemaOf.size).toBe(1)
+    described = false
+    expect(schemaOf('project')).toBeUndefined()
+    expect(schemaOf.size).toBe(0)
+  })
+
+  it('holds at most MAX_CACHED_TYPES types, dropping the oldest', () => {
+    const schemaOf = catalogSchemas(() => ({
+      describe: (type) => ({ ...PROJECT, type }),
+    }))
+    for (let i = 0; i < MAX_CACHED_TYPES + 50; i++) expect(schemaOf(`t${i}`)).toBeDefined()
+    expect(schemaOf.size).toBe(MAX_CACHED_TYPES)
+    // A dropped type is rebuilt on its next use, with the same answer.
+    expect(schemaOf('t0')?.columns['ownerId']).toEqual({ column: 'owner_id', type: 'int4' })
+    expect(schemaOf.size).toBe(MAX_CACHED_TYPES)
   })
 
   it('answers undefined for a missing, broken or throwing catalog', () => {

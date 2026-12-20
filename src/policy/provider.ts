@@ -35,6 +35,7 @@ import { abilityGranted } from '../engine/services/tokens.ts'
 import { PolicyDefinitionError } from '../errors.ts'
 import { tokenAbilitiesOf } from '../token-abilities.ts'
 import { ActorAttributeError } from './bind.ts'
+import { remember } from './bounded.ts'
 import { catalogSchemas, type ResourceCatalogLike, recordForSchema } from './catalog.ts'
 import { FALSE } from './filter.ts'
 import { definePolicy, type Explanation, type ExtraGrant, type Policy } from './policy.ts'
@@ -130,8 +131,9 @@ export function createPermissionProvider(
 
   /**
    * An empty policy for a resource that only the role map grants: the same combination engine
-   * (bound, validated, explainable), with no rules of its own. Built once per resource type;
-   * resource types come from app code (model names), never from clients.
+   * (bound, validated, explainable), with no rules of its own. Built once per resource type and
+   * schema. Types are normally model names, but any well-formed name a caller asks about with a
+   * wildcard grant lands here, so the cache is capped (`remember`, bounded.ts).
    */
   const roleOnly = new Map<string, Policy>()
   const roleOnlyPolicy = (type: string, schema: ModelSchema | undefined): Policy => {
@@ -139,7 +141,7 @@ export function createPermissionProvider(
     // A catalog schema changes when the app registers a new schema: rebuilt then, else reused.
     if (!policy || policy.schema !== (schema ?? UNKNOWN_SCHEMA)) {
       policy = definePolicy(type, { schema: schema ?? UNKNOWN_SCHEMA }, () => undefined)
-      roleOnly.set(type, policy)
+      remember(roleOnly, type, policy)
     }
     return policy
   }

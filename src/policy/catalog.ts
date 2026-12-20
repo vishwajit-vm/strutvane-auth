@@ -37,6 +37,7 @@
  *
  * @module
  */
+import { remember } from './bounded.ts'
 import { type ColumnDef, type ColumnType, fitsType, type ModelSchema } from './schema.ts'
 
 /** A column's value type as the catalog describes it (mirror of `ResourceColumnType`). */
@@ -236,7 +237,15 @@ function bigintValue(value: bigint): number | undefined {
 interface Cached {
   readonly description: unknown
   readonly key: string
-  readonly schema: ModelSchema | undefined
+  readonly schema: ModelSchema
+}
+
+/**
+ * What {@link catalogSchemas} returns: the lookup, plus how many resource types it holds right
+ * now (bounded by `MAX_CACHED_TYPES`; for tests and diagnostics).
+ */
+export type CatalogSchemaLookup = ((type: string) => ModelSchema | undefined) & {
+  readonly size: number
 }
 
 /**
@@ -252,28 +261,40 @@ interface Cached {
  */
 export function catalogSchemas(
   catalog: () => ResourceCatalogLike | undefined,
-): (type: string) => ModelSchema | undefined {
+): CatalogSchemaLookup {
   const cache = new Map<string, Cached>()
-  return (type) => {
+  const lookup = (type: string): ModelSchema | undefined => {
     let description: unknown
     try {
       const current: unknown = catalog()
-      if (!isRecord(current) || typeof current['describe'] !== 'function') return undefined
+      if (!isRecord(current) || typeof current['describe'] !== 'function') {
+        cache.delete(type)
+        return undefined
+      }
       description = (current as unknown as ResourceCatalogLike).describe(type)
     } catch {
+      cache.delete(type)
       return undefined
     }
     const cached = cache.get(type)
     if (cached !== undefined && cached.description === description) return cached.schema
     const schema = schemaFromDescription(type, description)
+    // Nothing usable (an unknown type, or a description refused above) is never cached, so asking
+    // about names the catalog doesn't describe can't grow the cache, and a type the catalog no
+    // longer describes is dropped.
+    if (schema === undefined) {
+      cache.delete(type)
+      return undefined
+    }
     // Keyed by content as well, so a catalog that builds a fresh object per call keeps one schema
     // (and one compiled role-only policy) for as long as the content is unchanged.
-    const key = JSON.stringify(schema ?? null)
+    const key = JSON.stringify(schema)
     if (cached !== undefined && cached.key === key) {
-      cache.set(type, { ...cached, description })
+      remember(cache, type, { ...cached, description })
       return cached.schema
     }
-    cache.set(type, { description, key, schema })
+    remember(cache, type, { description, key, schema })
     return schema
   }
+  return Object.defineProperty(lookup, 'size', { get: () => cache.size }) as CatalogSchemaLookup
 }
