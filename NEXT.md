@@ -43,3 +43,15 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 `npm ci && npm run ci`; to exercise the real token, `npm pack` framework 0.5.6 and
 `npm install --no-save <tgz>` first, then `npx vitest run test/resource-catalog.test.ts`
 (the "uses the catalog bound under the framework token" test must run, not skip).
+
+## Results (2026-12-20, agent-reported)
+
+- Gate (`npm run ci`, slot runner) with framework 0.5.6 tarball (`fw-teams` d2c10e4) installed
+  `--no-save`: 73 files, 1,280 tests passed, coverage 94.97 / 90.68 / 95.68 / 96.48 (stmts /
+  branches / funcs / lines), build OK. `catalog.ts` and `resource-catalog.ts` at 100%.
+- Integration (`npm run test:integration`, real PostgreSQL 18, same tarball): 8 files, 125 passed.
+- Against the committed dev dependency (framework 0.5.0, `npm ci`): `tsc --noEmit` clean; the
+  five touched test files 125 passed, 1 skipped (the real-token test, as designed).
+- First gate run failed one drift test (`app-database.test.ts`: framework ≥0.5.1 reads
+  `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`); fixed in 430d6b9 (pre-existing gap,
+  surfaced only by a newer framework).
