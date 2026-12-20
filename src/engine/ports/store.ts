@@ -284,6 +284,14 @@ export interface AuthStore {
     role: string | null,
   ): Promise<'ok' | 'not-found' | 'last-admin'>
   /**
+   * End a membership: delete the member row AND that user's tokens bound to the team, in ONE
+   * transaction, under the same last-owner guard as `changeMemberRole(teamId, userId, null)`.
+   * `'not-found'` and `'last-admin'` change nothing; a failure part-way changes nothing either
+   * (retry it). On a schema without the 0.5.3 token columns only the member row goes (no token can
+   * be bound there).
+   */
+  removeMemberWithTokens(teamId: string, userId: string): Promise<'ok' | 'not-found' | 'last-admin'>
+  /**
    * Rename a team role on every membership and pending invitation, in one transaction. Idempotent
    * (a second call changes nothing); resolves to the number of rows changed. Used to move teams
    * created before the team role was `owner` (they held `admin`).

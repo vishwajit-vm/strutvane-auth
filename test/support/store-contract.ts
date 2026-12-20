@@ -185,6 +185,44 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     })
   })
 
+  it('B-19: removeMemberWithTokens ends a membership and its team-bound tokens together', async () => {
+    const s = await make()
+    const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
+    await s.createTeam(
+      { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 },
+      { teamId: UUID_1, userId: 'u1', role: 'owner' },
+    )
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const token = (id: string, userId: string, teamId?: string) => ({
+      id,
+      userId,
+      name: id,
+      digest: `d-${id}`,
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+    })
+    await s.addToken(token('a', 'u2', UUID_1))
+    await s.addToken(token('b', 'u2', OTHER_TEAM))
+    await s.addToken(token('c', 'u2'))
+    await s.addToken(token('d', 'u1', UUID_1))
+    const ids = async (userId: string) => (await s.listTokens(userId)).map((t) => t.id).sort()
+    // The last owner cannot go: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u1')).toBe('last-admin')
+    expect(await s.findMember(UUID_1, 'u1')).toBeDefined()
+    expect(await ids('u1')).toEqual(['d'])
+    // Not a member: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u3')).toBe('not-found')
+    // The member goes with their tokens bound to this team only.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    expect(await s.findMember(UUID_1, 'u2')).toBeUndefined()
+    expect(await ids('u2')).toEqual(['b', 'c'])
+    expect(await ids('u1')).toEqual(['d'])
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('not-found')
+  })
+
   it("B-19: deleteTeamTokens deletes only that user's tokens bound to that team", async () => {
     const s = await make()
     const token = (id: string, userId: string, teamId?: string) => ({

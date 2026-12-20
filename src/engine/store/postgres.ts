@@ -406,6 +406,59 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
   const count = async (sql: string, values: readonly unknown[]): Promise<number> =>
     (await db.query(sql, values)).rows.length
 
+  /**
+   * The last-owner guarded role change (`role` null removes the member). With `withTokens`, the
+   * removed member's tokens bound to this team are deleted in the SAME transaction: a failure
+   * rolls both back. The token delete runs under a savepoint, so a schema without the 0.5.3
+   * columns (an error that would otherwise abort the whole transaction) only skips it.
+   */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+    withTokens: boolean,
+  ): Promise<'ok' | 'not-found' | 'last-admin'> =>
+    db.transaction(async (tx) => {
+      // Serialise role changes per team: a second change waits here until the first commits,
+      // and its next statement (a new snapshot) sees that commit. Without the lock, two admins
+      // demoting each other would each still see the other as admin (CONSISTENCY #117).
+      const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
+      if (team.rows.length === 0) return 'not-found'
+      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
+        WHERE o.team_id = $1 AND o.user_id <> $2 AND o.role = '${TEAM_OWNER_ROLE}'))`
+      const changed =
+        role === null
+          ? await tx.query(
+              `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND ${keepsAdmin} RETURNING 1`,
+              [teamId, userId],
+            )
+          : await tx.query(
+              `UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2
+               AND ($3 = '${TEAM_OWNER_ROLE}' OR ${keepsAdmin}) RETURNING 1`,
+              [teamId, userId, role],
+            )
+      if (changed.rows.length === 1) {
+        if (withTokens) {
+          await tx.query('SAVEPOINT auth_team_tokens')
+          try {
+            await tx.query(
+              'DELETE FROM personal_access_tokens WHERE user_id = $1 AND team_id = $2',
+              [userId, teamId],
+            )
+            await tx.query('RELEASE SAVEPOINT auth_team_tokens')
+          } catch (error) {
+            if (!isMissingTokenTeamColumn(error)) throw error
+            await tx.query('ROLLBACK TO SAVEPOINT auth_team_tokens')
+          }
+        }
+        return 'ok'
+      }
+      const exists = await tx.query(
+        'SELECT 1 FROM team_members WHERE team_id = $1 AND user_id = $2',
+        [teamId, userId],
+      )
+      return exists.rows.length === 1 ? 'last-admin' : 'not-found'
+    })
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -776,32 +829,10 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
       return changed
     },
     async changeMemberRole(teamId, userId, role) {
-      return db.transaction(async (tx) => {
-        // Serialise role changes per team: a second change waits here until the first commits,
-        // and its next statement (a new snapshot) sees that commit. Without the lock, two admins
-        // demoting each other would each still see the other as admin (CONSISTENCY #117).
-        const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
-        if (team.rows.length === 0) return 'not-found'
-        const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-          WHERE o.team_id = $1 AND o.user_id <> $2 AND o.role = '${TEAM_OWNER_ROLE}'))`
-        const changed =
-          role === null
-            ? await tx.query(
-                `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND ${keepsAdmin} RETURNING 1`,
-                [teamId, userId],
-              )
-            : await tx.query(
-                `UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2
-                 AND ($3 = '${TEAM_OWNER_ROLE}' OR ${keepsAdmin}) RETURNING 1`,
-                [teamId, userId, role],
-              )
-        if (changed.rows.length === 1) return 'ok'
-        const exists = await tx.query(
-          'SELECT 1 FROM team_members WHERE team_id = $1 AND user_id = $2',
-          [teamId, userId],
-        )
-        return exists.rows.length === 1 ? 'last-admin' : 'not-found'
-      })
+      return changeRole(teamId, userId, role, false)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      return changeRole(teamId, userId, null, true)
     },
     async addInvitation(i) {
       await db.query(

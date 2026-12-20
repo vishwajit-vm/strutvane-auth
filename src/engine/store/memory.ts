@@ -50,6 +50,22 @@ export function memoryAuthStore(): AuthStore {
     return { ...m, seq: existing?.seq ?? memberSeq }
   }
   const invitations = new Map<string, InvitationRecord>()
+  /** The last-owner guarded role change; synchronous between the check and the write. */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+  ): 'ok' | 'not-found' | 'last-admin' => {
+    const m = members.get(mKey(teamId, userId))
+    if (!m) return 'not-found'
+    const otherAdmin = [...members.values()].some(
+      (o) => o.teamId === teamId && o.userId !== userId && o.role === TEAM_OWNER_ROLE,
+    )
+    if (m.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherAdmin) return 'last-admin'
+    if (role === null) members.delete(mKey(teamId, userId))
+    else members.set(mKey(teamId, userId), { ...m, role })
+    return 'ok'
+  }
   const otKey = (digest: string, purpose: OneTimePurpose): string => `${purpose}:${digest}`
   const mKey = (teamId: string, userId: string): string => `${teamId}:${userId}`
 
@@ -244,16 +260,15 @@ export function memoryAuthStore(): AuthStore {
       return changed
     },
     async changeMemberRole(teamId, userId, role) {
-      // Synchronous between the check and the write: atomic within the process.
-      const m = members.get(mKey(teamId, userId))
-      if (!m) return 'not-found'
-      const otherAdmin = [...members.values()].some(
-        (o) => o.teamId === teamId && o.userId !== userId && o.role === TEAM_OWNER_ROLE,
-      )
-      if (m.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherAdmin) return 'last-admin'
-      if (role === null) members.delete(mKey(teamId, userId))
-      else members.set(mKey(teamId, userId), { ...m, role })
-      return 'ok'
+      return changeRole(teamId, userId, role)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      // One synchronous step (no await between): the row and its tokens go together.
+      const outcome = changeRole(teamId, userId, null)
+      if (outcome === 'ok')
+        for (const [id, t] of tokens)
+          if (t.userId === userId && t.teamId === teamId) tokens.delete(id)
+      return outcome
     },
     async addInvitation(invitation) {
       invitations.set(invitation.id, invitation)

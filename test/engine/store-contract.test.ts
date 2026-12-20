@@ -37,6 +37,112 @@ describe.each(STORES)('store contract (%s)', (_name, make) => {
   storeContract(make)
 })
 
+describe('B-19: removing a member and its team-bound tokens is one transaction (SQL stores)', () => {
+  const team = { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 }
+  const bound = {
+    id: 't-bound',
+    userId: 'u2',
+    name: 'bound',
+    digest: 'd-bound',
+    abilities: ['*'],
+    createdAt: 1,
+    lastUsedAt: null,
+    expiresAt: null,
+    teamId: UUID_1,
+    teamMemberSeq: 1,
+  }
+  /** A team owned by u1, u2 a member holding one token bound to it. */
+  const seed = async (s: AuthStore) => {
+    await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    await s.addToken(bound)
+  }
+  /** The token delete fails once (a trigger), then works: the retry removes both. */
+  const failsThenRetries = async (
+    s: AuthStore,
+    breakTokens: () => Promise<void>,
+    fixTokens: () => Promise<void>,
+  ) => {
+    await seed(s)
+    await breakTokens()
+    await expect(s.removeMemberWithTokens(UUID_1, 'u2')).rejects.toThrow(/token delete failed/)
+    // Rolled back together: the membership and the token are both still there.
+    expect(await s.findMember(UUID_1, 'u2')).toBeDefined()
+    expect((await s.listTokens('u2')).map((t) => t.id)).toEqual(['t-bound'])
+    await fixTokens()
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    expect(await s.findMember(UUID_1, 'u2')).toBeUndefined()
+    expect(await s.listTokens('u2')).toEqual([])
+  }
+
+  it('SQLite: a failing token delete rolls the removal back; the retry removes both', async () => {
+    const db = sqliteWithAuthSchema()
+    try {
+      await failsThenRetries(
+        sqliteAuthStore(db),
+        async () =>
+          db.exec(
+            "CREATE TRIGGER fail_tokens BEFORE DELETE ON personal_access_tokens BEGIN SELECT RAISE(ABORT, 'token delete failed'); END",
+          ),
+        async () => db.exec('DROP TRIGGER fail_tokens'),
+      )
+    } finally {
+      db.close()
+    }
+  })
+
+  it('PostgreSQL: a failing token delete rolls the removal back; the retry removes both', async () => {
+    const schema = `tx${process.pid}_${Date.now()}`
+    const client = pgliteSchemaClient(schema)
+    await failsThenRetries(
+      postgresAuthStore(client),
+      async () => {
+        await client.query(
+          "CREATE FUNCTION fail_tokens() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'token delete failed'; END $$",
+        )
+        await client.query(
+          'CREATE TRIGGER fail_tokens BEFORE DELETE ON personal_access_tokens FOR EACH ROW EXECUTE FUNCTION fail_tokens()',
+        )
+      },
+      async () => {
+        await client.query('DROP TRIGGER fail_tokens ON personal_access_tokens')
+      },
+    )
+  })
+
+  it('without the 0.5.3 token columns only the membership goes (SQLite, PostgreSQL)', async () => {
+    const db = sqliteWithAuthSchema()
+    try {
+      for (const { name } of db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'personal_access_tokens' AND sql LIKE '%team_id%'",
+        )
+        .all() as { name: string }[])
+        db.exec(`DROP INDEX "${name}"`)
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_member_seq')
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_id')
+      const s = sqliteAuthStore(db)
+      await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+      await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+      expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+      expect(await s.findMember(UUID_1, 'u2')).toBeUndefined()
+    } finally {
+      db.close()
+    }
+    const client = pgliteSchemaClient(`nocol${process.pid}_${Date.now()}`)
+    const pg = postgresAuthStore(client)
+    await pg.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+    await pg.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    await client.query(
+      'ALTER TABLE personal_access_tokens DROP COLUMN team_member_seq, DROP COLUMN team_id',
+    )
+    // The token delete fails inside the transaction; the savepoint keeps the removal.
+    expect(await pg.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    expect(await pg.findMember(UUID_1, 'u2')).toBeUndefined()
+    expect(await pg.findMember(UUID_1, 'u1')).toBeDefined()
+  })
+})
+
 describe('PostgreSQL: several app instances on one database, rows that fail closed', () => {
   it('bypass attempt: spreading attempts over two app instances does not double the limit', async () => {
     const shared = pgliteSchemaClient()

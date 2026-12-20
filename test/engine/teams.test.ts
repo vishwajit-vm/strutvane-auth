@@ -242,6 +242,16 @@ describe.each(STORES)('teams (%s store)', (store) => {
     await mint(vicId, 'vic acme again', acme.id)
     await h.auth.system.removeMember({ teamId: acme.id, userId: vicId })
     expect(await names(vicId)).toEqual(['vic free'])
+    // A membership already gone behind the engine: the owner's remove answers not_found and
+    // still deletes the tokens left bound to the team.
+    await h.auth.system.setMember({ teamId: acme.id, userId: vicId, role: 'member' })
+    await mint(vicId, 'vic acme left over', acme.id)
+    await h.store.removeMember(acme.id, vicId)
+    await rejectsWith(
+      () => h.auth.teams.removeMember(ada.req, { teamId: acme.id, userId: vicId }),
+      'not_found',
+    )
+    expect(await names(vicId)).toEqual(['vic free'])
   })
 
   it('switching rotates the session and is audited; invitations can be listed and revoked', async () => {

@@ -311,6 +311,47 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     return row ? toUser(row) : undefined
   }
 
+  /**
+   * The last-owner guarded role change (`role` null removes the member). With `withTokens`, the
+   * removed member's tokens bound to this team are deleted in the SAME transaction: a failure
+   * rolls both back. MySQL/MariaDB undo only the failing statement on an unknown column, so a
+   * schema without the 0.5.3 columns just skips the token delete.
+   */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+    withTokens: boolean,
+  ): Promise<'ok' | 'not-found' | 'last-admin'> =>
+    // Lock every member row of the team first: a concurrent change on the same team waits here,
+    // then sees this one's result, so two owners can't demote each other at once (#117).
+    db.transaction(async () => {
+      const members = (
+        await rows(
+          sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
+        )
+      ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+      const member = members.find((m) => m.userId === userId)
+      if (member === undefined) return 'not-found'
+      const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+      if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+        return 'last-admin'
+      const where = all(exact('team_id', teamId), exact('user_id', userId))
+      await run(
+        role === null
+          ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
+          : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
+      )
+      if (withTokens)
+        try {
+          await run(
+            sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+          )
+        } catch (error) {
+          if (!isMissingTokenTeamColumn(error)) throw error
+        }
+      return 'ok'
+    })
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -644,27 +685,10 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
       )
     },
     async changeMemberRole(teamId, userId, role) {
-      // Lock every member row of the team first: a concurrent change on the same team waits here,
-      // then sees this one's result, so two owners can't demote each other at once (#117).
-      return db.transaction(async () => {
-        const members = (
-          await rows(
-            sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
-          )
-        ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
-        const member = members.find((m) => m.userId === userId)
-        if (member === undefined) return 'not-found'
-        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
-        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
-          return 'last-admin'
-        const where = all(exact('team_id', teamId), exact('user_id', userId))
-        await run(
-          role === null
-            ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
-            : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
-        )
-        return 'ok'
-      })
+      return changeRole(teamId, userId, role, false)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      return changeRole(teamId, userId, null, true)
     },
     async addInvitation(i) {
       await run(

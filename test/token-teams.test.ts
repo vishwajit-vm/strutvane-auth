@@ -7,6 +7,7 @@
 import type { Actor } from '@strutvane/framework/contracts'
 import { describe, expect, test } from 'vitest'
 import { AuthError } from '../src/engine/errors.ts'
+import type { AuthStore } from '../src/engine/ports/store.ts'
 import { memoryAuthStore } from '../src/engine/store/memory.ts'
 import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import { createNativeEngine } from '../src/identity/native.ts'
@@ -261,6 +262,51 @@ describe('the engine actor of a token that asks for a team it may not act in', (
     expect(result.actor?.tenantId).toBeUndefined()
     expect(result.actor?.roles).toEqual([])
     expect(result.actor?.attrs[TOKEN_TEAM_ATTR]).toBe(globex?.id)
+  })
+})
+
+describe('removing a member whose membership is already gone finishes the token cleanup', () => {
+  test('the token delete fails once; the retry removes the tokens (system and team routes)', async () => {
+    const base = memoryAuthStore()
+    let failures = 0
+    const store: AuthStore = {
+      ...base,
+      deleteTeamTokens: async (userId, teamId) => {
+        if (failures > 0) {
+          failures--
+          throw new Error('database unavailable')
+        }
+        return await base.deleteTeamTokens(userId, teamId)
+      },
+    }
+    const native = createNativeEngine({
+      baseURL: BASE,
+      store,
+      appKey: APP_KEY,
+      config: { features: { teams: true, apiTokens: true }, tokens: { abilities: ['*'] } },
+    })
+    const { system } = native.auth
+    const ada = await system.createUser({ name: 'Ada', email: 'ada@acme.test', password: PASSWORD })
+    const bob = await system.createUser({
+      name: 'Bob',
+      email: 'bob@globex.test',
+      password: PASSWORD,
+    })
+    const acme = await system.createTeam({ name: 'Acme', slug: 'acme', ownerId: ada.id })
+    await system.setMember({ teamId: acme.id, userId: bob.id, role: 'member' })
+    await system.createToken({ userId: bob.id, name: 'acme', teamId: acme.id })
+    // The membership row goes without its tokens (a direct database edit, or an older version
+    // that deleted them in a separate step that then failed).
+    await base.removeMember(acme.id, bob.id)
+    expect((await system.listTokens(bob.id)).map((t) => t.name)).toEqual(['acme'])
+    failures = 1
+    await expect(system.removeMember({ teamId: acme.id, userId: bob.id })).rejects.toThrow(
+      'database unavailable',
+    )
+    expect((await system.listTokens(bob.id)).map((t) => t.name)).toEqual(['acme'])
+    // The retry is idempotent: still "ok", and now the tokens are gone.
+    expect(await system.removeMember({ teamId: acme.id, userId: bob.id })).toBe('ok')
+    expect(await system.listTokens(bob.id)).toEqual([])
   })
 })
 

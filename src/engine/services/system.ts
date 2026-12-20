@@ -358,10 +358,13 @@ export function systemService(deps: AuthDeps): SystemService {
     },
 
     async removeMember(input) {
-      const outcome = await deps.store.changeMemberRole(input.teamId, input.userId, null)
-      // The membership ended: its team-bound tokens go with it (B-19), so adding the user back
-      // later never revives them (they are also tied to this membership row, see native.ts).
-      if (outcome === 'ok') await deps.store.deleteTeamTokens(input.userId, input.teamId)
+      // The membership and its team-bound tokens end together, in one store transaction (B-19):
+      // adding the user back later never revives a token (they are also tied to the membership
+      // row, see native.ts). A failure changes nothing and the caller can retry.
+      const outcome = await deps.store.removeMemberWithTokens(input.teamId, input.userId)
+      // Already gone (removed elsewhere, or by an older version that deleted tokens separately):
+      // finish the cleanup, idempotently.
+      if (outcome === 'not-found') await deps.store.deleteTeamTokens(input.userId, input.teamId)
       if (outcome === 'ok')
         await emit(deps, undefined, {
           type: 'team.member.changed',

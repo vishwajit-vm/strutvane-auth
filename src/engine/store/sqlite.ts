@@ -237,6 +237,10 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     db.prepare(sql).all(...params) as Row[]
   const run = (sql: string, ...params: SQLInputValue[]): number =>
     Number(db.prepare(sql).run(...params).changes)
+  // The "another owner remains" check is part of the write: SQLite runs the statement under the
+  // database write lock, so two connections demoting each other cannot both pass it.
+  const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
+    WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
   const tx = (fn: () => void): void => {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -594,11 +598,41 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
       })
       return changed
     },
+    async removeMemberWithTokens(teamId, userId) {
+      let outcome: 'ok' | 'not-found' | 'last-admin' = 'not-found'
+      // One write transaction: a failing token delete rolls the member row back too.
+      tx(() => {
+        if (
+          run(
+            `DELETE FROM team_members WHERE team_id = ? AND user_id = ? AND ${keepsAdmin}`,
+            teamId,
+            userId,
+          ) === 1
+        ) {
+          outcome = 'ok'
+          try {
+            run(
+              'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+              userId,
+              teamId,
+            )
+          } catch (error) {
+            // Not migrated to 0.5.3: no token can be bound, nothing to delete.
+            if (!isMissingTokenTeamColumn(error)) throw error
+          }
+          return
+        }
+        outcome = get(
+          'SELECT 1 AS x FROM team_members WHERE team_id = ? AND user_id = ?',
+          teamId,
+          userId,
+        )
+          ? 'last-admin'
+          : 'not-found'
+      })
+      return outcome
+    },
     async changeMemberRole(teamId, userId, role) {
-      // The "another admin remains" check is part of the write: SQLite runs the statement under the
-      // database write lock, so two connections demoting each other cannot both pass it.
-      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-        WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
       const changed =
         role === null
           ? run(
