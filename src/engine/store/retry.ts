@@ -24,11 +24,22 @@
  *   that is not an `Error` (fail closed: an unknown failure is never repeated).
  *
  * **Never inside the caller's own transaction.** A retry only helps when the guard owns the whole
- * transaction. Inside an outer (app) transaction the server has already rolled the OUTER
- * transaction back, so the guard's savepoint is gone and a repeat would run outside any
+ * transaction. Inside an outer (app) transaction a MySQL/MariaDB deadlock has already rolled the
+ * OUTER transaction back, so the guard's savepoint is gone and a repeat would run outside any
  * transaction, without the locks the guard decides under. {@link transactionWithRetry} therefore
- * runs once, without retrying, when the connection is already inside a transaction; the error goes
- * up and the app's transaction is rolled back. Call the guards outside an app transaction.
+ * runs once, without retrying, when the connection is already inside a transaction, and the error
+ * goes up. Call the guards outside an app transaction. An app that does call one inside its own
+ * transaction must:
+ * - stop at the guard's error: never keep writing in that transaction (on MySQL/MariaDB it is
+ *   already gone, so later statements would run in autocommit mode);
+ * - retry its WHOLE transaction on either `ER_LOCK_DEADLOCK` (1213) or, until framework#65 is fixed,
+ *   `ER_SP_DOES_NOT_EXIST` (1305): today the framework's savepoint rollback fails after the
+ *   deadlock and that error is the one that surfaces
+ *   (https://github.com/vishwajit-vm/strutvane-framework/issues/65).
+ *
+ * Open transactions with the connection's `transaction()`, never with a raw `BEGIN` (for example
+ * inside `db.session()`): `inTransaction()` only knows about transactions `transaction()` opened,
+ * so a guard under a raw `BEGIN` would believe it owns its transaction and retry outside it.
  *
  * @module
  */

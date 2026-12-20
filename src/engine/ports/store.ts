@@ -21,11 +21,19 @@
  *   MySQL/MariaDB `ER_LOCK_DEADLOCK`, auth#38), the store retries the whole transaction (it is
  *   idempotent) a few times, then fails closed with the error. Every future operation that takes
  *   a way to sign in away (unlinking a social account, RFC-0025) must lock the same user row.
- * - **Call the guards outside an app transaction.** A deadlock rolls back the WHOLE outer
- *   transaction, so a guard running inside one cannot retry (a repeat would run outside any
- *   transaction, without its locks): the SQL stores then run it once and the error goes up, and
- *   the app must retry its own transaction. Outside one, the guard owns its transaction and
- *   retries it.
+ * - **Call the guards outside an app transaction.** Outside one, the guard owns its transaction
+ *   and retries it. Inside one:
+ *   - the MySQL/MariaDB store runs it once and the error goes up: a deadlock there rolls back the
+ *     WHOLE outer transaction, so a repeat would run outside any transaction, without its locks.
+ *     The app must stop writing in that transaction and retry the whole of it, on
+ *     `ER_LOCK_DEADLOCK` (1213) or, until framework#65 is fixed, `ER_SP_DOES_NOT_EXIST` (1305),
+ *     which is what surfaces today when the framework's savepoint rollback fails after the deadlock;
+ *   - the PostgreSQL store may retry inside the app's savepoint. That is safe: PostgreSQL rolls
+ *     back to the savepoint and keeps the outer transaction and its locks, so the retry still runs
+ *     inside it (under REPEATABLE READ or SERIALIZABLE it usually fails again and the error goes
+ *     up after the last attempt).
+ *   - Open transactions with the connection's `transaction()`, never a raw `BEGIN` (for example
+ *     inside `db.session()`): only transactions it opened are seen by `inTransaction()`.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.

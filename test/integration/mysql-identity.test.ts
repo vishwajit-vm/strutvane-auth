@@ -454,11 +454,28 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     }
     const outcome = await app
     // The server rolled the whole app transaction back: the guard ran once and the error went up.
-    expect(outcome.error).toBeDefined()
+    expect(outcome.error).toBeInstanceOf(Error)
     expect(attempts()).toBe(1)
+    // Which error surfaces: today the framework's ROLLBACK TO SAVEPOINT fails after the deadlock
+    // (the savepoint went with the transaction), so the app sees ER_SP_DOES_NOT_EXIST (1305), not
+    // the deadlock (framework#65:
+    // https://github.com/vishwajit-vm/strutvane-framework/issues/65). Once that is fixed it will be
+    // ER_LOCK_DEADLOCK (1213); either way the app must retry its whole transaction.
+    const surfaced = {
+      code: Reflect.get(Object(outcome.error), 'code'),
+      errno: Reflect.get(Object(outcome.error), 'errno'),
+    }
+    expect([
+      { code: 'ER_SP_DOES_NOT_EXIST', errno: 1305 },
+      { code: 'ER_LOCK_DEADLOCK', errno: 1213 },
+    ]).toContainEqual(surfaced)
+    // No partial write was committed: not the app's own update before the guard, not the guard's.
     expect((await mysqlAuthStore(db).findTeam(team))?.name).toBe('Before')
-    const roles = (await mysqlAuthStore(db).listMembers(team)).map((m) => m.role)
-    expect(roles).toEqual(['owner', 'owner'])
+    const members = await mysqlAuthStore(db).listMembers(team)
+    expect(members.map((m) => [m.userId, m.role]).sort()).toEqual([
+      ['u1', 'owner'],
+      ['u2', 'owner'],
+    ])
     // The one pooled connection came back: the same guard now runs (and owns its transaction).
     expect(await mysqlAuthStore(single).changeMemberRole(team, 'u1', 'member')).toBe('ok')
   })

@@ -40,6 +40,24 @@ losing request answered 500 (fail closed: nothing changed; availability only).
   code, not ours).
 - Changeset (patch) → 0.5.6: CHANGELOG, package.json, lockfile lines 3/9. CLAUDE.md status line.
 
+## Review round (2026-12-21, security review of PR #39 at c5ba049: approve with follow-ups)
+
+- Inside an app transaction a MySQL deadlock surfaces today as `ER_SP_DOES_NOT_EXIST` (1305) from
+  the framework's savepoint rollback, not 1213 (framework#65). The integration test now asserts the
+  surfaced code (1305 pinned with a comment linking framework#65; 1213 accepted too, so it keeps
+  passing once the framework is fixed) and that no partial write was committed (the app's own
+  update and the guard's change both absent).
+- `retry.ts` module notes, `ports/store.ts` rules and the CHANGELOG: the app must stop writing in
+  its transaction after a guard error and retry the whole transaction on 1213 or 1305 (until
+  framework#65); "the MySQL store runs it once"; the PostgreSQL store may retry inside an app
+  savepoint (safe: PostgreSQL rolls back to the savepoint and keeps the outer transaction); open
+  transactions with `db.transaction()`, never a raw `BEGIN` under `db.session()` (`inTransaction()`
+  would not see it).
+- Re-run (slot runner, once): `test/engine/retry.test.ts` + `test/error-codes-source.test.ts`
+  21 passed, `tsc` clean; `npm run test:integration` 8 files, 168 passed (MySQL 8.4 and MariaDB
+  11.4 both surfaced an allowed code). No containers left. The full gate was not re-run here (the
+  coordinator runs it 3x).
+
 ## Open / follow-ups
 
 - Other MySQL transactions (`take` for single-use secrets, `createTeam`, …) can also be deadlock
