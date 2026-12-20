@@ -1,73 +1,52 @@
-# fix/0.5.5-sign-in-methods: @strutvane/auth 0.5.5 (2026-12-20)
+# fix/0.5.6-mysql-retry: @strutvane/auth 0.5.6 (2026-12-20)
 
-Fixes auth#35 (removing a passkey must keep a way to sign in, atomically) and auth#36 (an unknown
-session `method` must not throw). Both found while reviewing RFC-0025 (strutvane#60); #36 must ship
-before any release that writes a new method value (`'social'`).
+Fixes auth#38 (found in the review of 0.5.5, auth#37): the MySQL/MariaDB guarded transactions
+(last owner, last way to sign in) did not retry when InnoDB picked them as a deadlock victim, so the
+losing request answered 500 (fail closed: nothing changed; availability only).
 
 ## Done
 
-- **#35 store port:** `AuthStore.deletePasskeyKeepingSignIn(userId, id, counted)` →
-  `'ok' | 'not-found' | 'last-sign-in-method'`; `SignInCredential = 'password' | 'passkey'`
-  (each store keys its checks by a `Record<SignInCredential, …>`, so a new kind fails to compile
-  until every store handles it). Lock: the user's `users` row (`FOR UPDATE` on PostgreSQL;
-  MySQL/MariaDB also lock-read the passkey rows, because a plain read may use an older
-  REPEATABLE READ snapshot); SQLite `BEGIN IMMEDIATE`; memory synchronous.
-- **#35 rule** (`src/engine/core/sign-in-methods.ts`): password counts only with
-  `features.password`; other passkeys count; `features.emailLink` on → no guard (every account
-  keeps the email way in); passkeys off → no guard (a leftover passkey is no way in); a password
-  reset by email is recovery, not a way in.
-- **#35 services:** `passkeys.remove` → 409 `last_sign_in_method` (catalog message + registered
-  title with the fix hint; `not_found` is checked first, so another account learns nothing).
-  New `system.removePasskey({ userId, passkeyId, allowLastSignInMethod? })`: guarded by default,
-  operators bypass only explicitly. `forgetUser` and password-reset removal stay unguarded (as
-  documented).
-- **#36:** `SessionMethod = LoginMethod | 'unknown'` (in `ports/events.ts`). Stores read an unknown
-  `method` as `'unknown'` (`src/engine/store/session-method.ts`: one warning per distinct value,
-  sanitised, max 32 per store, broken logger ignored); unknown `state` still throws. Store
-  factories take `{ logger }`; `app-identity.ts` passes the framework logger. Public types widened:
-  `AuthState.session.method`, `SessionView.method`, `SessionRecord.method`, `login` event `method`.
-- Tests: store contract (all stores incl. MySQL/MariaDB), `test/engine/sign-in-methods.test.ts`
-  (3 stores), races in `test/engine/store-contract.test.ts` (memory, SQLite two connections,
-  PGlite) and on real servers (`test/integration/postgres-store.test.ts`: lock-wait + 25×2 + 6-way;
-  `mysql-identity.test.ts`: 10×2 + 6-way), type-level tests in `test/engine/types.test-d.ts`.
-- README, CLAUDE.md, changeset → 0.5.5 (CHANGELOG, package.json, lockfile lines 3/9).
-
-## Review round (2026-12-20, same branch, still 0.5.5)
-
-- **Locking reads at every isolation level:** PostgreSQL `deletePasskeyKeepingSignIn` now locks
-  the users row, then `SELECT id FROM passkeys WHERE user_id = $1 FOR UPDATE`, and decides from
-  that list. The existing last-owner guard (`changeRole`: `changeMemberRole`,
-  `removeMemberWithTokens`) now locks the team row, then the member rows `FOR UPDATE`, and decides
-  in code (as MySQL already did). Both run in `retryOnConflict` (`src/engine/store/retry.ts`:
-  40001/40P01, 4 attempts, then the error is thrown, fail closed). MySQL/MariaDB: already decided
-  from locked rows; unchanged.
-- **Tests on real PostgreSQL** at `default_transaction_isolation` read committed, repeatable read
-  and serializable (pool `options: -c …`, checked with `SHOW transaction_isolation`): lock-wait,
-  25×2 and 6-way passkey races, last-owner lock-wait, 25×2 last-owner race (demote/remove), and
-  `removeMemberWithTokens`. A rejection is allowed only as 40001/40P01; never zero passkeys or
-  owners. Mutation check: with the plain reads put back, 8 of these fail (all 6 at repeatable
-  read, both lock-wait tests at serializable); read committed passes either way.
-- **Operators through the same lock:** `deletePasskeyKeepingSignIn(…, { allowLast })` →
-  `'ok-last'` when the last way in went; `system.removePasskey` returns it. Every removal
-  (guard on or off) uses the locked operation. `removeCredentials` and `forgetUser` documented on
-  the port as the deliberate unguarded exceptions.
-- **Non-breaking for custom stores:** the method is optional on the port; without it user
-  removals fail closed (`last-sign-in-method`, one warning), an operator's explicit removal still
-  works (`'ok-last'`). CHANGELOG has "Type changes".
-- **Stored method carried through copies:** `SessionRecord.storedMethod?` holds an unknown
-  method's text; `carriedMethod()` copies it into a second-factor completion or impersonation
-  session, and the stores write it back (`methodToStore`), never the literal `'unknown'`.
-- **Identity contract:** it has no conflict code, so `last_sign_in_method` stays
-  `validation_failed` (like `last_admin`); said in the CHANGELOG.
+- **Classifier** (`src/engine/store/retry.ts` `isRetryableConflict`): PostgreSQL `40001`/`40P01`
+  (as before) plus mysql2's `ER_LOCK_DEADLOCK`, or `errno 1213` together with SQLSTATE `40001`.
+  Cause chain up to five levels, cycles end there, only `Error` objects count, a throwing getter
+  means "not a conflict" (the caller still gets the original error).
+- **Decision: `ER_LOCK_WAIT_TIMEOUT` (1205) is NOT retried.** InnoDB's default
+  (`innodb_rollback_on_timeout=OFF`) rolls back only the waiting statement, not the transaction:
+  the server does not ask for a restart. The other writer has held the lock for
+  `innodb_lock_wait_timeout` (50 s default), so a retry would most likely wait that long again,
+  up to 4×. It is thrown at once; the framework's `transaction()` rolls back; nothing changes.
+- **Decision: retry only when the guard owns its transaction.** New `transactionWithRetry(db, work)`:
+  if `db.inTransaction()` it runs once (a savepoint) and never retries, because a deadlock has
+  already rolled back the WHOLE outer transaction; a repeat would run outside any transaction,
+  without the guard's locks. Otherwise `retryOnConflict(() => db.transaction(work))` (4 attempts,
+  short jittered pause). The framework's `transaction()` rolls back and releases the connection on
+  every path. `MysqlConnectionLike` now also picks `inTransaction` (internal type; the framework
+  `Connection` has it in 0.5.6).
+- **MySQL store**: `changeRole` (`changeMemberRole`, `removeMemberWithTokens`) and
+  `deletePasskeyKeepingSignIn` run in `transactionWithRetry`. PostgreSQL unchanged.
+- **TSDoc**: the store port's rules and the three guard methods say: call them outside an app
+  transaction (a retry can't help inside one).
+- **Tests**: `test/engine/retry.test.ts` (MySQL codes, half matches, 1205, cause depth 1/4/5,
+  cycles, non-Error values, throwing getters, `transactionWithRetry` owning vs nested, release on
+  every attempt, fail closed after 4). `test/integration/mysql-identity.test.ts` on MySQL 8.4 and
+  MariaDB 11.4: a forced deadlock (a heavier raw transaction holds the row the guard needs next,
+  then asks for the row the guard holds; InnoDB rolls the guard back) for the last-owner guard and
+  the passkey guard, each with the other writer rolling back (guard → `'ok'`) and committing
+  (guard → refusal from the new rows); 2 attempts counted; a one-connection pool (a leaked
+  connection would hang the retry); never zero owners / zero passkeys. Plus: inside an app
+  transaction the deadlocked guard runs once, the app transaction is rolled back, nothing changes,
+  and the pool's one connection is usable afterwards.
+- `test/error-codes-source.test.ts`: `engine/store/retry.ts:ER_LOCK_DEADLOCK` allow-listed (mysql2's
+  code, not ours).
+- Changeset (patch) → 0.5.6: CHANGELOG, package.json, lockfile lines 3/9. CLAUDE.md status line.
 
 ## Open / follow-ups
 
-- `@strutvane/ui` (or any consumer) switching over `AuthState.session.method` / the sessions list
-  must handle `'unknown'` (type widening; no runtime break).
-- RFC-0025 (social unlink) must use the same users-row lock and add `'linked-account'` to
-  `SignInCredential`.
-- No hub RFC was written for the additive `system.removePasskey` / store method; the coordinator
-  decides whether RFC-0025 should record them.
+- Other MySQL transactions (`take` for single-use secrets, `createTeam`, …) can also be deadlock
+  victims; they are not guards, they fail closed with a 500 and change nothing. Not wrapped here
+  (scope of #38); a follow-up issue can decide.
+- The PostgreSQL store does not check for an enclosing app transaction (its client is its own);
+  the TSDoc rule covers it.
 
 ## How to verify
 
@@ -76,18 +55,4 @@ MariaDB 11.4).
 
 ## Results (2026-12-20, agent-reported)
 
-After the review round (once each, slot runner):
-
-- Gate: 75 files, 1,357 tests passed, type tests clean, coverage 95.06 / 90.92 / 95.82 / 96.57,
-  build OK.
-- Integration: 8 files, 162 passed (139 + 21 isolation-level + 1 operator + 4 MySQL/MariaDB
-  contract). No containers left.
-
-Before the review round:
-
-- Gate (`npm ci` + `npm run ci`, slot runner, once): 74 files, 1,335 tests passed, type tests clean,
-  coverage 95.04 / 90.73 / 95.77 / 96.54 (stmts / branches / funcs / lines), build OK.
-- Integration (`npm run test:integration`, slot runner; PostgreSQL 18, MySQL 8.4, MariaDB 11.4):
-  8 files, 139 passed (125 before + 14 new). A first attempt failed in global setup only
-  (PostgreSQL container not ready within 90 s under machine load; no test ran); the re-run passed.
-  No containers left.
+(filled in below after the runs)

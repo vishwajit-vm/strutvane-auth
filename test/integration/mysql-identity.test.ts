@@ -300,17 +300,27 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
         `${tag}-${i}`,
       ])
   }
-  /** Wait until some transaction waits for a row lock (the guard, blocked on `other`). */
-  const waitForLockWait = async (): Promise<void> => {
+  /**
+   * Wait until a transaction waits for a row lock (the guard, blocked on the row `other` holds).
+   * Polled every 250 ms on purpose: InnoDB refreshes `INNODB_TRX` only when it was last read more
+   * than 0.1 s ago, so faster polling keeps reading the first, stale snapshot.
+   */
+  const waitForLockWait = async (
+    pending: Promise<{ value?: unknown; error?: unknown }>,
+  ): Promise<void> => {
+    let settled = 'still running'
+    void pending.then((o) => {
+      settled = o.error === undefined ? `answered ${String(o.value)}` : `failed: ${String(o.error)}`
+    })
     const deadline = Date.now() + 20_000
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && settled === 'still running') {
+      await new Promise((r) => setTimeout(r, 250))
       const row = await db.run(
         sql`SELECT COUNT(*) AS ${sql.id('n')} FROM information_schema.INNODB_TRX WHERE trx_state = ${'LOCK WAIT'}`,
       )
       if (Number(row.rows[0]?.['n']) > 0) return
-      await new Promise((r) => setTimeout(r, 20))
     }
-    throw new Error('the guard never waited for the row lock: the deadlock was not set up')
+    throw new Error(`the guard never waited for the row lock (guard ${settled})`)
   }
   /** A pool of ONE connection: an attempt that kept its connection would make the retry hang. */
   const openSingle = async (): Promise<Connection> => {
@@ -342,7 +352,7 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
         await lockMember('u2')
         // The guard locks u1, then waits for u2.
         guard = settle(mysqlAuthStore(conn).changeMemberRole(team, 'u1', 'member'))
-        await waitForLockWait()
+        await waitForLockWait(guard)
         // Closes the cycle: InnoDB rolls the (lighter) guard back, and this lock is granted.
         await lockMember('u1')
         if (end === 'COMMIT')
@@ -386,7 +396,7 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
         await other.query("UPDATE passkeys SET name = 'held' WHERE id = ?", [`${prefix}-2`])
         // The guard locks the users row and passkey 1, then waits for passkey 2.
         guard = settle(removeKeeping(mysqlAuthStore(conn))(userId, `${prefix}-1`, BOTH))
-        await waitForLockWait()
+        await waitForLockWait(guard)
         // Closes the cycle: InnoDB rolls the (lighter) guard back, and this lock is granted.
         await other.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [Number(userId)])
         if (end === 'COMMIT')
@@ -433,7 +443,7 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
           return mysqlAuthStore(conn).changeMemberRole(team, 'u1', 'member')
         }),
       )
-      await waitForLockWait()
+      await waitForLockWait(app)
       await other.query(
         'SELECT role FROM team_members WHERE team_id = ? AND user_id = ? FOR UPDATE',
         [team, 'u1'],
