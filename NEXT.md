@@ -75,6 +75,39 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
 - Gate 2026-12-20 on 54df7b1 (agent-reported, ONE run via the slot runner): `npm ci` + `npm run ci`
   exit 0: 71 files / 1,239 tests, coverage 94.84 / 90.43 / 95.59 / 96.35, build OK.
   `npm run test:integration` (Docker) 8 files / 120 tests, no containers or volumes left.
+- Follow-up review of e6a258d (coordinator, 2026-12-20): items 1-5 closed, no medium+. Done:
+  - L-1 (e6e963f): new store operation `removeMemberWithTokens` (memory, SQLite, PostgreSQL with a
+    savepoint for the unmigrated schema, MySQL/MariaDB): member row + that user's tokens bound to the
+    team in ONE transaction under the last-owner guard. `teams.removeMember` (remove/leave) and
+    `system.removeMember` use it; on `not-found` both still run `deleteTeamTokens` (idempotent
+    cleanup). The event is emitted after the removal commits; a failing token delete rolls the
+    removal back, so there is nothing to announce until the retry succeeds. Tests: store contract
+    (3 stores + MySQL/MariaDB integration), SQLite and PGlite triggers that fail the token delete
+    once (both rows kept, retry removes both), unmigrated schema (SQLite + PGlite), a cleanup that
+    fails once then succeeds (`token-teams`), the team route's not-found cleanup (`engine/teams`).
+  - L-3 (7856797): tenant header must match `^[A-Za-z0-9-]{1,64}$` (message says so) and may not be a
+    reserved header (authorization, proxy-authorization, cookie, host, forwarded, x-forwarded-*,
+    x-real-*, cf-*, x-xsrf-token, x-csrf-token, x-request-id, x-correlation-id, connection, te,
+    upgrade, transfer-encoding, content-*). Tests: `http-tenancy`.
+  - I-1 (91f49bf): the Better Auth adapter strips the token keys too (integration test).
+  - I-2 (8befaa5): `withoutTokenAttributes` uses `Object.fromEntries` (`__proto__` test).
+  - I-3 (aea44a4, 00a1d25): `isMissingTokenTeamColumn` matches PostgreSQL 42703, MySQL errno 1054 /
+    `ER_BAD_FIELD_ERROR`, node:sqlite's exact messages, only for the 0.5.3 columns, through `cause`
+    (`test/store-columns.test.ts` with real SQLite + PGlite errors); the code scan allow-lists the
+    two driver codes.
+  - L-2 deferred: issue https://github.com/vishwajit-vm/strutvane-auth/issues/32 (per-membership id).
+- **I-4, databases that ran the earlier 0.5.3 migration (acceptance/demo apps only, never
+  released):** the migration `2026_12_19_000001_add_team_id_to_personal_access_tokens_table` was
+  changed in place (it now also adds `team_member_seq`). A database that already ran the earlier
+  version records it as applied and lacks `team_member_seq`: binding a token then fails with the
+  "run auth:migration + migrate" message. Fix such a database with `node strut migrate:rollback`
+  of that one migration (it is the last auth migration) and `node strut migrate`, or
+  `node strut migrate:fresh` (drops all data). Not in the CHANGELOG: no released version had it.
+- Gate 2026-12-20 on 00a1d25 (agent-reported, via the slot runner): `npm ci` + `npm run ci` exit
+  0: 72 files / 1,251 tests, coverage 94.91 / 90.52 / 95.62 / 96.42, build OK (the first run on
+  e72bef7 failed only on the error-code scan of the new driver codes, fixed in 00a1d25).
+  `npm run test:integration` (Docker) on e72bef7: 8 files / 123 tests, no containers or volumes
+  left (00a1d25 changes a unit test only).
 - PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
 
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
