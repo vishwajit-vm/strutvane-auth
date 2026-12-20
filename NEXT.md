@@ -68,3 +68,11 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 - First gate run failed one drift test (`app-database.test.ts`: framework ≥0.5.1 reads
   `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`); fixed in 430d6b9 (pre-existing gap,
   surfaced only by a newer framework).
+
+## Results after the review fixes (2026-12-20, agent-reported)
+
+- Gate (slot runner, framework 0.5.6 tarball `--no-save`): 73 files, 1,289 tests passed, coverage
+  94.98 / 90.69 / 95.70 / 96.50, build OK.
+- Integration (slot runner, same tarball): 8 files, 125 passed.
+- With the committed framework 0.5.0: `tsc` clean; `test/resource-catalog.test.ts` 35 passed,
+  1 skipped (the `'role-map'` real-token test, as designed).
