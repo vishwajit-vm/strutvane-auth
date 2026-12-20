@@ -43,8 +43,15 @@ export interface MemoryAuthStoreOptions {
  */
 export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore {
   const methodOf = sessionMethodReader('memory', options.logger)
-  /** A session as the SQL stores would read it back (an unknown method reads as `'unknown'`). */
-  const read = (s: SessionRecord): SessionRecord => ({ ...s, method: methodOf(s.method) })
+  /**
+   * A session as the SQL stores would read it back: an unknown method reads as `'unknown'`, with
+   * the value as written kept in `storedMethod` (auth#36).
+   */
+  const read = (s: SessionRecord): SessionRecord => {
+    if (s.method === 'unknown') return s
+    const method = methodOf(s.method)
+    return method === 'unknown' ? { ...s, method, storedMethod: s.method } : s
+  }
   const users = new Map<string, UserRecord>()
   const roles = new Map<string, readonly string[]>()
   const sessions = new Map<string, SessionRecord>()
@@ -192,7 +199,7 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
       if (!p || p.userId !== userId) return false
       return passkeys.delete(id)
     },
-    async deletePasskeyKeepingSignIn(userId, id, counted) {
+    async deletePasskeyKeepingSignIn(userId, id, counted, options = {}) {
       // One synchronous step (no await between the check and the delete): atomic in-process.
       const p = passkeys.get(id)
       const user = users.get(userId)
@@ -201,9 +208,10 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
         password: () => user.passwordHash !== null,
         passkey: () => [...passkeys.values()].some((o) => o.userId === userId && o.id !== id),
       }
-      if (!counted.some((kind) => otherWayIn[kind]())) return 'last-sign-in-method'
+      const last = !counted.some((kind) => otherWayIn[kind]())
+      if (last && options.allowLast !== true) return 'last-sign-in-method'
       passkeys.delete(id)
-      return 'ok'
+      return last ? 'ok-last' : 'ok'
     },
 
     async addToken(token) {

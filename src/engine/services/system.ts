@@ -165,15 +165,18 @@ export interface SystemService {
    * same "keep a way to sign in" guard as the user's own settings by default (auth#35):
    * `last-sign-in-method` (nothing removed) when it is the account's last way in. An operator who
    * means it passes `allowLastSignInMethod: true` explicitly, for example for a lost or
-   * compromised device, and then gives the user a way back (`setPassword`, or a password reset).
-   * `not-found` when the user holds no passkey with that id. Emits `passkey.removed` (no actor:
-   * the system did it).
+   * compromised device: still under the same per-user lock, answered `ok-last` when it was the
+   * last way in, so the operator knows to give the user a way back (`setPassword`, or a password
+   * reset). `ok` when another way in remains, `not-found` when the user holds no passkey with that
+   * id. Emits `passkey.removed` for `ok` and `ok-last` (no actor: the system did it).
    *
    * @example
    * ```ts
    * const outcome = await auth.system.removePasskey({ userId: ada.id, passkeyId })
-   * if (outcome === 'last-sign-in-method')
-   *   await auth.system.removePasskey({ userId: ada.id, passkeyId, allowLastSignInMethod: true })
+   * if (outcome === 'last-sign-in-method') {
+   *   const forced = await auth.system.removePasskey({ userId: ada.id, passkeyId, allowLastSignInMethod: true })
+   *   // forced === 'ok-last': give Ada a way back, e.g. node strut auth:user:password
+   * }
    * ```
    */
   removePasskey(input: {
@@ -431,7 +434,7 @@ export function systemService(deps: AuthDeps): SystemService {
       const outcome = await removePasskey(deps, input.userId, input.passkeyId, {
         allowLast: input.allowLastSignInMethod === true,
       })
-      if (outcome === 'ok')
+      if (outcome === 'ok' || outcome === 'ok-last')
         await emit(deps, undefined, {
           type: 'passkey.removed',
           userId: input.userId,

@@ -35,12 +35,21 @@ export function countedWaysIn(deps: AuthDeps): readonly SignInCredential[] {
   return counted
 }
 
+/** Stores already warned about a missing `deletePasskeyKeepingSignIn` (one warning each). */
+const warnedStores = new WeakSet<object>()
+
 /**
  * Remove one of a user's passkeys, keeping a way to sign in unless `allowLast` says otherwise.
  *
- * The guard is skipped (a plain delete) when it cannot matter: with email links on (every account
- * keeps that way in), with passkeys off (the passkey was no way in), or when an operator
- * explicitly allows removing the last way in. Otherwise the store checks and deletes atomically.
+ * Every removal goes through the store's ONE locked operation (`deletePasskeyKeepingSignIn`), so
+ * an operator's removal and a user's removal of another passkey are serialised too. When the
+ * guard cannot matter (email links on: every account keeps that way in; passkeys off: the passkey
+ * was no way in) it runs with `allowLast` and reports a plain `'ok'`. Otherwise `allowLast` is the
+ * operator's explicit choice, answered `'ok-last'` when the last way in went.
+ *
+ * A custom store without the method (written for 0.5.4) fails closed: a user's removal is
+ * refused (`'last-sign-in-method'`), an operator's explicit `allowLast` removal still happens and
+ * is reported as `'ok-last'` (it could not be checked), and the store is named in one warning.
  *
  * @example
  * ```ts
@@ -55,7 +64,35 @@ export async function removePasskey(
   options: { readonly allowLast: boolean },
 ): Promise<PasskeyRemoval> {
   const { features } = deps.config
-  if (options.allowLast || features.emailLink || !features.passkeys)
-    return (await deps.store.deletePasskey(userId, passkeyId)) ? 'ok' : 'not-found'
-  return deps.store.deletePasskeyKeepingSignIn(userId, passkeyId, countedWaysIn(deps))
+  const applies = features.passkeys && !features.emailLink
+  const allowLast = options.allowLast || !applies
+  const outcome = await deps.store.deletePasskeyKeepingSignIn?.(
+    userId,
+    passkeyId,
+    countedWaysIn(deps),
+    { allowLast },
+  )
+  if (outcome !== undefined) return outcome === 'ok-last' && !applies ? 'ok' : outcome
+  return removeWithoutGuard(deps, userId, passkeyId, { applies, allowLast })
+}
+
+/** The fail-closed fallback for a store without `deletePasskeyKeepingSignIn` (see above). */
+async function removeWithoutGuard(
+  deps: AuthDeps,
+  userId: string,
+  passkeyId: string,
+  options: { readonly applies: boolean; readonly allowLast: boolean },
+): Promise<PasskeyRemoval> {
+  if (options.applies && !warnedStores.has(deps.store)) {
+    warnedStores.add(deps.store)
+    deps.logger?.warn(
+      'auth: the AuthStore has no deletePasskeyKeepingSignIn, so passkey removals are refused (fail closed); implement it (see the store contract in @strutvane/auth)',
+    )
+  }
+  // "Not yours" first, as with the store method: the answer never says whether it was the last.
+  const owned = (await deps.store.listPasskeys(userId)).some((p) => p.id === passkeyId)
+  if (!owned) return 'not-found'
+  if (!options.allowLast) return 'last-sign-in-method'
+  if (!(await deps.store.deletePasskey(userId, passkeyId))) return 'not-found'
+  return options.applies ? 'ok-last' : 'ok'
 }

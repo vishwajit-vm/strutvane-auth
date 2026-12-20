@@ -73,6 +73,8 @@ export interface HarnessOptions {
   /** A PostgreSQL client to share with another harness (two app instances on one database). */
   readonly pg?: PostgresClient
   readonly clock?: ManualClock
+  /** Change the store the engine gets (e.g. drop an optional method, as an older custom store). */
+  readonly wrapStore?: (store: AuthStore) => AuthStore
 }
 
 export interface Harness {
@@ -114,11 +116,12 @@ export function harness(options: HarnessOptions = {}): Harness {
       void logs.push(`${message} ${JSON.stringify(context ?? {})}`),
   }
   // The stores log through the same logger as the engine (the redaction tests scan both).
-  const store = db
+  const built = db
     ? sqliteAuthStore(db, { logger })
     : pg
       ? postgresAuthStore(pg, { logger })
       : memoryAuthStore({ logger })
+  const store = options.wrapStore ? options.wrapStore(built) : built
   const counters = db
     ? sqliteCounterStore(db, clock)
     : pg

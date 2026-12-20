@@ -58,7 +58,12 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
-import { type SessionMethodReader, sessionMethodReader } from './session-method.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 /** The part of the framework's `Connection` the store uses (the app's, or one auth opened). */
@@ -136,7 +141,7 @@ const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => ({
   // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
   state: oneOf(r, 'state', SESSION_STATES),
   // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
-  method: methodOf(r['method']),
+  ...sessionMethodFields(methodOf, r['method']),
   createdAt: num(r, 'created_at'),
   lastSeenAt: num(r, 'last_activity'),
   expiresAt: num(r, 'expires_at'),
@@ -449,7 +454,7 @@ export function mysqlAuthStore(
         sql`INSERT INTO ${id('auth_sessions')} (${id('id')}, ${id('user_id')}, ${id('state')}, ${id('method')},
              ${id('created_at')}, ${id('last_activity')}, ${id('expires_at')}, ${id('idle_ms')}, ${id('remember')},
              ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')})
-            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${s.method}, ${s.createdAt}, ${s.lastSeenAt},
+            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${methodToStore(s)}, ${s.createdAt}, ${s.lastSeenAt},
              ${s.expiresAt}, ${s.idleMs}, ${s.remember ? 1 : 0}, ${s.passwordConfirmedAt},
              ${s.impersonatorId}, ${s.ip}, ${s.userAgent})`,
       )
@@ -580,7 +585,7 @@ export function mysqlAuthStore(
         )) === 1
       )
     },
-    async deletePasskeyKeepingSignIn(userId, passkeyId, counted) {
+    async deletePasskeyKeepingSignIn(userId, passkeyId, counted, options = {}) {
       const key = userKey(userId)
       if (key === undefined) return 'not-found'
       return db.transaction(async (): Promise<PasskeyRemoval> => {
@@ -601,11 +606,12 @@ export function mysqlAuthStore(
           password: () => strOrNull(user, 'password') !== null,
           passkey: () => keys.some((k) => k !== passkeyId),
         }
-        if (!counted.some((kind) => otherWayIn[kind]())) return 'last-sign-in-method'
+        const last = !counted.some((kind) => otherWayIn[kind]())
+        if (last && options.allowLast !== true) return 'last-sign-in-method'
         await run(
           sql`DELETE FROM ${id('passkeys')} WHERE ${all(exact('id', passkeyId), exact('user_id', userId))}`,
         )
-        return 'ok'
+        return last ? 'ok-last' : 'ok'
       })
     },
 

@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { base32Decode } from '../../src/engine/crypto/random.ts'
+import type { AuthStore } from '../../src/engine/ports/store.ts'
 import { totp } from '../../src/engine/totp/totp.ts'
 import { passkey } from '../support/store-contract.ts'
 import { SoftAuthenticator } from './helpers/authenticator.ts'
@@ -44,6 +45,63 @@ async function passwordless(store: StoreKind, count: number, config: object = {}
   await h.store.updateUser(user.id, { passwordHash: null })
   return { h, b, user, ids }
 }
+
+describe.each(STORES)('auth#35: a custom store without the guarded removal (%s store)', (store) => {
+  /** The store as a custom store written for 0.5.4 would be: no deletePasskeyKeepingSignIn. */
+  const legacy = (s: AuthStore): AuthStore => {
+    const { deletePasskeyKeepingSignIn: _dropped, ...rest } = s
+    return rest
+  }
+  const setup = async (config: object = {}) => {
+    const h = harness({
+      store,
+      config: { features: { passkeys: true }, passkeys: PASSKEYS, ...config },
+      wrapStore: legacy,
+    })
+    const user = await h.user()
+    await h.store.addPasskey(passkey(user.id, 'a'))
+    await h.store.addPasskey(passkey(user.id, 'b'))
+    return { h, user }
+  }
+
+  it('fails closed: a user removal is refused, with one warning naming the fix', async () => {
+    const { h, user } = await setup()
+    expect(h.store.deletePasskeyKeepingSignIn).toBeUndefined()
+    // Even with a password and a second passkey: the engine cannot check atomically, so it refuses.
+    expect(await h.auth.system.removePasskey({ userId: user.id, passkeyId: 'a' })).toBe(
+      'last-sign-in-method',
+    )
+    expect(await h.auth.system.removePasskey({ userId: user.id, passkeyId: 'b' })).toBe(
+      'last-sign-in-method',
+    )
+    expect(await h.store.listPasskeys(user.id)).toHaveLength(2)
+    expect(h.logs.filter((l) => l.includes('deletePasskeyKeepingSignIn'))).toHaveLength(1)
+    // Not yours stays not-found (never reveals whether it was someone's last).
+    expect(await h.auth.system.removePasskey({ userId: user.id, passkeyId: 'zz' })).toBe(
+      'not-found',
+    )
+    expect(h.eventsOf('passkey.removed')).toEqual([])
+  })
+
+  it("an operator's explicit removal still works, reported as 'ok-last' (it could not be checked)", async () => {
+    const { h, user } = await setup()
+    expect(
+      await h.auth.system.removePasskey({
+        userId: user.id,
+        passkeyId: 'a',
+        allowLastSignInMethod: true,
+      }),
+    ).toBe('ok-last')
+    expect((await h.store.listPasskeys(user.id)).map((p) => p.id)).toEqual(['b'])
+    expect(h.eventsOf('passkey.removed')).toHaveLength(1)
+  })
+
+  it('where the guard does not apply (email links on), removal works without a warning', async () => {
+    const { h, user } = await setup({ features: { passkeys: true, emailLink: true } })
+    expect(await h.auth.system.removePasskey({ userId: user.id, passkeyId: 'a' })).toBe('ok')
+    expect(h.logs.filter((l) => l.includes('deletePasskeyKeepingSignIn'))).toEqual([])
+  })
+})
 
 describe.each(STORES)('auth#35: keep a way to sign in (%s store)', (store) => {
   it('refuses to remove the only passkey of a passwordless account; nothing is removed or emitted', async () => {
@@ -105,7 +163,7 @@ describe.each(STORES)('auth#35: keep a way to sign in (%s store)', (store) => {
         passkeyId,
         allowLastSignInMethod: true,
       }),
-    ).toBe('ok')
+    ).toBe('ok-last')
     expect(await h.store.listPasskeys(user.id)).toEqual([])
     expect(h.eventsOf('passkey.removed')).toMatchObject([
       { userId: user.id, passkeyId, actorId: null },
@@ -199,6 +257,26 @@ describe.each(STORES)(
       await h.auth.twoFactor.challenge(pending.req, { code: totp(secret, h.clock.now()) })
       expect((await h.auth.state(pending.req))?.session.method).toBe('unknown')
       expect(h.eventsOf('login').at(-1)).toMatchObject({ method: 'unknown', secondFactor: 'totp' })
+      // The new session keeps the newer version's value, never the literal 'unknown'.
+      const active = (await h.store.listUserSessions(user.id)).filter((s) => s.state === 'active')
+      expect(active.map((s) => s.storedMethod)).toContain('social')
+      expect(active.every((s) => s.storedMethod !== 'unknown')).toBe(true)
+    })
+
+    it('impersonating a user whose admin session has a newer method keeps that value too', async () => {
+      const h = harness({ store, config: { features: { impersonation: true } } })
+      const admin = await h.user('root@acme.test', { roles: ['admin'] })
+      const member = await h.user('vic@acme.test', { roles: ['member'] })
+      const browser = await h.signedIn(admin.email)
+      await h.auth.passwords.confirm(browser.req, { password: PASSWORD })
+      for (const s of await h.store.listUserSessions(admin.id)) {
+        await h.store.deleteSession(s.digest)
+        await h.store.createSession({ ...s, method: 'social' as typeof s.method })
+      }
+      await h.auth.impersonation.start(browser.req, { userId: member.id })
+      const sessions = await h.store.listUserSessions(member.id)
+      expect(sessions).toHaveLength(1)
+      expect(sessions[0]).toMatchObject({ method: 'unknown', storedMethod: 'social' })
     })
   },
 )

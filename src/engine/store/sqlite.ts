@@ -32,7 +32,12 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
-import { type SessionMethodReader, sessionMethodReader } from './session-method.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 type Row = Record<string, unknown>
@@ -99,7 +104,7 @@ const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => {
     // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
     state: oneOf(r, 'state', SESSION_STATES),
     // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
-    method: methodOf(r['method']),
+    ...sessionMethodFields(methodOf, r['method']),
     createdAt: num(r, 'created_at'),
     lastSeenAt: num(r, 'last_activity'),
     expiresAt: num(r, 'expires_at'),
@@ -347,7 +352,7 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
         s.digest,
         s.userId,
         s.state,
-        s.method,
+        methodToStore(s),
         s.createdAt,
         s.lastSeenAt,
         s.expiresAt,
@@ -484,7 +489,7 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
     async deletePasskey(userId, id) {
       return run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId) === 1
     },
-    async deletePasskeyKeepingSignIn(userId, id, counted) {
+    async deletePasskeyKeepingSignIn(userId, id, counted, options = {}) {
       const key = userKey(userId)
       if (key === undefined) return 'not-found'
       // BEGIN IMMEDIATE takes the database write lock before the check: a removal on another
@@ -499,9 +504,10 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
             get('SELECT 1 FROM passkeys WHERE user_id = ? AND id <> ? LIMIT 1', userId, id) !==
             undefined,
         }
-        if (!counted.some((kind) => otherWayIn[kind]())) return 'last-sign-in-method'
+        const last = !counted.some((kind) => otherWayIn[kind]())
+        if (last && options.allowLast !== true) return 'last-sign-in-method'
         run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId)
-        return 'ok'
+        return last ? 'ok-last' : 'ok'
       })
     },
 

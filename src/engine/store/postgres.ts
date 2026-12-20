@@ -15,11 +15,14 @@
  * - single use (`consumeOneTime`, `consumeRecoveryCode`, `consumeInvitation`) is one
  *   `DELETE … RETURNING`: of two concurrent callers, exactly one gets the row;
  * - the TOTP replay guard and the passkey counter are conditional `UPDATE … RETURNING`s;
- * - the last-admin guard runs in a transaction that first locks the team row (`FOR UPDATE`), so
- *   role changes on one team are serialised and each check sees the committed result of the
- *   previous change (READ COMMITTED takes a new snapshot per statement);
- * - the "keep a way to sign in" guard (auth#35) does the same with the user's `users` row: two
- *   passkey removals for one user are serialised, and the second sees the first's delete;
+ * - the last-admin guard runs in a transaction that first locks the team row, then locks the
+ *   team's member rows and decides from them (`FOR UPDATE`), so role changes on one team are
+ *   serialised and each decision sees the latest commit at every isolation level;
+ * - the "keep a way to sign in" guard (auth#35) does the same with the user's `users` row and
+ *   their passkey rows;
+ * - under REPEATABLE READ or SERIALIZABLE (if the database is set to them), a guard that would act
+ *   on a stale row is aborted by PostgreSQL (40001) and retried a few times (`retry.ts`), then
+ *   fails closed with the error;
  * - multi-statement writes (team + first member, replacing roles or recovery codes) are
  *   transactions.
  *
@@ -53,7 +56,13 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
-import { type SessionMethodReader, sessionMethodReader } from './session-method.ts'
+import { retryOnConflict } from './retry.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 /** A row as a driver returns it. */
@@ -271,7 +280,7 @@ const toSession = (r: PostgresRow, methodOf: SessionMethodReader): SessionRecord
   // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
   state: oneOf(r, 'state', SESSION_STATES),
   // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
-  method: methodOf(r['method']),
+  ...sessionMethodFields(methodOf, r['method']),
   createdAt: num(r, 'created_at'),
   lastSeenAt: num(r, 'last_activity'),
   expiresAt: num(r, 'expires_at'),
@@ -394,15 +403,6 @@ function setClause(
   return { sql: parts.join(', '), values }
 }
 
-/** True when any of the `counted` kinds still lets the user in (checked in order, lazily). */
-async function keepsAWayIn(
-  counted: readonly SignInCredential[],
-  otherWayIn: Readonly<Record<SignInCredential, () => Promise<boolean>>>,
-): Promise<boolean> {
-  for (const kind of counted) if (await otherWayIn[kind]()) return true
-  return false
-}
-
 /** Options for {@link postgresAuthStore}. */
 export interface PostgresAuthStoreOptions {
   /**
@@ -448,26 +448,38 @@ export function postgresAuthStore(
     role: string | null,
     withTokens: boolean,
   ): Promise<'ok' | 'not-found' | 'last-admin'> =>
-    db.transaction(async (tx) => {
-      // Serialise role changes per team: a second change waits here until the first commits,
-      // and its next statement (a new snapshot) sees that commit. Without the lock, two admins
-      // demoting each other would each still see the other as admin (CONSISTENCY #117).
-      const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
-      if (team.rows.length === 0) return 'not-found'
-      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-        WHERE o.team_id = $1 AND o.user_id <> $2 AND o.role = '${TEAM_OWNER_ROLE}'))`
-      const changed =
-        role === null
-          ? await tx.query(
-              `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2 AND ${keepsAdmin} RETURNING 1`,
-              [teamId, userId],
-            )
-          : await tx.query(
-              `UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2
-               AND ($3 = '${TEAM_OWNER_ROLE}' OR ${keepsAdmin}) RETURNING 1`,
-              [teamId, userId, role],
-            )
-      if (changed.rows.length === 1) {
+    retryOnConflict(() =>
+      db.transaction(async (tx): Promise<'ok' | 'not-found' | 'last-admin'> => {
+        // Serialise role changes per team: a second change waits here until the first commits.
+        const team = await tx.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [teamId])
+        if (team.rows.length === 0) return 'not-found'
+        // Decide from the member rows LOCKED here, never from a plain read: a locking read sees
+        // the latest commit at every isolation level, while a plain read (or an EXISTS inside the
+        // write) under REPEATABLE READ sees this transaction's older snapshot, where two owners
+        // demoting each other would each still see the other (CONSISTENCY #117). Under those
+        // levels PostgreSQL aborts a stale lock with 40001 instead, and the whole transaction is
+        // retried (retryOnConflict).
+        const members = (
+          await tx.query('SELECT user_id, role FROM team_members WHERE team_id = $1 FOR UPDATE', [
+            teamId,
+          ])
+        ).rows.map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+        const member = members.find((m) => m.userId === userId)
+        if (member === undefined) return 'not-found'
+        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+          return 'last-admin'
+        if (role === null)
+          await tx.query('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [
+            teamId,
+            userId,
+          ])
+        else
+          await tx.query('UPDATE team_members SET role = $3 WHERE team_id = $1 AND user_id = $2', [
+            teamId,
+            userId,
+            role,
+          ])
         if (withTokens) {
           await tx.query('SAVEPOINT auth_team_tokens')
           try {
@@ -482,13 +494,8 @@ export function postgresAuthStore(
           }
         }
         return 'ok'
-      }
-      const exists = await tx.query(
-        'SELECT 1 FROM team_members WHERE team_id = $1 AND user_id = $2',
-        [teamId, userId],
-      )
-      return exists.rows.length === 1 ? 'last-admin' : 'not-found'
-    })
+      }),
+    )
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -569,7 +576,7 @@ export function postgresAuthStore(
           s.digest,
           s.userId,
           s.state,
-          s.method,
+          methodToStore(s),
           s.createdAt,
           s.lastSeenAt,
           s.expiresAt,
@@ -724,36 +731,34 @@ export function postgresAuthStore(
         ])) === 1
       )
     },
-    async deletePasskeyKeepingSignIn(userId, id, counted) {
+    async deletePasskeyKeepingSignIn(userId, id, counted, options = {}) {
       const key = userKey(userId)
       if (key === undefined) return 'not-found'
-      return db.transaction(async (tx): Promise<PasskeyRemoval> => {
-        // Serialise every change to this user's ways in on their users row: a second removal
-        // waits here until the first commits, and its next statements (READ COMMITTED: a new
-        // snapshot each) see that commit. Without the lock, two removals of the user's last two
-        // passkeys would each still see the other one and both delete (auth#35).
-        const user = (await tx.query('SELECT password FROM users WHERE id = $1 FOR UPDATE', [key]))
-          .rows[0]
-        if (user === undefined) return 'not-found'
-        const mine = await tx.query('SELECT 1 FROM passkeys WHERE id = $1 AND user_id = $2', [
-          id,
-          userId,
-        ])
-        if (mine.rows.length === 0) return 'not-found'
-        const otherWayIn: Record<SignInCredential, () => Promise<boolean>> = {
-          password: async () => strOrNull(user, 'password') !== null,
-          passkey: async () =>
-            (
-              await tx.query('SELECT 1 FROM passkeys WHERE user_id = $1 AND id <> $2 LIMIT 1', [
-                userId,
-                id,
-              ])
-            ).rows.length > 0,
-        }
-        if (!(await keepsAWayIn(counted, otherWayIn))) return 'last-sign-in-method'
-        await tx.query('DELETE FROM passkeys WHERE id = $1 AND user_id = $2', [id, userId])
-        return 'ok'
-      })
+      return retryOnConflict(() =>
+        db.transaction(async (tx): Promise<PasskeyRemoval> => {
+          // Serialise every change to this user's ways in on their users row, then decide from
+          // the user's passkey rows LOCKED here (a locking read sees the latest commit at every
+          // isolation level; a plain read under REPEATABLE READ would see an older snapshot, and
+          // two removals of the last two passkeys could both pass). A stale lock under REPEATABLE
+          // READ or SERIALIZABLE aborts with 40001 and the transaction is retried (auth#35).
+          const user = (
+            await tx.query('SELECT password FROM users WHERE id = $1 FOR UPDATE', [key])
+          ).rows[0]
+          if (user === undefined) return 'not-found'
+          const keys = (
+            await tx.query('SELECT id FROM passkeys WHERE user_id = $1 FOR UPDATE', [userId])
+          ).rows.map((r) => str(r, 'id'))
+          if (!keys.includes(id)) return 'not-found'
+          const otherWayIn: Record<SignInCredential, () => boolean> = {
+            password: () => strOrNull(user, 'password') !== null,
+            passkey: () => keys.some((k) => k !== id),
+          }
+          const last = !counted.some((kind) => otherWayIn[kind]())
+          if (last && options.allowLast !== true) return 'last-sign-in-method'
+          await tx.query('DELETE FROM passkeys WHERE id = $1 AND user_id = $2', [id, userId])
+          return last ? 'ok-last' : 'ok'
+        }),
+      )
     },
 
     async addToken(t) {

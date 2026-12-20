@@ -11,12 +11,15 @@
  *   `advanceTotpStep` and `advancePasskeyCounter` must succeed for exactly one of two concurrent
  *   callers (SQL: `DELETE … RETURNING` / a conditional `UPDATE`).
  * - **Guards are atomic.** `changeMemberRole` decides "would this leave the team without an
- *   admin?" in the same statement that writes (a conditional `UPDATE`/`DELETE`, or a row lock),
- *   never as a read followed by a write (CONSISTENCY #117). `deletePasskeyKeepingSignIn` decides
- *   "does the user keep another way to sign in?" the same way: under one per-user lock (SQL: the
- *   user's `users` row, `SELECT … FOR UPDATE`; SQLite: the write lock), so two removals at once
- *   can never both pass the check (auth#35). Every future operation that takes a way to sign in
- *   away (unlinking a social account, RFC-0025) must take the same lock.
+ *   admin?" and `deletePasskeyKeepingSignIn` "does the user keep another way to sign in?" from
+ *   rows they have LOCKED (SQL: `SELECT … FOR UPDATE` on the team or user row, then on every row
+ *   the decision reads; SQLite: the database write lock), never from a plain read followed by a
+ *   write (CONSISTENCY #117, auth#35). Locking reads see the latest commit at every isolation
+ *   level; a plain read under REPEATABLE READ or SERIALIZABLE sees the transaction's older
+ *   snapshot, and two writers could both pass. Where the database reports a serialization
+ *   conflict instead, the store retries the whole transaction (it is idempotent) a few times, then
+ *   fails closed with the error. Every future operation that takes a way to sign in away
+ *   (unlinking a social account, RFC-0025) must lock the same user row.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.
@@ -82,6 +85,13 @@ export interface SessionRecord {
   readonly remember: boolean
   /** How the user proved who they are at sign-in (shown in the sessions list). */
   readonly method: SessionMethod
+  /**
+   * The text the store read when `method` is `'unknown'` (auth#36): a value a newer auth wrote.
+   * Copies of the session (rotation, a second factor completing, impersonation) carry it, and the
+   * store writes it back instead of the literal `'unknown'`, so the newer version reads its own
+   * value again after a roll-forward. Never shown, never trusted, never compared.
+   */
+  readonly storedMethod?: string
   readonly passwordConfirmedAt: number | null
   /** The admin who is impersonating `userId`, or `null`. */
   readonly impersonatorId: string | null
@@ -138,8 +148,21 @@ export interface PasskeyRecord {
  */
 export type SignInCredential = 'password' | 'passkey'
 
-/** What {@link AuthStore.deletePasskeyKeepingSignIn} did. */
-export type PasskeyRemoval = 'ok' | 'not-found' | 'last-sign-in-method'
+/**
+ * What {@link AuthStore.deletePasskeyKeepingSignIn} did: `'ok'` removed it and another way in
+ * remains; `'ok-last'` removed it although it was the last counted way in (only with
+ * `allowLast`); `'not-found'` and `'last-sign-in-method'` changed nothing.
+ */
+export type PasskeyRemoval = 'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'
+
+/** Options for {@link AuthStore.deletePasskeyKeepingSignIn}. */
+export interface PasskeyRemovalOptions {
+  /**
+   * Remove it even when it is the last counted way in (an operator's explicit choice), still
+   * under the same lock, and report that it was (`'ok-last'`).
+   */
+  readonly allowLast?: boolean
+}
 
 /** A personal access token row (Sanctum's `personal_access_tokens`). */
 export interface TokenRecord {
@@ -265,10 +288,13 @@ export interface AuthStore {
     patch: { readonly counter: number; readonly lastUsedAt: number; readonly backedUp: boolean },
   ): Promise<boolean>
   /**
-   * Delete one of `userId`'s passkeys, unguarded; false when it does not belong to them. For
-   * removals that do not depend on another way in remaining (the account is being deleted, or a
-   * password reset just set a password). A user's own removal uses
-   * {@link deletePasskeyKeepingSignIn}.
+   * Delete one of `userId`'s passkeys, unguarded and without the per-user lock; false when it
+   * does not belong to them. Every removal a user or an operator asks for goes through
+   * {@link deletePasskeyKeepingSignIn}. The two deliberate exceptions are the engine's own sweeps,
+   * where "another way in remains" is not the question:
+   * - `removeCredentials` (password reset, first mailbox proof): the owner just proved the mailbox
+   *   and sets a password (or signs in by email link) in the same flow;
+   * - `system.forgetUser`: the account no longer exists.
    */
   deletePasskey(userId: string, id: string): Promise<boolean>
   /**
@@ -278,18 +304,24 @@ export interface AuthStore {
    * once (or a removal and any other operation that takes a way in away) cannot both pass it.
    *
    * Resolves `'not-found'` when the passkey is not `userId`'s (or the user does not exist), and
-   * `'last-sign-in-method'` when it is their last counted way in; neither changes anything.
+   * `'last-sign-in-method'` when it is their last counted way in; neither changes anything. With
+   * `allowLast` the last one is removed too, under the same lock, as `'ok-last'`.
+   *
+   * Optional in 0.5.x so a custom store written for 0.5.4 still compiles: without it the engine
+   * fails closed and refuses every passkey removal a user asks for (`last_sign_in_method`, with a
+   * warning saying to implement this method). Implement it: a later minor version may make it required.
    *
    * @example
    * ```ts
-   * const outcome = await store.deletePasskeyKeepingSignIn(user.id, passkeyId, ['password', 'passkey'])
+   * const outcome = await store.deletePasskeyKeepingSignIn?.(user.id, passkeyId, ['password', 'passkey'])
    * if (outcome === 'last-sign-in-method') throw new AuthError('last_sign_in_method')
    * ```
    */
-  deletePasskeyKeepingSignIn(
+  deletePasskeyKeepingSignIn?(
     userId: string,
     id: string,
     counted: readonly SignInCredential[],
+    options?: PasskeyRemovalOptions,
   ): Promise<PasskeyRemoval>
 
   // Personal access tokens

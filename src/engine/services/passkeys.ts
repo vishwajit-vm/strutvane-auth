@@ -404,6 +404,7 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
       // Never the account's last way in: users cannot lock themselves out (auth#35).
       const outcome = await removePasskey(deps, active.user.id, input.id, { allowLast: false })
       if (outcome === 'not-found') throw new AuthError('not_found')
+      // 'ok-last' cannot come back here (allowLast is false whenever the guard applies).
       if (outcome === 'last-sign-in-method') throw new AuthError('last_sign_in_method')
       await emit(deps, req, {
         type: 'passkey.removed',

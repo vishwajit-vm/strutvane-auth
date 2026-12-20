@@ -11,6 +11,7 @@ import { sessionMethodReader } from '../../src/engine/store/session-method.ts'
 import { sqliteAuthStore, sqliteCounterStore } from '../../src/engine/store/sqlite.ts'
 import { sqliteWithAuthSchema } from '../support/auth-schema.ts'
 import {
+  removeKeeping,
   session,
   storeContract,
   UUID_1,
@@ -488,8 +489,8 @@ describe('auth#35: two removals at once of the last two passkeys leave one (ever
     const userId = await userWithPasskeys(first, email, 2, false, email.split('@')[0])
     const prefix = email.split('@')[0] ?? ''
     const results = await Promise.all([
-      first.deletePasskeyKeepingSignIn(userId, `${prefix}-1`, ['password', 'passkey']),
-      second.deletePasskeyKeepingSignIn(userId, `${prefix}-2`, ['password', 'passkey']),
+      removeKeeping(first)(userId, `${prefix}-1`, ['password', 'passkey']),
+      removeKeeping(second)(userId, `${prefix}-2`, ['password', 'passkey']),
     ])
     expect([...results].sort()).toEqual(['last-sign-in-method', 'ok'])
     expect(await first.listPasskeys(userId)).toHaveLength(1)

@@ -31,7 +31,12 @@ import { mysqlAuthStore, mysqlCounterStore } from '../../src/engine/store/mysql.
 import { createAppIdentity } from '../../src/identity/app-identity.ts'
 import { Browser, PASSWORD, START } from '../engine/helpers/harness.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
-import { session, storeContract, userWithPasskeys } from '../support/store-contract.ts'
+import {
+  removeKeeping,
+  session,
+  storeContract,
+  userWithPasskeys,
+} from '../support/store-contract.ts'
 
 const APP_KEY = `base64:${Buffer.alloc(32, 5).toString('base64')}`
 
@@ -237,15 +242,15 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
         `r${i}`,
       )
       const results = await Promise.all([
-        stores[i % 6]?.deletePasskeyKeepingSignIn(userId, `r${i}-1`, BOTH),
-        stores[(i + 1) % 6]?.deletePasskeyKeepingSignIn(userId, `r${i}-2`, BOTH),
+        removeKeeping(stores[i % 6] ?? mysqlAuthStore(db))(userId, `r${i}-1`, BOTH),
+        removeKeeping(stores[(i + 1) % 6] ?? mysqlAuthStore(db))(userId, `r${i}-2`, BOTH),
       ])
       expect([...results].sort()).toEqual(['last-sign-in-method', 'ok'])
       expect(await mysqlAuthStore(db).listPasskeys(userId)).toHaveLength(1)
     }
     const userId = await userWithPasskeys(mysqlAuthStore(db), 'six@acme.test', 6, false, 'six')
     const results = await Promise.all(
-      stores.map((s, i) => s.deletePasskeyKeepingSignIn(userId, `six-${i + 1}`, BOTH)),
+      stores.map((s, i) => removeKeeping(s)(userId, `six-${i + 1}`, BOTH)),
     )
     expect(results.filter((r) => r === 'ok')).toHaveLength(5)
     expect(await mysqlAuthStore(db).listPasskeys(userId)).toHaveLength(1)

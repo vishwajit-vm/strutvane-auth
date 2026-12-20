@@ -77,12 +77,30 @@ export async function readSession(
   return session
 }
 
+/**
+ * A session's method for a NEW session that continues it (a second factor completing,
+ * impersonation): the method and, when it is `'unknown'`, the stored text a newer auth wrote, so
+ * the new row keeps that value instead of the literal `'unknown'` (auth#36).
+ *
+ * @example
+ * await startSession(deps, req, { userId, state: 'active', ...carriedMethod(pending), remember })
+ */
+export function carriedMethod(
+  session: Pick<SessionRecord, 'method' | 'storedMethod'>,
+): Pick<StartSessionInput, 'method' | 'storedMethod'> {
+  return session.method === 'unknown' && session.storedMethod !== undefined
+    ? { method: session.method, storedMethod: session.storedMethod }
+    : { method: session.method }
+}
+
 /** What {@link startSession} needs. */
 export interface StartSessionInput {
   readonly userId: string
   readonly state: SessionState
   /** A sign-in's own method, or a session's carried over (impersonation, a second factor). */
   readonly method: SessionMethod
+  /** The stored text of a carried-over `'unknown'` method (see {@link carriedMethod}). */
+  readonly storedMethod?: string
   readonly remember: boolean
   readonly impersonatorId?: string | null
   /** Override the absolute lifetime (pending 2FA, impersonation). */
@@ -126,6 +144,9 @@ export async function startSession(
     idleMs: input.remember ? sessions.rememberMs : Math.min(sessions.idleMs, lifetime),
     remember: input.remember,
     method: input.method,
+    ...(input.method === 'unknown' && input.storedMethod !== undefined
+      ? { storedMethod: input.storedMethod }
+      : {}),
     passwordConfirmedAt: null,
     impersonatorId: input.impersonatorId ?? null,
     ip: normalizeIp(req.ip) ?? null,

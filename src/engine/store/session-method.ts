@@ -11,6 +11,7 @@
  * @module
  */
 import type { AuthLogger, LoginMethod, SessionMethod } from '../ports/events.ts'
+import type { SessionRecord } from '../ports/store.ts'
 
 /** The methods this version writes and reads back as themselves. */
 const KNOWN: readonly LoginMethod[] = ['password', 'email-link', 'passkey']
@@ -65,4 +66,34 @@ export function sessionMethodReader(
     }
     return 'unknown'
   }
+}
+
+/**
+ * The `method` fields of a session read from a row: the method, plus the stored text when this
+ * version does not know it (`storedMethod`, so copies of the session write it back unchanged).
+ *
+ * @example
+ * sessionMethodFields(methodOf, 'social') // { method: 'unknown', storedMethod: 'social' }
+ */
+export function sessionMethodFields(
+  read: SessionMethodReader,
+  value: unknown,
+): Pick<SessionRecord, 'method' | 'storedMethod'> {
+  const method = read(value)
+  return method === 'unknown' && typeof value === 'string' && value !== 'unknown'
+    ? { method, storedMethod: value }
+    : { method }
+}
+
+/**
+ * The text a store writes for a session's method: the stored value a newer auth wrote when this
+ * version read it as `'unknown'` (auth#36), else the method itself.
+ *
+ * @example
+ * methodToStore({ ...session, method: 'unknown', storedMethod: 'social' }) // 'social'
+ */
+export function methodToStore(session: Pick<SessionRecord, 'method' | 'storedMethod'>): string {
+  return session.method === 'unknown' && session.storedMethod !== undefined
+    ? session.storedMethod
+    : session.method
 }

@@ -153,12 +153,18 @@ function sessionMethods(state: AuthState, view: SessionView, row: SessionRecord)
 /** auth#35: the guarded removal's inputs and outcomes are closed sets. */
 async function passkeyRemoval(store: AuthStore, system: SystemService): Promise<void> {
   expectTypeOf<SignInCredential>().toEqualTypeOf<'password' | 'passkey'>()
-  expectTypeOf<PasskeyRemoval>().toEqualTypeOf<'ok' | 'not-found' | 'last-sign-in-method'>()
-  await store.deletePasskeyKeepingSignIn('1', 'p', ['password', 'passkey'])
+  expectTypeOf<PasskeyRemoval>().toEqualTypeOf<
+    'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'
+  >()
+  // @ts-expect-error optional on the port in 0.5.x (a 0.5.4 custom store still compiles): callers must check
+  await store.deletePasskeyKeepingSignIn('1', 'p', ['passkey'])
+  const remove = store.deletePasskeyKeepingSignIn
+  if (remove === undefined) return
+  await remove('1', 'p', ['password', 'passkey'], { allowLast: true })
   // @ts-expect-error an email link is the app's config, not a stored credential the store counts
-  await store.deletePasskeyKeepingSignIn('1', 'p', ['email-link'])
+  await remove('1', 'p', ['email-link'])
   // @ts-expect-error the credentials that count are required: there is no silent default
-  await store.deletePasskeyKeepingSignIn('1', 'p')
+  await remove('1', 'p')
   const outcome: PasskeyRemoval = await system.removePasskey({ userId: '1', passkeyId: 'p' })
   // @ts-expect-error removing the last way in is an explicit boolean, never a truthy string
   await system.removePasskey({ userId: '1', passkeyId: 'p', allowLastSignInMethod: 'yes' })
