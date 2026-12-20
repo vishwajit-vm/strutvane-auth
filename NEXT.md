@@ -100,9 +100,9 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
   released):** the migration `2026_12_19_000001_add_team_id_to_personal_access_tokens_table` was
   changed in place (it now also adds `team_member_seq`). A database that already ran the earlier
   version records it as applied and lacks `team_member_seq`: binding a token then fails with the
-  "run auth:migration + migrate" message. Fix such a database with `node strut migrate:rollback`
-  of that one migration (it is the last auth migration) and `node strut migrate`, or
-  `node strut migrate:fresh` (drops all data). Not in the CHANGELOG: no released version had it.
+  "run auth:migration + migrate" message. Fix such a database with `node strut migrate:rollback --step=1`
+  when that migration is the most recently applied one (check `node strut migrate:status`), then
+  `node strut migrate`; otherwise `node strut migrate:fresh` (drops all data). Not in the CHANGELOG: no released version had it.
 - Gate 2026-12-20 on 00a1d25 (agent-reported, via the slot runner): `npm ci` + `npm run ci` exit
   0: 72 files / 1,251 tests, coverage 94.91 / 90.52 / 95.62 / 96.42, build OK (the first run on
   e72bef7 failed only on the error-code scan of the new driver codes, fixed in 00a1d25).
