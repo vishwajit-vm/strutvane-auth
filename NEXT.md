@@ -47,6 +47,34 @@ Fixes the auth defects of the 2026-12-15 acceptance run (hub
   or that passed alone (`team-commands` B-08 on 9b1c4c5, then made lighter in 1436fc4;
   `engine/storage-failures` on 1436fc4, 9/9 alone), so the coverage numbers above come from
   `vitest run --coverage --testTimeout=120000`. The coordinator's 3x gate is the real check.
+- Security review of 4082b19 (agent, 2026-12-20): 0 critical/high; every finding fixed on this
+  branch (f476a1c WIP, finished and tested in 21ad81b, e8f28fe, af60d31, 54df7b1):
+  1. A token holds only the membership it was bound through: new nullable
+     `personal_access_tokens.team_member_seq` (same 0.5.3 migration) = the `team_members.seq` at
+     binding; the engine compares it on every request, so a member removed and added back (any
+     role) never revives an old token. Every membership-ending path deletes that user's tokens
+     bound to that team (`teams.removeMember`, which is also "leave", and `system.removeMember`;
+     auth has no team deletion, and a token for a deleted team is refused by `findTeam`;
+     `forgetUser` already deletes all tokens). `team_members` has no `created_at`, so the row key is
+     used instead of a timestamp compare. Tests: store contract (seq kept on role change, new on
+     re-add; `deleteTeamTokens`), `token-teams` attack tests (re-add through the engine and behind
+     it), `engine/teams` (remove, leave, last owner, system path), `token-commands`.
+  2. A team-bound token with teams off gets no roles (never platform roles). Test in `token-teams`.
+  3. `tokenTeam` is always set by the engine on token actors (`null` without a team);
+     `withoutTokenAttributes` strips `tokenTeam`/`tokenAbilities` from the app's `actorAttributes`
+     (token and session actors); `tokenTeamOf` needs both keys. Attack tests in `token-teams`.
+  4. README "Security notes": redact `/team-invitations/<token>` in proxy/CDN logs; auth's own
+     route-failure log names the pattern only (`problem-renderer` test, which now really reaches a
+     store failure); framework request log = framework#56.
+  5. `config/tenancy.ts` `header` (default `X-Tenant-Id`) feeds both the provider's
+     `headerResolver` and the engine's token team (`tenantHeaderName`, invalid name stops the
+     boot). Tests: `http-tenancy`, `teams-api`.
+  6. The invitation form's `_token` IS verified: the framework's CSRF check runs before auth's
+     hook and checks `_token` on cookie-carrying urlencoded posts (419 without/forged). Kept, and
+     pinned by `csrf-origins` (whole pipeline).
+- Gate 2026-12-20 on 54df7b1 (agent-reported, ONE run via the slot runner): `npm ci` + `npm run ci`
+  exit 0: 71 files / 1,239 tests, coverage 94.84 / 90.43 / 95.59 / 96.35, build OK.
+  `npm run test:integration` (Docker) 8 files / 120 tests, no containers or volumes left.
 - PR: https://github.com/vishwajit-vm/strutvane-auth/pull/31 (not merged).
 
 **Verify:** `npm ci`, `npm run ci`, `npm run test:integration` (Docker).
