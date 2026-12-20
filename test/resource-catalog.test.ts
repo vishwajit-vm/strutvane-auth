@@ -17,7 +17,7 @@ import { definePolicy } from '../src/policy/policy.ts'
 import { createPermissionProvider } from '../src/policy/provider.ts'
 import { defineSchema } from '../src/policy/schema.ts'
 import { createAuthProvider } from '../src/provider.ts'
-import { appResourceCatalog } from '../src/resource-catalog.ts'
+import { appResourceCatalog, generatedResourcesOptIn } from '../src/resource-catalog.ts'
 
 const TENANT = '0190f2a0-0000-7000-8000-0000000000a1'
 const ALICE = '7'
@@ -540,11 +540,17 @@ describe('appResourceCatalog', () => {
 const token: unknown = Reflect.get(core, 'ResourceCatalogToken')
 const hasToken = token !== undefined
 
-async function bootWith(catalog: ResourceCatalogLike | undefined) {
+const BOUND = { describe: (type: string) => catalogOf(PROJECT, SETTING)().describe(type) }
+
+/** An app with a catalog bound under the framework's token, and `auth` settings `extra`. */
+async function bootWith(
+  catalog: ResourceCatalogLike | undefined,
+  extra: Record<string, unknown> = {},
+) {
   const app = createApp({
     config: {
       app: { root: process.cwd(), url: 'http://localhost:3000' },
-      auth: { roles: ROLES },
+      auth: { roles: ROLES, ...extra },
     },
     providers: [
       {
@@ -561,33 +567,83 @@ async function bootWith(catalog: ResourceCatalogLike | undefined) {
   return app.make(PermissionProviderToken)
 }
 
+/** What the B-02 grants give a team owner and member on `projects` (tenant data with an owner). */
+async function teamAccess(permissions: Awaited<ReturnType<typeof bootWith>>) {
+  const member = inTeam(['member'])
+  return {
+    ownerWildcard: (await permissions.can(inTeam(['owner']), 'project.view')).allowed,
+    memberWildcard: (await permissions.can(member, 'project.viewAny')).allowed,
+    own: (await permissions.can(member, 'project.update', { type: 'project', record: row(7) }))
+      .allowed,
+    ownList: await permissions.filterFor(member, 'project.update', 'project'),
+    viewList: await permissions.filterFor(member, 'project.view', 'project'),
+    global: (await permissions.can(inTeam(['owner']), 'setting.view')).allowed,
+  }
+}
+
+const CLOSED = {
+  ownerWildcard: false,
+  memberWildcard: false,
+  own: false,
+  ownList: { op: 'false' },
+  viewList: { op: 'false' },
+  global: false,
+}
+
 describe('the auth provider and ResourceCatalogToken', () => {
-  it.skipIf(!hasToken)('uses the catalog bound under the framework token', async () => {
-    const permissions = await bootWith({
-      describe: (type) => catalogOf(PROJECT, SETTING)().describe(type),
-    })
-    expect((await permissions.can(inTeam(['owner']), 'project.view')).allowed).toBe(true)
-    expect((await permissions.can(inTeam(['owner']), 'setting.view')).allowed).toBe(false)
-    expect(
-      (
-        await permissions.can(inTeam(['member']), 'project.update', {
-          type: 'project',
-          record: row(7),
-        })
-      ).allowed,
-    ).toBe(true)
+  it.skipIf(!hasToken)(
+    "with generatedResources: 'role-map', uses the catalog bound under the framework token",
+    async () => {
+      const permissions = await bootWith(BOUND, { generatedResources: 'role-map' })
+      expect(await teamAccess(permissions)).toEqual({
+        ownerWildcard: true,
+        memberWildcard: true,
+        own: true,
+        ownList: { op: 'eq', field: 'ownerId', value: 7 },
+        viewList: { op: 'true' },
+        global: false,
+      })
+    },
+  )
+
+  it('without the opt-in (unset, admin-only or anything else) the catalog is never read', async () => {
+    for (const extra of [
+      {},
+      { generatedResources: 'admin-only' },
+      { generatedResources: 'Role-Map' },
+      { generatedResources: true },
+    ]) {
+      let reads = 0
+      const counting = {
+        describe: (type: string) => {
+          reads++
+          return BOUND.describe(type)
+        },
+      }
+      const permissions = await bootWith(counting, extra)
+      expect(await teamAccess(permissions), JSON.stringify(extra)).toEqual(CLOSED)
+      expect(reads).toBe(0)
+    }
   })
 
-  it('without a bound catalog, resources without a policy stay closed inside a team', async () => {
-    const permissions = await bootWith(undefined)
-    expect((await permissions.can(inTeam(['owner']), 'project.view')).allowed).toBe(false)
-    expect(
-      (
-        await permissions.can(inTeam(['member']), 'project.update', {
-          type: 'project',
-          record: row(7),
-        })
-      ).allowed,
-    ).toBe(false)
+  it('with the opt-in but no bound catalog, resources without a policy stay closed', async () => {
+    const permissions = await bootWith(undefined, { generatedResources: 'role-map' })
+    expect(await teamAccess(permissions)).toEqual(CLOSED)
+  })
+})
+
+describe('generatedResourcesOptIn', () => {
+  it("is true only for exactly 'role-map'", () => {
+    expect(generatedResourcesOptIn({ generatedResources: 'role-map' })).toBe(true)
+    for (const value of [undefined, 'admin-only', 'role_map', ' role-map', 1, null])
+      expect(generatedResourcesOptIn({ generatedResources: value }), String(value)).toBe(false)
+    for (const config of [undefined, null, 'role-map', 42])
+      expect(generatedResourcesOptIn(config)).toBe(false)
+    const throwing = Object.defineProperty({}, 'generatedResources', {
+      get() {
+        throw new Error('unreadable')
+      },
+    })
+    expect(generatedResourcesOptIn(throwing)).toBe(false)
   })
 })

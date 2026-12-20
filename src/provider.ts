@@ -102,7 +102,7 @@ import { authenticateRequest } from './middleware/core.ts'
 import { loadPolicies } from './policy/discover.ts'
 import { createPermissionProvider, type StrutvanePermissionProvider } from './policy/provider.ts'
 import { compileRoleMap, partitionRoles } from './policy/roles.ts'
-import { appResourceCatalog } from './resource-catalog.ts'
+import { appResourceCatalog, generatedResourcesOptIn } from './resource-catalog.ts'
 import { readResourceFields } from './resource-fields.ts'
 import {
   headerResolver,
@@ -486,8 +486,13 @@ export function createAuthProvider(): Provider {
         roles,
         resourceFields: resources.fields,
         // Tenant and owner columns of resources without a policy (framework 0.5.6+, B-02), so
-        // tenant wildcards and `own` grants reach generated resources; absent: as before.
-        catalog: appResourceCatalog(app.container, frameworkCore),
+        // tenant wildcards and `own` grants reach generated resources. Only when the app opted in
+        // with `generatedResources: 'role-map'` (the same `auth` config tree the framework reads):
+        // without the opt-in nothing new opens, not even through `permissions.can()` called from
+        // hand-written routes or screens. Absent or any other value: as before.
+        ...(generatedResourcesOptIn(cfg)
+          ? { catalog: appResourceCatalog(app.container, frameworkCore) }
+          : {}),
       })
       // Field-level read/write rules ride on the framework's resource hooks (integration map §4).
       registerFieldRules(app.make(HooksToken), permissions)

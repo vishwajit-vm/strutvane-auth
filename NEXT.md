@@ -19,7 +19,8 @@ draft on `rfc/framework-056-surface`, open question 1, option (a)).
 - `src/resource-catalog.ts` + `src/provider.ts`: the app provider reads `ResourceCatalogToken` from
   the `@strutvane/framework/core` namespace at runtime, so auth still loads on framework 0.5.0–0.5.5
   (no token → exactly today's behaviour).
-- `AuthConfig.generatedResources?: 'admin-only' | 'role-map'` (typed only; the framework reads it).
+- `AuthConfig.generatedResources?: 'admin-only' | 'role-map'`: the framework reads it; auth wires the
+  catalog only when it is exactly `'role-map'` (`generatedResourcesOptIn`, review M-1).
 - Tests: `test/resource-catalog.test.ts` (attack cases: tenant wildcard vs global table, own with
   missing/null/other-type owner, 64-bit ids, hostile rebound catalog, precedence, no catalog,
   re-registration; real token wiring runs only when the installed framework exports the token),

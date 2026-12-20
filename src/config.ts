@@ -118,11 +118,13 @@ export interface AuthConfig {
   readonly newModelDefaults?: NewModelDefaults
   /**
    * Who may use a generated CRUD resource that has no `app/policies/<model>.policy.ts`. Read by
-   * the framework (0.5.6+), not by auth; declared here so `defineAuthConfig` accepts it:
+   * the framework (0.5.6+), which validates it; auth reads the framework's resource catalog only
+   * when it is exactly `'role-map'` (anything else: never):
    * - `'admin-only'` (the framework's default): admins only;
    * - `'role-map'`: the roles above decide, admins always. With teams on, tenant wildcards and
    *   `{ own: true }` grants reach such a resource through the framework's resource catalog
-   *   (its tenant and owner columns). Run `node strut permissions` first to see what it opens.
+   *   (its tenant and owner columns; the owner column is inferred: `owner_id`, else `user_id`
+   *   referencing `users`). Run `node strut permissions` first to see what it opens.
    */
   readonly generatedResources?: 'admin-only' | 'role-map'
   /**
