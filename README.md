@@ -106,6 +106,15 @@ const permissions = createPermissionProvider([invoicePolicy], { roles })
 
 In an app, write `config/auth.ts` with `defineAuthConfig` (typed, unknown keys are compile errors); the provider compiles its role map at boot. `permissions.filterableFields(actor, type)` returns the fields a client may filter and sort on (the readable fields; an unknown resource gets none). A resource with no auth policy is decided by the role map alone: an actor whose roles may view it gets every non-hidden field the app's generated `.strutvane/resources.json` lists for it (`createPermissionProvider` option `resourceFields`), anyone else none.
 
+**Generated resources without a policy (framework 0.5.6+).** With `generatedResources: 'role-map'` in `config/auth.ts`, the framework asks the role map about every generated CRUD resource that has no policy file. Two of the rules above need the resource's columns: the tenant wildcard bound (`tenantId`) and `{ own: true }` (`ownerId`). The provider reads them lazily from the framework's resource catalog (`ResourceCatalogToken`; `createPermissionProvider` option `catalog`): the table's tenant column becomes `tenantId`, its `owner_id` / `user_id` column `ownerId`. A policy's schema and an explicit `schemas` entry always win. The catalog's answer is checked, never trusted blindly. Each check fails closed:
+
+- a description of another resource, or of `users` or an auth table, is ignored;
+- a tenant column must be a listed text or uuid column, else the resource counts as platform-wide (no tenant wildcard reaches it);
+- an owner column must be a listed text, uuid or integer column, else `own` never matches;
+- integer ids past 2^31-1, values of the wrong type and non-UUID actor ids on a uuid column never match. They are refused, never answered with a server error.
+
+On a framework without the token, nothing changes: such resources have no known columns, so tenant wildcards and `own` grants on them fail closed.
+
 ## Tenancy with row-level security
 
 ```ts
