@@ -135,6 +135,12 @@ export interface TokenRecord {
    * has not run the 0.5.3 migration keeps working with unbound tokens.
    */
   readonly teamId?: string | null
+  /**
+   * The `team_members.seq` of the membership the token was bound through. The token acts in its
+   * team only while that SAME membership row exists: a member removed and added back gets a new
+   * row (a new seq), so a token bound before the removal never comes back to life.
+   */
+  readonly teamMemberSeq?: number | null
 }
 
 /** A team row. */
@@ -155,6 +161,12 @@ export interface MemberRecord {
   readonly teamId: string
   readonly userId: string
   readonly role: string
+  /**
+   * The row's key (`team_members.seq`), set by the store when it reads a membership; a role change
+   * keeps it, a removal and re-add gives a new one. Token team bindings compare it (B-19). A store
+   * that leaves it out makes every team-bound token refuse (fail closed).
+   */
+  readonly seq?: number | undefined
 }
 
 /** A team invitation row; the token is stored as a digest and bound to `email`. */
@@ -241,6 +253,11 @@ export interface AuthStore {
   /** Delete one of `userId`'s tokens; false when it does not belong to them. */
   deleteToken(userId: string, id: string): Promise<boolean>
   deleteUserTokens(userId: string): Promise<number>
+  /**
+   * Delete `userId`'s tokens bound to `teamId` (their membership ended). Resolves to the number
+   * deleted; 0 on a schema without the 0.5.3 token columns (no token can be bound there).
+   */
+  deleteTeamTokens(userId: string, teamId: string): Promise<number>
 
   // Teams
   /**

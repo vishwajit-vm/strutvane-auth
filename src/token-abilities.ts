@@ -45,8 +45,32 @@ export const TOKEN_TEAM_ATTR = 'tokenTeam'
  * tokenTeamOf(actor) // '0193…' for `X-Tenant-Id: 0193…`
  */
 export function tokenTeamOf(actor: Actor | null): string | undefined {
-  if (actor === null || actor.type !== 'user' || !Object.hasOwn(actor.attrs, TOKEN_TEAM_ATTR))
+  // Only token actors count: the native engine sets both keys on them, and strips both from what
+  // an app's `actorAttributes` returns (see {@link withoutTokenAttributes}).
+  if (
+    actor === null ||
+    actor.type !== 'user' ||
+    !Object.hasOwn(actor.attrs, TOKEN_ABILITIES_ATTR) ||
+    !Object.hasOwn(actor.attrs, TOKEN_TEAM_ATTR)
+  )
     return undefined
   const value: unknown = actor.attrs[TOKEN_TEAM_ATTR]
   return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * An app's extra actor attributes without the keys only the engine may set on a token actor
+ * (`tokenAbilities`, `tokenTeam`): an app's `actorAttributes` can never make a session look like a
+ * token, or point a token at a team.
+ *
+ * @example
+ * withoutTokenAttributes({ plan: 'pro', tokenTeam: 'x' }) // { plan: 'pro' }
+ */
+export function withoutTokenAttributes(
+  attrs: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(attrs))
+    if (key !== TOKEN_ABILITIES_ATTR && key !== TOKEN_TEAM_ATTR) out[key] = value
+  return out
 }

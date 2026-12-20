@@ -362,6 +362,7 @@ describe('B-16: auth:token:create', () => {
         .all() as { name: string }[]
       for (const { name } of indexes) db.exec(`DROP INDEX "${name}"`)
       db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_id')
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_member_seq')
     } finally {
       db.close()
     }

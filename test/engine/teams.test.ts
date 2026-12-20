@@ -200,6 +200,50 @@ describe.each(STORES)('teams (%s store)', (store) => {
     expect(h.eventsOf('team.member.changed').at(-1)).toMatchObject({ memberId: vicId, role: null })
   })
 
+  it('B-19: a membership that ends (removed or left) takes its team-bound tokens with it', async () => {
+    const h = harness({
+      store,
+      config: { ...config, features: { ...config.features, apiTokens: true } },
+    })
+    await h.user('ada@acme.test')
+    await h.user('vic@acme.test')
+    const ada = await h.signedIn('ada@acme.test')
+    const vic = await h.signedIn('vic@acme.test')
+    const adaId = (await h.store.findUserByEmail('ada@acme.test'))?.id ?? ''
+    const vicId = (await h.store.findUserByEmail('vic@acme.test'))?.id ?? ''
+    const acme = await h.auth.teams.create(ada.req, { name: 'Acme' })
+    const globex = await h.auth.teams.create(ada.req, { name: 'Globex' })
+    for (const team of [acme, globex])
+      await h.auth.teams.accept(vic.req, { token: await invite(h, ada, team.id, 'vic@acme.test') })
+    const mint = (userId: string, name: string, teamId?: string) =>
+      h.auth.system.createToken({ userId, name, ...(teamId ? { teamId } : {}) })
+    await mint(vicId, 'vic acme', acme.id)
+    await mint(vicId, 'vic globex', globex.id)
+    await mint(vicId, 'vic free')
+    await mint(adaId, 'ada acme', acme.id)
+    const names = async (userId: string) =>
+      (await h.auth.system.listTokens(userId)).map((t) => t.name).sort()
+
+    // Removed by an owner: only vic's Acme token goes.
+    await h.auth.teams.removeMember(ada.req, { teamId: acme.id, userId: vicId })
+    expect(await names(vicId)).toEqual(['vic free', 'vic globex'])
+    expect(await names(adaId)).toEqual(['ada acme'])
+    // Leaving: vic's Globex token goes.
+    await h.auth.teams.removeMember(vic.req, { teamId: globex.id, userId: vicId })
+    expect(await names(vicId)).toEqual(['vic free'])
+    // A refused removal (the last owner) deletes nothing.
+    await rejectsWith(
+      () => h.auth.teams.removeMember(ada.req, { teamId: acme.id, userId: adaId }),
+      'last_admin',
+    )
+    expect(await names(adaId)).toEqual(['ada acme'])
+    // The system path too.
+    await h.auth.system.setMember({ teamId: acme.id, userId: vicId, role: 'member' })
+    await mint(vicId, 'vic acme again', acme.id)
+    await h.auth.system.removeMember({ teamId: acme.id, userId: vicId })
+    expect(await names(vicId)).toEqual(['vic free'])
+  })
+
   it('switching rotates the session and is audited; invitations can be listed and revoked', async () => {
     const h = harness({ store, config })
     await h.user('ada@acme.test')

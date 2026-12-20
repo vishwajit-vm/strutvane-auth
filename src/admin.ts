@@ -34,6 +34,7 @@ import { pathToFileURL } from 'node:url'
 import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
+import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
 import {
   type AppDatabaseSection,
   createAppIdentity,
@@ -590,7 +591,7 @@ export async function openIdentityAdmin(
           team: team === null ? null : Object.freeze(team),
         })
       } catch (error) {
-        if (team !== null && missingTeamColumn(error))
+        if (team !== null && isMissingTokenTeamColumn(error))
           throw new IdentityAdminError('validation_failed', passwordMessage('token_team_migration'))
         throw refusedToken(error, config, { email: user.email, team: input.team ?? '' })
       }
@@ -633,19 +634,6 @@ export async function openIdentityAdmin(
       throw new IdentityAdminError('validation_failed', passwordMessage('not_found', { email }))
     return { native, user }
   }
-}
-
-/**
- * Is this the database saying `personal_access_tokens.team_id` does not exist (an app that has
- * not run auth's 0.5.3 migration yet)? SQLite "has no column named team_id", PostgreSQL 42703,
- * MySQL/MariaDB 1054 "Unknown column".
- */
-function missingTeamColumn(error: unknown): boolean {
-  const text =
-    error instanceof Error
-      ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`
-      : String(error)
-  return /team_id/i.test(text) && /no column|does not exist|unknown column/i.test(text)
 }
 
 /** An engine refusal of a token request as an {@link IdentityAdminError} that says how to fix it. */

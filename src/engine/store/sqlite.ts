@@ -27,6 +27,7 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
@@ -139,11 +140,8 @@ const toToken = (r: Row): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
 })
-
-/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
-const teamIdOf = (value: unknown): string | null =>
-  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: Row): TeamRecord => ({
   id: str(r, 'id'),
@@ -157,6 +155,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -480,10 +479,11 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
       // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
       if (t.teamId)
         run(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at, team_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at, team_id, team_member_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ...values,
           t.teamId,
+          t.teamMemberSeq ?? null,
         )
       else
         run(
@@ -512,6 +512,18 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run('DELETE FROM personal_access_tokens WHERE user_id = ?', userId)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return run(
+          'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+          userId,
+          teamId,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {

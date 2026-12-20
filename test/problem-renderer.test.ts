@@ -10,8 +10,12 @@ import {
 } from '@strutvane/framework/core'
 import { describe, expect, test } from 'vitest'
 import { AuthError } from '../src/engine/errors.ts'
+import { createAuthHandler } from '../src/engine/http/routes.ts'
+import type { AuthStore } from '../src/engine/ports/store.ts'
+import { memoryAuthStore } from '../src/engine/store/memory.ts'
 import { AUTH_ERRORS } from '../src/errors.ts'
 import { createProblemRenderer, hookRequestId, problemInstance } from '../src/http/problem.ts'
+import { createNativeEngine } from '../src/identity/native.ts'
 import { authenticateRequest } from '../src/middleware/core.ts'
 
 const request = (path = '/api/auth/teams', headers: Record<string, string> = {}) =>
@@ -156,5 +160,44 @@ describe('authenticateRequest renderProblem', () => {
     expect(seen).toEqual(['unauthenticated'])
     const plain = await authenticateRequest(request('/api/projects'), { engine, requireAuth: true })
     expect(plain.ok ? 0 : plain.response.status).toBe(401)
+  })
+})
+
+describe('auth never logs an invitation token from the path', () => {
+  test('an unexpected failure on /team-invitations/<token> reports the route pattern only', async () => {
+    const base = memoryAuthStore()
+    const store: AuthStore = {
+      ...base,
+      findInvitationByDigest: async () => {
+        throw new Error('database unavailable')
+      },
+    }
+    const native = createNativeEngine({
+      baseURL: 'http://localhost:3000',
+      store,
+      appKey: `base64:${Buffer.alloc(32, 5).toString('base64')}`, // trufflehog:ignore
+      config: { features: { teams: true } },
+    })
+    const logged: string[] = []
+    const handle = createAuthHandler(native.auth, {
+      onError: (route, error) => logged.push(`${route} ${String(error)}`),
+    })
+    const secret = 'inv_0123456789abcdefghijklmnopqrstuv'
+    for (const method of ['GET', 'POST']) {
+      const response = await handle(
+        new Request(`http://localhost:3000/team-invitations/${secret}`, {
+          method,
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          ...(method === 'POST' ? { body: '{}' } : {}),
+        }),
+        { ip: '203.0.113.9' },
+      )
+      expect(await response.text()).not.toContain(secret)
+    }
+    expect(logged.length).toBeGreaterThan(0)
+    for (const line of logged) {
+      expect(line).toContain('/team-invitations/:token')
+      expect(line).not.toContain(secret)
+    }
   })
 })

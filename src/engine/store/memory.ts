@@ -42,6 +42,13 @@ export function memoryAuthStore(): AuthStore {
   const tokens = new Map<string, TokenRecord>()
   const teams = new Map<string, TeamRecord>()
   const members = new Map<string, MemberRecord>()
+  // `team_members.seq`: a new row gets the next number; a role change keeps it (as in SQL).
+  let memberSeq = 0
+  const withSeq = (m: MemberRecord): MemberRecord => {
+    const existing = members.get(mKey(m.teamId, m.userId))
+    memberSeq++
+    return { ...m, seq: existing?.seq ?? memberSeq }
+  }
   const invitations = new Map<string, InvitationRecord>()
   const otKey = (digest: string, purpose: OneTimePurpose): string => `${purpose}:${digest}`
   const mKey = (teamId: string, userId: string): string => `${teamId}:${userId}`
@@ -176,6 +183,15 @@ export function memoryAuthStore(): AuthStore {
       if (!t || t.userId !== userId) return false
       return tokens.delete(id)
     },
+    async deleteTeamTokens(userId, teamId) {
+      let n = 0
+      for (const [id, t] of tokens)
+        if (t.userId === userId && t.teamId === teamId) {
+          tokens.delete(id)
+          n++
+        }
+      return n
+    },
     async deleteUserTokens(userId) {
       let n = 0
       for (const [id, t] of tokens)
@@ -189,7 +205,7 @@ export function memoryAuthStore(): AuthStore {
     async createTeam(team, owner) {
       if (team.slug !== null && [...teams.values()].some((t) => t.slug === team.slug)) return false
       teams.set(team.id, team)
-      members.set(mKey(owner.teamId, owner.userId), owner)
+      members.set(mKey(owner.teamId, owner.userId), withSeq(owner))
       return true
     },
     async findTeam(id) {
@@ -208,7 +224,7 @@ export function memoryAuthStore(): AuthStore {
       return [...members.values()].filter((m) => m.userId === userId)
     },
     async putMember(member) {
-      members.set(mKey(member.teamId, member.userId), member)
+      members.set(mKey(member.teamId, member.userId), withSeq(member))
     },
     async removeMember(teamId, userId) {
       members.delete(mKey(teamId, userId))

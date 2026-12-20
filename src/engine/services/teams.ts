@@ -421,7 +421,9 @@ export function teamService(deps: AuthDeps): TeamService {
       if (outcome === 'not-found') throw new AuthError('not_found')
       if (outcome === 'last-admin') throw new AuthError('last_admin')
       // The removed user's current team is re-checked per request (current() returns null), so
-      // their sessions lose the team immediately without touching them here.
+      // their sessions lose the team immediately without touching them here. Their tokens bound to
+      // this team are deleted (B-19): being added back later must not revive them.
+      await deps.store.deleteTeamTokens(input.userId, team.id)
       await emit(deps, req, {
         type: 'team.member.changed',
         userId: active.user.id,

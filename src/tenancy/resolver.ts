@@ -106,6 +106,12 @@ export function pathResolver(options: {
 }
 
 /**
+ * The tenant header's name (`X-Tenant-Id`, lowercase as `Headers` reads it): {@link headerResolver}'s
+ * default, and the header a personal access token names its bound team in (identity/native.ts).
+ */
+export const DEFAULT_TENANT_HEADER = 'x-tenant-id'
+
+/**
  * `X-Tenant-Id: <uuid>`, **only from trusted callers** (internal services behind your network).
  *
  * The header is trivially forged by browsers and scripts, so `trust` is required and is checked
@@ -121,7 +127,7 @@ export function headerResolver(options: {
   /** Header name. Default `x-tenant-id`. */
   readonly header?: string
 }): TenantResolver {
-  const header = (options.header ?? 'x-tenant-id').toLowerCase()
+  const header = (options.header ?? DEFAULT_TENANT_HEADER).toLowerCase()
   return {
     name: 'header',
     resolve: (input) => {

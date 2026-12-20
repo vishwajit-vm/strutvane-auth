@@ -44,10 +44,22 @@ export interface TokenView {
   readonly teamId: string | null
 }
 
+/** The team a new token is bound to, and the membership row (`team_members.seq`) it holds. */
+export interface TokenTeamBinding {
+  readonly teamId: string
+  /** `null` when the store reports no row key: such a token never acts in the team. */
+  readonly memberSeq: number | null
+}
+
 /** A request authenticated by a bearer token. */
 export interface TokenAuthentication {
   readonly user: UserRecord
   readonly token: TokenView
+  /**
+   * The membership row the token was bound through (`team_members.seq`), or `null`. The token acts
+   * in its team only while that same row exists (a removed and re-added member has a new one).
+   */
+  readonly teamMemberSeq: number | null
   /** Does the token carry `ability`? (The policy must ALSO allow it.) */
   can(ability: string): boolean
   /**
@@ -155,8 +167,9 @@ export interface TokenInput {
  * route and the operator's `auth:token:create` make tokens, so they keep the same rules (name
  * 1-100 characters, abilities within the app's allowed patterns, expiry within
  * `tokens.maxExpiryDays`). Emits `token.created`. The plain text is returned once and never
- * stored. `teamId` (already checked by the caller: a team the user is in) binds the token to that
- * one team; the settings route never passes one, so tokens made there reach no team.
+ * stored. `team` (already checked by the caller: a membership the user holds now) binds the token
+ * to that one team and that membership row; the settings route never passes one, so tokens made
+ * there reach no team.
  *
  * @example
  * const { plainText } = await mintToken(deps, undefined, user.id, { name: 'CI' })
@@ -166,7 +179,7 @@ export async function mintToken(
   req: AuthRequest | undefined,
   userId: string,
   input: TokenInput,
-  teamId: string | null = null,
+  team: TokenTeamBinding | null = null,
 ): Promise<{ readonly plainText: string; readonly token: TokenView }> {
   const { tokens } = deps.config
   if (
@@ -206,7 +219,7 @@ export async function mintToken(
     createdAt: now,
     lastUsedAt: null,
     expiresAt: now + lifetime,
-    ...(teamId !== null ? { teamId } : {}),
+    ...(team !== null ? { teamId: team.teamId, teamMemberSeq: team.memberSeq } : {}),
   }
   await deps.store.addToken(record)
   await emit(deps, req, { type: 'token.created', userId, tokenId: record.id })
@@ -281,7 +294,13 @@ export function tokenService(deps: AuthDeps): TokenService {
       const can = (ability: string): boolean =>
         abilityGranted(record.abilities, ability) && abilityGranted(tokens.abilities, ability)
       const effective = Object.freeze(intersectAbilities(record.abilities, tokens.abilities))
-      return Object.freeze({ user, token, can, effective })
+      return Object.freeze({
+        user,
+        token,
+        teamMemberSeq: record.teamMemberSeq ?? null,
+        can,
+        effective,
+      })
     },
   }
 }

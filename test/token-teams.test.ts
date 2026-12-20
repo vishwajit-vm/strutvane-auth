@@ -7,12 +7,16 @@
 import type { Actor } from '@strutvane/framework/contracts'
 import { describe, expect, test } from 'vitest'
 import { AuthError } from '../src/engine/errors.ts'
+import { memoryAuthStore } from '../src/engine/store/memory.ts'
+import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import { createNativeEngine } from '../src/identity/native.ts'
 import { authenticateRequest } from '../src/middleware/core.ts'
 import { headerResolver, sessionResolver, tokenTeamResolver } from '../src/tenancy/resolver.ts'
 import { TOKEN_TEAM_ATTR } from '../src/token-abilities.ts'
+import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 
 const BASE = 'http://localhost:3000'
+const APP_KEY = `base64:${Buffer.alloc(32, 7).toString('base64')}` // trufflehog:ignore
 const PASSWORD = 'a long enough password for the token tests' // trufflehog:ignore
 
 /** The provider's resolver order (src/provider.ts). */
@@ -25,8 +29,13 @@ const RESOLVERS = [
 ]
 
 async function setup(features: Record<string, boolean> = { teams: true, apiTokens: true }) {
+  // The store is the test's too, to change memberships behind the engine's back (as a direct
+  // database edit or an app's own code would).
+  const store = memoryAuthStore()
   const native = createNativeEngine({
     baseURL: BASE,
+    store,
+    appKey: APP_KEY,
     config: { features, tokens: { abilities: ['*'] } },
   })
   const { system } = native.auth
@@ -59,7 +68,7 @@ async function setup(features: Record<string, boolean> = { teams: true, apiToken
         }
       : { status: outcome.response.status, actor: null, tenant: undefined }
   }
-  return { native, system, ada, bob, acme, globex, call }
+  return { native, store, system, ada, bob, acme, globex, call }
 }
 
 const errorOf = async (run: () => Promise<unknown>): Promise<AuthError> => {
@@ -136,8 +145,79 @@ describe('a token bound to one team', () => {
     })
     expect((await call(plainText)).status).toBe(200)
     await system.removeMember({ teamId: acme?.id ?? '', userId: bob.id })
-    expect((await call(plainText)).status).toBe(403)
-    expect((await call(plainText, acme?.id)).status).toBe(403)
+    // The membership ended, so its bound token is gone: it authenticates nobody, in any team.
+    for (const header of [undefined, acme?.id]) {
+      const after = await call(plainText, header)
+      expect(after.actor, String(header)).toBeNull()
+      expect(after.tenant, String(header)).toBeUndefined()
+    }
+    expect(await system.listTokens(bob.id)).toEqual([])
+  })
+
+  test('attack: removed and added back (even as owner), an old bound token never returns', async () => {
+    const { system, bob, acme, call } = await setup()
+    const teamId = acme?.id ?? ''
+    await system.setMember({ teamId, userId: bob.id, role: 'member' })
+    const { plainText } = await system.createToken({ userId: bob.id, name: 'acme', teamId })
+    // Through the engine: removing deletes the token; re-adding cannot revive it.
+    await system.removeMember({ teamId, userId: bob.id })
+    await system.setMember({ teamId, userId: bob.id, role: 'owner' })
+    expect((await call(plainText)).actor).toBeNull()
+    // A token bound through the new membership acts with the new role; a role change keeps it.
+    const fresh = await system.createToken({ userId: bob.id, name: 'acme 2', teamId })
+    expect((await call(fresh.plainText)).actor?.roles).toEqual(['owner'])
+    await system.setMember({ teamId, userId: bob.id, role: 'member' })
+    expect((await call(fresh.plainText)).actor?.roles).toEqual(['member'])
+    expect((await system.listTokens(bob.id)).map((t) => t.name)).toEqual(['acme 2'])
+  })
+
+  test('attack: a membership removed behind the engine and added back leaves old bound tokens refused', async () => {
+    const { store, system, bob, acme, call } = await setup()
+    const teamId = acme?.id ?? ''
+    await system.setMember({ teamId, userId: bob.id, role: 'member' })
+    const { plainText } = await system.createToken({ userId: bob.id, name: 'acme', teamId })
+    expect((await call(plainText)).status).toBe(200)
+    // Not through the engine (a direct database edit, an app's own code): the token survives...
+    await store.removeMember(teamId, bob.id)
+    await store.putMember({ teamId, userId: bob.id, role: 'owner' })
+    // ...but it was bound through the old membership row: refused (403), no role.
+    const back = await call(plainText)
+    expect(back.status).toBe(403)
+    expect((await call(plainText, teamId)).status).toBe(403)
+    // A token bound through the new membership works.
+    const fresh = await system.createToken({ userId: bob.id, name: 'new', teamId })
+    expect((await call(fresh.plainText)).actor).toMatchObject({
+      tenantId: teamId,
+      roles: ['owner'],
+    })
+  })
+
+  test('a team-bound token in an app whose teams are now off holds no role (never platform roles)', async () => {
+    const { store, system, ada, acme } = await setup()
+    const { plainText } = await system.createToken({
+      userId: ada.id,
+      name: 'acme',
+      teamId: acme?.id,
+    })
+    const off = createNativeEngine({
+      baseURL: BASE,
+      store,
+      appKey: APP_KEY,
+      config: { features: { apiTokens: true }, tokens: { abilities: ['*'] } },
+    })
+    const bound = await off.authenticate(
+      new Request(`${BASE}/api/projects`, { headers: { authorization: `Bearer ${plainText}` } }),
+    )
+    expect(bound.actor?.roles).toEqual([])
+    expect(bound.actor?.tenantId).toBeUndefined()
+    // An unbound token of the same admin keeps the platform roles it always had.
+    const free = await off.auth.system.createToken({ userId: ada.id, name: 'free' })
+    const plain = await off.authenticate(
+      new Request(`${BASE}/api/projects`, {
+        headers: { authorization: `Bearer ${free.plainText}` },
+      }),
+    )
+    expect(plain.actor?.roles).toEqual(['admin'])
   })
 
   test('creation is refused for a team the user is not in, an unknown team, or with teams off', async () => {
@@ -176,5 +256,36 @@ describe('the engine actor of a token that asks for a team it may not act in', (
     expect(result.actor?.tenantId).toBeUndefined()
     expect(result.actor?.roles).toEqual([])
     expect(result.actor?.attrs[TOKEN_TEAM_ATTR]).toBe(globex?.id)
+  })
+})
+
+describe('a schema without the 0.5.3 token columns (auth:migration not run yet)', () => {
+  test('removing a member deletes nothing and does not fail; unbound tokens still work', async () => {
+    const db = sqliteWithAuthSchema()
+    try {
+      for (const { name } of db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'personal_access_tokens' AND sql LIKE '%team_id%'",
+        )
+        .all() as { name: string }[])
+        db.exec(`DROP INDEX "${name}"`)
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_member_seq')
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_id')
+      const store = sqliteAuthStore(db)
+      expect(await store.deleteTeamTokens('1', '0190f2a0-0000-7000-8000-00000000000a')).toBe(0)
+      await store.addToken({
+        id: 't',
+        userId: '1',
+        name: 'old',
+        digest: 'd',
+        abilities: ['*'],
+        createdAt: 1,
+        lastUsedAt: null,
+        expiresAt: null,
+      })
+      expect((await store.findTokenByDigest('d'))?.teamId).toBeNull()
+    } finally {
+      db.close()
+    }
   })
 })

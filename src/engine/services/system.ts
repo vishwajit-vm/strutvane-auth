@@ -19,7 +19,13 @@ import { assertPasswordAllowed } from '../password/rules.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
 import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
-import { mintToken, type TokenInput, type TokenView, tokenView } from './tokens.ts'
+import {
+  mintToken,
+  type TokenInput,
+  type TokenTeamBinding,
+  type TokenView,
+  tokenView,
+} from './tokens.ts'
 
 /** The outcome of a membership change: `last-admin` when it would leave a team without an owner. */
 export type MembershipOutcome = 'ok' | 'last-admin' | 'not-found'
@@ -353,6 +359,9 @@ export function systemService(deps: AuthDeps): SystemService {
 
     async removeMember(input) {
       const outcome = await deps.store.changeMemberRole(input.teamId, input.userId, null)
+      // The membership ended: its team-bound tokens go with it (B-19), so adding the user back
+      // later never revives them (they are also tied to this membership row, see native.ts).
+      if (outcome === 'ok') await deps.store.deleteTeamTokens(input.userId, input.teamId)
       if (outcome === 'ok')
         await emit(deps, undefined, {
           type: 'team.member.changed',
@@ -415,7 +424,7 @@ export function systemService(deps: AuthDeps): SystemService {
       const user =
         typeof input.userId === 'string' ? await deps.store.findUserById(input.userId) : undefined
       if (!user) throw new AuthError('not_found')
-      let teamId: string | null = null
+      let team: TokenTeamBinding | null = null
       if (input.teamId !== undefined) {
         const id = typeof input.teamId === 'string' ? input.teamId.trim().toLowerCase() : ''
         const member =
@@ -426,9 +435,9 @@ export function systemService(deps: AuthDeps): SystemService {
           throw new AuthError('validation_failed', {
             issues: [{ field: 'team', code: 'not_member' }],
           })
-        teamId = id
+        team = { teamId: id, memberSeq: member.seq ?? null }
       }
-      return mintToken(deps, undefined, user.id, input, teamId)
+      return mintToken(deps, undefined, user.id, input, team)
     },
 
     async listTokens(userId) {

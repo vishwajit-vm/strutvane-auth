@@ -14,10 +14,14 @@ export default migration({
   up(schema) {
     schema.table('personal_access_tokens', (t) => {
       t.string('team_id', 36).nullable().index()
+      // The team_members.seq of the membership the token was bound through: a member removed and
+      // added back has a new row, so a token bound before the removal stays refused.
+      t.bigInteger('team_member_seq').nullable()
     })
   },
   down(schema) {
     schema.table('personal_access_tokens', (t) => {
+      t.dropColumn('team_member_seq')
       t.dropColumn('team_id')
     })
   },

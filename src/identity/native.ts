@@ -46,7 +46,12 @@ import { isUserId } from '../engine/tokens/formats.ts'
 import { BEARER_SCHEME } from '../http/bearer.ts'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { requestMeta } from '../http/request-meta.ts'
-import { TOKEN_ABILITIES_ATTR, TOKEN_TEAM_ATTR } from '../token-abilities.ts'
+import { DEFAULT_TENANT_HEADER } from '../tenancy/resolver.ts'
+import {
+  TOKEN_ABILITIES_ATTR,
+  TOKEN_TEAM_ATTR,
+  withoutTokenAttributes,
+} from '../token-abilities.ts'
 import {
   type ActorAttributes,
   type Authentication,
@@ -154,7 +159,8 @@ const ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OWNER_ROLE = TEAM_OWNER_ROLE
 /** The header a token request names its team with (the tenancy header resolver's default). */
-const TENANT_HEADER = 'x-tenant-id'
+// The same header (and default) tenancy's headerResolver reads; one source in tenancy/resolver.ts.
+const TENANT_HEADER = DEFAULT_TENANT_HEADER
 
 /** Engine error → contract code. Anything not listed is unexpected (`internal_error`). */
 const CODE_MAP: Partial<Record<AuthErrorCode, IdentityErrorCode>> = {
@@ -362,7 +368,10 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     const extra = options.actorAttributes
       ? await options.actorAttributes({ userId: state.user.id, tenantId })
       : {}
-    const attrs = Object.freeze({ ...extra, emailVerified: state.user.emailVerified })
+    const attrs = Object.freeze({
+      ...withoutTokenAttributes(extra),
+      emailVerified: state.user.emailVerified,
+    })
     // Inside a team the actor holds only its membership role, and only when it is a tenant role of
     // this app (a stale or hand-written row with a platform role name grants nothing).
     const roles = state.team
@@ -411,19 +420,22 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
   }
 
   /**
-   * The team a token request may act in: only the team the token is bound to, only while its
-   * user is a member RIGHT NOW (re-read on every request, so a removed member's token loses the
-   * team at once), only with teams on. `undefined` for anything else: an unbound token (every
-   * token made before 0.5.3), a header naming another team, or a membership that is gone.
+   * The team a token request may act in: only the team the token is bound to, only through the
+   * SAME membership row it was bound through (re-read on every request: a removed member's token
+   * loses the team at once, and adding the member back, even with another role, never revives
+   * it), only with teams on. `undefined` for anything else: an unbound token (every token made
+   * before 0.5.3), a header naming another team, or a membership that is gone or newer.
    */
   const tokenTeam = async (
     requested: string | undefined,
     bound: string | null,
+    memberSeq: number | null,
     userId: string,
   ): Promise<{ readonly id: string; readonly role: string } | undefined> => {
     if (!config.features.teams || requested === undefined || requested !== bound) return undefined
     const member = await store.findMember(requested, userId)
-    if (!member || !(await store.findTeam(requested))) return undefined
+    if (!member || memberSeq === null || member.seq !== memberSeq) return undefined
+    if (!(await store.findTeam(requested))) return undefined
     return { id: requested, role: member.role }
   }
 
@@ -446,14 +458,15 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     if (!token) return null
     const bound = config.features.teams ? token.token.teamId : null
     const requested = config.features.teams ? requestedTeam(request, bound) : undefined
-    const team = await tokenTeam(requested, bound, token.user.id)
+    const team = await tokenTeam(requested, bound, token.teamMemberSeq, token.user.id)
     // Inside a team only a tenant role of this app counts (a stale row grants nothing); a team
-    // asked for but refused gets no role at all (fail closed).
+    // asked for but refused gets no role at all (fail closed). A team-bound token in an app whose
+    // teams are now off gets no role either: it was made for a team, never for platform access.
     const roles = team
       ? config.tenantRoles.includes(team.role)
         ? [team.role]
         : []
-      : requested !== undefined
+      : requested !== undefined || token.token.teamId !== null
         ? []
         : await globalRolesFor({
             id: token.user.id,
@@ -468,10 +481,11 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
       type: 'user' as const,
       // Set last, so an app's actorAttributes can never replace the token's ceiling or team.
       attrs: Object.freeze({
-        ...extra,
+        ...withoutTokenAttributes(extra),
         emailVerified: token.user.emailVerifiedAt !== null,
         [TOKEN_ABILITIES_ATTR]: Object.freeze([...token.effective]),
-        ...(requested !== undefined ? { [TOKEN_TEAM_ATTR]: requested } : {}),
+        // Always set by the engine (null: no team asked for), never by the app.
+        [TOKEN_TEAM_ATTR]: requested ?? null,
       }),
       roles: Object.freeze([...roles]),
     }

@@ -50,6 +50,7 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
@@ -172,11 +173,8 @@ const toToken = (r: Row): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
 })
-
-/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
-const teamIdOf = (value: unknown): string | null =>
-  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: Row): TeamRecord => ({
   id: str(r, 'id'),
@@ -190,6 +188,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -525,9 +524,10 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
       if (t.teamId)
         await run(
           sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}, ${id('team_id')})
+               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}, ${id('team_id')},
+               ${id('team_member_seq')})
               VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-               ${t.lastUsedAt}, ${t.expiresAt}, ${t.teamId})`,
+               ${t.lastUsedAt}, ${t.expiresAt}, ${t.teamId}, ${t.teamMemberSeq ?? null})`,
         )
       else
         await run(
@@ -564,6 +564,16 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run(sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)}`)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return await run(
+          sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {

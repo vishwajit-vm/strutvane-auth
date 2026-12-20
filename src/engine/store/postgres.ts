@@ -45,6 +45,7 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
@@ -307,11 +308,8 @@ const toToken = (r: PostgresRow): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
 })
-
-/** `team_id` of a token row: absent (column not migrated yet), NULL or empty all mean no team. */
-const teamIdOf = (value: unknown): string | null =>
-  typeof value === 'string' && value !== '' ? value : null
 
 const toTeam = (r: PostgresRow): TeamRecord => ({
   id: str(r, 'id'),
@@ -325,6 +323,7 @@ const toMember = (r: PostgresRow): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: PostgresRow): InvitationRecord => ({
@@ -656,9 +655,9 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
       if (t.teamId)
         await db.query(
           `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
-             last_used_at, expires_at, team_id)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)`,
-          [...values, t.teamId],
+             last_used_at, expires_at, team_id, team_member_seq)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)`,
+          [...values, t.teamId, t.teamMemberSeq ?? null],
         )
       else
         await db.query(
@@ -693,6 +692,18 @@ export function postgresAuthStore(db: PostgresClient): AuthStore {
     },
     async deleteUserTokens(userId) {
       return count('DELETE FROM personal_access_tokens WHERE user_id = $1 RETURNING 1', [userId])
+    },
+    async deleteTeamTokens(userId, teamId) {
+      // Not inside a transaction, so a missing column fails this statement only.
+      try {
+        return await count(
+          'DELETE FROM personal_access_tokens WHERE user_id = $1 AND team_id = $2 RETURNING 1',
+          [userId, teamId],
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {
