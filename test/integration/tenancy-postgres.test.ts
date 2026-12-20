@@ -18,6 +18,7 @@ import {
 } from '../../src/postgres/index.ts'
 import { compileToSql } from '../../src/sql/index.ts'
 import {
+  closePool,
   count,
   createDatabase,
   PER_TENANT,
@@ -40,7 +41,7 @@ beforeAll(async () => {
   fx = await tenancyFixture(db)
 })
 afterAll(async () => {
-  for (const p of pools) await p.end().catch(() => undefined)
+  for (const p of pools) await closePool(p)
   await db.admin.query(
     `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
     [db.name],
