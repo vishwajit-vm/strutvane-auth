@@ -631,7 +631,9 @@ export function createAuthProvider(): Provider {
             renderError: (error, request) =>
               render(error, { request, ...engineRequests.get(request) }),
             // The invitation page's button posts a form: it needs the framework's CSRF token,
-            // which the framework hands the browser in the XSRF-TOKEN cookie.
+            // which the framework hands the browser in the XSRF-TOKEN cookie. The framework's CSRF
+            // check verifies `_token` before this hook runs (a post without it gets 419;
+            // test/csrf-origins.test.ts); the engine's same-origin check is the second guard.
             formToken: (request) => xsrfToken(request),
             onError: (route, error) =>
               logger.error('auth route failure', {
