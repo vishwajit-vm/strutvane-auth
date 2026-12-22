@@ -26,10 +26,10 @@ Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two 
   - `test/integration/mysql-identity.test.ts` (MySQL 8.4 + MariaDB 11.4): one forced-deadlock test
     per transaction (`forcedDeadlock` helper on top of #39's `heavyTransaction`,
     `waitForLockWait`, `openSingle`, `counting`), each with the other writer ending in ROLLBACK and
-    in COMMIT, asserting 2 attempts and the state the retry decided from. Single-row transactions
-    (`take`, counter) get their cycle from an S lock the other writer upgrades to X behind the
-    store's queued X request (the classic InnoDB lock-upgrade deadlock); the multi-statement ones
-    from a row the store holds plus one the other writer holds.
+    in COMMIT, asserting 2 attempts and the state the retry decided from. One-row transactions
+    (`take`, counter) lock the unique index entry first, then the row: the other writer holds the
+    row by `seq`, then asks for the index entry. Multi-statement ones: the store holds one row and
+    waits for one the other writer holds, which then asks for the store's row.
 
 ## Results (this session, 2026-12-23)
 
@@ -39,14 +39,19 @@ Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two 
   `app-database.test.ts`); CPU was at 100% with ~48 node processes from other agents' gates. The
   new `test/engine/mysql-retry.test.ts` passed in it. Not yet green: re-run on a quiet machine.
 - The first commit is therefore labelled `wip:`; the PR's CI is the first clean run.
+- Gate run 2 (02:52 IST): 1,376 passed, 14 failed, again only "Test timed out" in untouched files
+  (CPU 89–100%). Stopped there (one gate at a time, stop on the first failure).
+- **PR #41 CI on 9f637d4 (GitHub runners):** `integration` passed, 8 files, 182 tests (168 before +
+  the 14 new: 7 auth#40 tests × MySQL 8.4 and MariaDB 11.4); `repeat (tests 3x)` passed;
+  `verify` passed on ubuntu node 24/26, windows node 24/26, macos node 24; `security` and
+  `package-check` passed; macos node 26 was still pending at 02:57 IST.
 
 ## Not verified locally
 
 - Docker Desktop on this laptop answered 500 / timed out during the whole session, so the new
-  integration tests have NOT been run locally: the PR's CI `integration` job is their first run.
-  If one of them fails there, the most likely cause is the deadlock shape (which row is locked
-  first, or the S→X upgrade for `take` / counter), not the retry wiring, which the unit suite
-  proves.
+  integration tests ran only in CI (green on both engines, above).
+- The local gate was never green 3× (only load timeouts in untouched files): the coordinator
+  re-runs it on a quiet machine before merging.
 
 ## Next
 
