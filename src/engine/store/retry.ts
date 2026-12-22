@@ -1,6 +1,10 @@
 /**
  * Retrying a guard transaction the database aborted as a conflict.
  *
+ * The MySQL/MariaDB store runs every one of its transactions through {@link transactionWithRetry},
+ * not only the guards (auth#40): single-use secrets, role and recovery-code replacement, team
+ * creation, role renames and counters. The same rules below apply to each of them.
+ *
  * Why: the stores' guards (last owner, last way to sign in) lock the rows they decide from. Under
  * READ COMMITTED (PostgreSQL's default) a waiting transaction then simply sees the newer rows.
  * Under REPEATABLE READ or SERIALIZABLE, PostgreSQL instead aborts it with SQLSTATE `40001`
