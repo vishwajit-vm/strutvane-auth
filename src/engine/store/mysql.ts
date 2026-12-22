@@ -24,12 +24,19 @@
  * - "another way to sign in remains" (auth#35): a transaction that locks the user's `users` row
  *   and their passkey rows (locking reads, which always see the latest commit), so two removals
  *   of one user's passkeys are serialised;
- * - both guards run in {@link transactionWithRetry} (auth#38): when InnoDB picks the guard as a
- *   deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the whole transaction is rolled back), the whole
- *   transaction runs again (at most four attempts), so the request answers instead of failing
- *   with a 500. A lock wait timeout (1205) is not retried (see `retry.ts`). Call the guards
- *   outside an app transaction: inside one they run once and never retry;
  * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
+ *
+ * **Every transaction here runs in {@link transactionWithRetry}** (the guards since auth#38, the
+ * rest since auth#40): when InnoDB picks it as a deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the
+ * whole transaction is rolled back), the whole transaction runs again (at most four attempts), so
+ * the request answers instead of failing with a 500. That is safe because each one, checked one
+ * by one:
+ * - writes nothing outside the database and calls nothing before it commits (no event, no log, no
+ *   mail): the only effect of an attempt is its own rows, and a deadlock rolls all of them back;
+ * - decides only from rows it reads (and locks) inside the attempt, or from its arguments: a retry
+ *   starts from what the other writer committed, never from a value the failed attempt read.
+ * A lock wait timeout (1205) is not retried (see `retry.ts`). Inside an app transaction they run
+ * once and never retry: call them outside one.
  *
  * **Exact comparisons.** A MySQL or MariaDB text column usually has a case- and accent-insensitive
  * collation (`utf8mb4_0900_ai_ci`), where `'ACME' = 'acme'` and `'é' = 'e'`. Secrets, emails,
@@ -337,9 +344,13 @@ export function mysqlAuthStore(
     (await db.run(fragment)).rowsAffected
   const id = sql.id
 
-  /** Lock the row matching `where` in `table`, delete it and hand it back (single use). */
+  /**
+   * Lock the row matching `where` in `table`, delete it and hand it back (single use). A deadlock
+   * victim is retried as a whole (auth#40): the retry locks and reads the row again, so a row
+   * another caller took in the meantime is not found, and a secret is still handed out at most once.
+   */
   const take = (table: string, where: SqlFragment): Promise<Row | undefined> =>
-    db.transaction(async () => {
+    transactionWithRetry(db, async () => {
       const row = await first(sql`SELECT * FROM ${id(table)} WHERE ${where} FOR UPDATE`)
       if (row === undefined) return undefined
       return (await run(sql`DELETE FROM ${id(table)} WHERE ${where}`)) === 1 ? row : undefined
@@ -456,7 +467,9 @@ export function mysqlAuthStore(
     async setUserRoles(userId, roles) {
       const key = userKey(userId)
       if (key === undefined) throw new TypeError('mysql store: not a users table id')
-      await db.transaction(async () => {
+      // Delete, then insert the given set: a deadlock victim is retried as a whole (auth#40), and
+      // every attempt starts with the delete, so the result is exactly `roles`, never a mix.
+      await transactionWithRetry(db, async () => {
         await run(sql`DELETE FROM ${id('user_roles')} WHERE ${id('user_id')} = ${key}`)
         for (const role of new Set(roles))
           await run(
@@ -533,7 +546,9 @@ export function mysqlAuthStore(
     },
 
     async replaceRecoveryCodes(userId, digests) {
-      await db.transaction(async () => {
+      // Delete, then insert the new set: retried as a whole on a deadlock (auth#40), and every
+      // attempt starts with the delete, so exactly the new codes are left, never old ones as well.
+      await transactionWithRetry(db, async () => {
         await run(
           sql`DELETE FROM ${id('two_factor_recovery_codes')} WHERE ${exact('user_id', userId)}`,
         )
@@ -690,9 +705,11 @@ export function mysqlAuthStore(
     },
 
     async createTeam(team, owner) {
-      // A taken id or slug makes the whole transaction roll back: nothing is created.
+      // A taken id or slug makes the whole transaction roll back: nothing is created. A deadlock
+      // victim is retried as a whole (auth#40); a retry that then finds the id or slug taken (by
+      // the writer that won) answers `false`, like any taken id.
       try {
-        await db.transaction(async () => {
+        await transactionWithRetry(db, async () => {
           await run(
             sql`INSERT INTO ${id('teams')} (${id('id')}, ${id('name')}, ${id('slug')}, ${id('personal')}, ${id('created_at')})
                 VALUES (${team.id}, ${team.name}, ${team.slug}, ${team.personal ? 1 : 0}, ${team.createdAt})`,
@@ -746,7 +763,10 @@ export function mysqlAuthStore(
       )
     },
     async renameTeamRole(from, to) {
-      return db.transaction(
+      // Retried as a whole on a deadlock (auth#40): the retry renames the rows that have `from`
+      // after the other writer's commit, and counts only those.
+      return transactionWithRetry(
+        db,
         async () =>
           (await run(
             sql`UPDATE ${id('team_members')} SET ${id('role')} = ${to} WHERE ${exact('role', from)}`,
@@ -821,8 +841,10 @@ export function mysqlCounterStore(
       const k = counterKey(key)
       const now = clock.now()
       // MySQL applies the assignments left to right: `value` reads the OLD `expires_at`, and so
-      // does `expires_at` itself, so both see whether the window had ended.
-      return db.transaction(async () => {
+      // does `expires_at` itself, so both see whether the window had ended. A deadlock victim is
+      // retried as a whole (auth#40): the failed attempt's +1 was rolled back, so each call still
+      // counts exactly once.
+      return transactionWithRetry(db, async () => {
         await db.run(
           sql`INSERT INTO ${table} (${id('key')}, ${id('value')}, ${id('expires_at')}) VALUES (${k}, 1, ${now + ttlMs})
               ON DUPLICATE KEY UPDATE

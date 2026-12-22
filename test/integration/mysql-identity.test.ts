@@ -10,6 +10,9 @@
  * - auth#38: a guard InnoDB picks as a deadlock victim is retried as a whole transaction, on a
  *   one-connection pool (a connection not released would hang the retry), and decides from the
  *   rows the other transaction left; inside an app transaction it is not retried;
+ * - auth#40: every other store transaction (single-use takes, role and recovery-code replacement,
+ *   team creation, role renames, counter increments) picked as a deadlock victim the same way is
+ *   retried, with the other writer rolling back and committing, and decides from what it left;
  * - `createAppIdentity` from the skeleton's flat config/database.ts, with the password only in the
  *   environment the app booted with (not in `process.env`, N-02): a persistent store, a sign-in,
  *   and a second instance that sees the account; never an in-memory fallback.
@@ -18,7 +21,7 @@
  * removed afterwards (also on failure). No Docker files are written (ADR-0006).
  */
 import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import {
   Connection,
@@ -478,6 +481,262 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     ])
     // The one pooled connection came back: the same guard now runs (and owns its transaction).
     expect(await mysqlAuthStore(single).changeMemberRole(team, 'u1', 'member')).toBe('ok')
+  })
+
+  /**
+   * auth#40: the store's other transactions, each picked as a deadlock victim the same way, with
+   * `other` ending in ROLLBACK and in COMMIT. `hold` (after the heavy writes) takes what the store
+   * will wait for, `start` calls the store, `close` asks for a lock the store already holds, and
+   * `commit` changes rows before a COMMIT. Returns the store's outcome and its transaction count.
+   *
+   * A one-row transaction (a take, a counter) still holds two locks one after the other: it finds
+   * the row through a unique secondary index (locked first), then locks the row itself (the
+   * clustered `seq` record). So `other` holds the row by `seq`, the store locks the index entry and
+   * waits for the row, and `other` closes the cycle by asking for the index entry.
+   */
+  const forcedDeadlock = async <T>(
+    tag: string,
+    end: 'ROLLBACK' | 'COMMIT',
+    steps: {
+      readonly hold: (other: mysql.Connection) => Promise<unknown>
+      readonly start: (conn: MysqlConnectionLike) => Promise<T>
+      readonly close: (other: mysql.Connection) => Promise<unknown>
+      readonly commit?: (other: mysql.Connection) => Promise<unknown>
+    },
+  ): Promise<{ readonly outcome: { value?: T; error?: unknown }; readonly attempts: number }> => {
+    const { conn, attempts } = counting(await openSingle())
+    const other = await rawConnection()
+    let pending: ReturnType<typeof settle<T>>
+    try {
+      await heavyTransaction(other, `${tag}-${end.toLowerCase()}`)
+      await steps.hold(other)
+      pending = settle(steps.start(conn))
+      await waitForLockWait(pending)
+      // Closes the cycle: InnoDB rolls the (lighter) store transaction back; this one goes on.
+      await steps.close(other)
+      if (end === 'COMMIT') await steps.commit?.(other)
+      await other.query(end)
+    } finally {
+      await other.end()
+    }
+    const outcome = await pending
+    return { outcome, attempts: attempts() }
+  }
+  const ENDS = ['ROLLBACK', 'COMMIT'] as const
+  /** A row's clustered key (`seq`), read without a lock. */
+  const seqOf = async (table: string, column: string, value: string): Promise<number> => {
+    const row = await db.run(
+      sql`SELECT ${sql.id('seq')} FROM ${sql.id(table)} WHERE ${sql.id(column)} = ${value}`,
+    )
+    const seq = Number(row.rows[0]?.['seq'])
+    if (!Number.isInteger(seq)) throw new Error(`no ${table} row with ${column} = ${value}`)
+    return seq
+  }
+
+  test('auth#40: a single-use take picked as a deadlock victim is retried; the secret goes out at most once', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const digest = `dl-take-${end.toLowerCase()}`
+      await mysqlAuthStore(db).putOneTime({
+        digest,
+        purpose: 'password-reset',
+        userId: 'u1',
+        payload: {},
+        createdAt: 1,
+        expiresAt: START + 60_000,
+      })
+      const where = 'purpose = ? AND digest = ?'
+      const seq = await seqOf('auth_one_time_tokens', 'digest', digest)
+      const { outcome, attempts } = await forcedDeadlock('take', end, {
+        hold: (o) =>
+          o.query('SELECT seq FROM auth_one_time_tokens WHERE seq = ? FOR UPDATE', [seq]),
+        start: (c) => mysqlAuthStore(c).consumeOneTime(digest, 'password-reset'),
+        // Takes the same secret through the unique index: its delete only commits with COMMIT.
+        close: (o) =>
+          o.query(`DELETE FROM auth_one_time_tokens WHERE ${where}`, ['password-reset', digest]),
+      })
+      expect(outcome.error).toBeUndefined()
+      // Rolled back: the retry takes the secret. Committed: the other writer took it, so the
+      // retry finds no row; never both.
+      expect(outcome.value?.digest).toBe(end === 'COMMIT' ? undefined : digest)
+      expect(attempts).toBe(2)
+      expect(await mysqlAuthStore(db).findOneTime(digest, 'password-reset')).toBeUndefined()
+    }
+  })
+
+  test('auth#40: an invitation take picked as a deadlock victim is retried', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const invitation = `dl-inv-${end.toLowerCase()}`
+      await mysqlAuthStore(db).addInvitation({
+        id: invitation,
+        teamId: 'tm',
+        email: 'new@acme.test',
+        role: 'member',
+        digest: `${invitation}-code`,
+        invitedBy: 'u1',
+        createdAt: 1,
+        expiresAt: START + 60_000,
+      })
+      const seq = await seqOf('team_invitations', 'id', invitation)
+      const { outcome, attempts } = await forcedDeadlock('inv', end, {
+        hold: (o) => o.query('SELECT seq FROM team_invitations WHERE seq = ? FOR UPDATE', [seq]),
+        start: (c) => mysqlAuthStore(c).consumeInvitation(invitation),
+        close: (o) => o.query('DELETE FROM team_invitations WHERE id = ?', [invitation]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(outcome.value?.id).toBe(end === 'COMMIT' ? undefined : invitation)
+      expect(attempts).toBe(2)
+      expect(await mysqlAuthStore(db).listInvitations('tm')).toEqual([])
+    }
+  })
+
+  test('auth#40: setUserRoles picked as a deadlock victim is retried and leaves exactly the new set', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const userId = await userWithPasskeys(mysqlAuthStore(db), `roles-${end}@acme.test`, 0, true)
+      await mysqlAuthStore(db).setUserRoles(userId, ['alpha'])
+      const { outcome, attempts } = await forcedDeadlock('roles', end, {
+        // An uncommitted 'beta': the store's delete locks 'alpha', then waits for 'beta'.
+        hold: (o) =>
+          o.query("INSERT INTO user_roles (user_id, role) VALUES (?, 'beta')", [Number(userId)]),
+        start: (c) => mysqlAuthStore(c).setUserRoles(userId, ['beta', 'gamma']),
+        close: (o) =>
+          o.query("SELECT role FROM user_roles WHERE user_id = ? AND role = 'alpha' FOR UPDATE", [
+            Number(userId),
+          ]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(2)
+      // Committed: the retry deletes the other writer's 'beta' too, then inserts it again (no
+      // duplicate key); rolled back: the same set. Never 'alpha', never a mix.
+      expect(await mysqlAuthStore(db).listUserRoles(userId)).toEqual(['beta', 'gamma'])
+    }
+  })
+
+  test('auth#40: replaceRecoveryCodes picked as a deadlock victim is retried and leaves exactly the new codes', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const userId = `rc-${end.toLowerCase()}`
+      await mysqlAuthStore(db).replaceRecoveryCodes(userId, ['code-a'])
+      const { outcome, attempts } = await forcedDeadlock('codes', end, {
+        // An uncommitted 'code-b': the store's delete locks 'code-a' (it sorts first), then waits.
+        hold: (o) =>
+          o.query("INSERT INTO two_factor_recovery_codes (user_id, digest) VALUES (?, 'code-b')", [
+            userId,
+          ]),
+        start: (c) => mysqlAuthStore(c).replaceRecoveryCodes(userId, ['code-b', 'code-c']),
+        close: (o) =>
+          o.query(
+            "SELECT digest FROM two_factor_recovery_codes WHERE user_id = ? AND digest = 'code-a' FOR UPDATE",
+            [userId],
+          ),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(2)
+      expect(await mysqlAuthStore(db).countRecoveryCodes(userId)).toBe(2)
+      expect(await mysqlAuthStore(db).consumeRecoveryCode(userId, 'code-a')).toBe(false)
+      expect(await mysqlAuthStore(db).consumeRecoveryCode(userId, 'code-b')).toBe(true)
+      expect(await mysqlAuthStore(db).consumeRecoveryCode(userId, 'code-c')).toBe(true)
+    }
+  })
+
+  test('auth#40: createTeam picked as a deadlock victim is retried, or answers false when the other writer won', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const team = `dl-team-${end.toLowerCase()}`
+      const { outcome, attempts } = await forcedDeadlock('team', end, {
+        // An uncommitted membership: the store inserts the team, then waits on this key.
+        hold: (o) =>
+          o.query("INSERT INTO team_members (team_id, user_id, role) VALUES (?, 'u1', 'member')", [
+            team,
+          ]),
+        start: (c) =>
+          mysqlAuthStore(c).createTeam(
+            { id: team, name: 'T', slug: null, personal: false, createdAt: 1 },
+            { teamId: team, userId: 'u1', role: 'owner' },
+          ),
+        close: (o) => o.query('SELECT id FROM teams WHERE id = ? LOCK IN SHARE MODE', [team]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(2)
+      // Rolled back: the retry creates the team and its owner. Committed: the membership is taken,
+      // so the retry rolls back as a whole and answers false (no team without its owner row).
+      expect(outcome.value).toBe(end === 'ROLLBACK')
+      expect((await mysqlAuthStore(db).findTeam(team)) !== undefined).toBe(end === 'ROLLBACK')
+      const members = await mysqlAuthStore(db).listMembers(team)
+      expect(members.map((m) => [m.userId, m.role])).toEqual([
+        ['u1', end === 'ROLLBACK' ? 'owner' : 'member'],
+      ])
+    }
+  })
+
+  test('auth#40: renameTeamRole picked as a deadlock victim is retried and counts the rows it renamed', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const team = `dl-rename-${end.toLowerCase()}`
+      const invitation = `${team}-inv`
+      await mysqlAuthStore(db).createTeam(
+        { id: team, name: 'T', slug: null, personal: false, createdAt: 1 },
+        { teamId: team, userId: 'u1', role: 'owner' },
+      )
+      await mysqlAuthStore(db).putMember({ teamId: team, userId: 'u2', role: 'editor' })
+      await mysqlAuthStore(db).addInvitation({
+        id: invitation,
+        teamId: team,
+        email: 'new@acme.test',
+        role: 'editor',
+        digest: `${invitation}-code`,
+        invitedBy: 'u1',
+        createdAt: 1,
+        expiresAt: START + 60_000,
+      })
+      const { outcome, attempts } = await forcedDeadlock('rename', end, {
+        // The store renames the members first (locking them), then waits on this invitation.
+        hold: (o) =>
+          o.query('SELECT id FROM team_invitations WHERE id = ? FOR UPDATE', [invitation]),
+        start: (c) => mysqlAuthStore(c).renameTeamRole('editor', 'writer'),
+        close: (o) =>
+          o.query("SELECT role FROM team_members WHERE team_id = ? AND user_id = 'u2' FOR UPDATE", [
+            team,
+          ]),
+        commit: (o) =>
+          o.query("UPDATE team_invitations SET role = 'viewer' WHERE id = ?", [invitation]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(2)
+      // Committed: the invitation became 'viewer' meanwhile, so only the member is renamed.
+      expect(outcome.value).toBe(end === 'COMMIT' ? 1 : 2)
+      expect((await mysqlAuthStore(db).findMember(team, 'u2'))?.role).toBe('writer')
+      expect((await mysqlAuthStore(db).listInvitations(team)).map((i) => i.role)).toEqual([
+        end === 'COMMIT' ? 'viewer' : 'writer',
+      ])
+    }
+  })
+
+  test('auth#40: a counter increment picked as a deadlock victim is retried and counts once', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const clock = manualClock(START)
+      const key = `login:ip:${end}`
+      const stored = createHash('sha256').update(key).digest('hex')
+      await mysqlCounterStore(db, clock).set(key, 3, 60_000)
+      const seq = await seqOf('auth_counters', 'key', stored)
+      const { outcome, attempts } = await forcedDeadlock('counter', end, {
+        hold: (o) => o.query('SELECT seq FROM auth_counters WHERE seq = ? FOR UPDATE', [seq]),
+        // The upsert locks the key's index entry (a duplicate), then waits for the row.
+        start: (c) => mysqlCounterStore(c, clock).increment(key, 60_000),
+        close: (o) =>
+          o.query('SELECT value FROM auth_counters WHERE `key` = ? FOR UPDATE', [stored]),
+        commit: (o) => o.query('UPDATE auth_counters SET value = value + 10 WHERE seq = ?', [seq]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(2)
+      // The rolled-back attempt's +1 is gone; the retry adds exactly one to what is committed.
+      const expected = end === 'COMMIT' ? 14 : 4
+      expect(outcome.value).toBe(expected)
+      expect(await mysqlCounterStore(db, clock).get(key)).toBe(expected)
+    }
   })
 
   test("auth#36: a session row with a newer method reads as 'unknown' with one warning", async () => {
