@@ -37,6 +37,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import {
+  type IdentityAdmin,
   IdentityAdminError,
   IdentitySetupError,
   loadAuthProject,
@@ -55,6 +56,7 @@ import {
 } from './command-support.ts'
 import type { PromptTerminal } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
+import { bootAppPorts, type CommandPorts } from './identity/app-ports.ts'
 import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
@@ -369,13 +371,15 @@ export function createUserCreateCommand(
  */
 export function createUserPasswordCommand(
   terminal: () => PromptTerminal = processTerminal,
+  options: UserPasswordCommandOptions = {},
 ): AuthCommand {
+  const appPortsFor = options.appPorts ?? bootAppPorts
   return {
     name: 'auth:user:password',
     description:
       'Set the password of an existing account (asked in the terminal, or from an environment variable)',
     details:
-      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
+      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. The app is booted for its mailer and event bus: the owner is mailed that the password changed, and the listeners of the app see the events (when the app has no mailer, the command says so). Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
     args: {
       email: { description: 'Email address of the account (or --email)' },
     },
@@ -404,7 +408,20 @@ export function createUserPasswordCommand(
       })
       if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
-        const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+        const root = ctx.requireProject().root
+        const app = await appPortsFor(root)
+        const ports = app.ports
+        let idp: IdentityAdmin
+        try {
+          idp = await openIdentityAdmin({
+            root,
+            ...(ports?.mails ? { mailer: ports.mailer } : {}),
+            ...(ports ? { events: ports.events } : {}),
+          })
+        } catch (error) {
+          await app.close()
+          throw error
+        }
         try {
           // Look the account up before asking: never make someone type a password for nothing.
           const found = await idp.engine.findUserAsSystem({ email })
@@ -423,6 +440,8 @@ export function createUserPasswordCommand(
               tokens: result.tokensRevoked,
             }),
           )
+          if (app.reason !== undefined)
+            ctx.out.info(passwordMessage('recover_not_notified', { reason: printable(app.reason) }))
           return {
             data: {
               id: result.userId,
@@ -432,11 +451,19 @@ export function createUserPasswordCommand(
             },
           }
         } finally {
+          // The engine's mail first (it may use the app's mailer), then the app.
           await idp.close()
+          await app.close()
         }
       })
     },
   }
+}
+
+/** Options for {@link createUserPasswordCommand}. */
+export interface UserPasswordCommandOptions {
+  /** The app's mailer and event sink. Default: boot the app ({@link bootAppPorts}). */
+  readonly appPorts?: (root: string) => Promise<CommandPorts>
 }
 
 /** What the team commands add to `node strut help <name>`. */

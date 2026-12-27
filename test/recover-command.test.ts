@@ -18,8 +18,11 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { openIdentityAdmin } from '../src/admin.ts'
 import type { AuthPrompter } from '../src/command-support.ts'
 import commands, { type AuthCommandContext } from '../src/commands.ts'
+import type { AuthEvent } from '../src/engine/ports/events.ts'
+import type { AuthMail } from '../src/engine/ports/mailer.ts'
 import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import type { PromptTerminal } from '../src/hidden-prompt.ts'
+import type { CommandPorts } from '../src/identity/app-ports.ts'
 import { printable } from '../src/printable.ts'
 import type { RecoveryAuditRecord } from '../src/recover-audit.ts'
 import { createRecoverCommand } from '../src/recover-command.ts'
@@ -265,6 +268,33 @@ interface RunSetup {
   readonly stdin?: string
   readonly auditFails?: boolean
   readonly realAudit?: boolean
+  /** Pretend the process runs as root. */
+  readonly root?: boolean
+  /** The app's ports (default: none, "no mailer is bound"). */
+  readonly appPorts?: (root: string) => Promise<CommandPorts>
+}
+
+/** A booted app's ports, recording every mail, event and boot. */
+function fakeApp(mails = true) {
+  const sent: AuthMail[] = []
+  const events: AuthEvent[] = []
+  const boots: string[] = []
+  let closed = 0
+  const appPorts = async (root: string): Promise<CommandPorts> => {
+    boots.push(root)
+    return {
+      ports: {
+        mailer: { send: async (mail) => void sent.push(mail) },
+        events: { emit: (event) => void events.push(event) },
+        mails,
+      },
+      ...(mails ? {} : { reason: 'no mailer is bound (AuthMailerToken)' }),
+      close: async () => {
+        closed++
+      },
+    }
+  }
+  return { sent, events, boots, appPorts, closed: () => closed }
 }
 
 /** Run `auth:recover` with a fake terminal, an optional prompter and a recording audit writer. */
@@ -275,6 +305,13 @@ async function recover(root: string, flags: AuthCommandContext['flags'], setup: 
   const command = createRecoverCommand({
     terminal: () => tty.terminal(),
     readStdin: async () => setup.stdin ?? '',
+    isRoot: () => setup.root === true,
+    appPorts:
+      setup.appPorts ??
+      (async () => ({
+        reason: 'no mailer is bound (AuthMailerToken)',
+        close: async () => undefined,
+      })),
     ...(setup.realAudit
       ? {}
       : {
@@ -306,6 +343,28 @@ describe('auth:recover', () => {
     const flags = Object.keys(found?.flags ?? {})
     expect(flags).not.toContain('password')
     expect(flags).toEqual(expect.arrayContaining(['password-env', 'password-stdin', 'yes']))
+  })
+
+  test('as root it refuses before opening anything, unless --allow-root (then it warns)', async () => {
+    const root = await app()
+    const ids = await seedCredentials(root, ADMIN)
+    const refused = await recover(
+      root,
+      { email: ADMIN, 'sign-out': true, yes: true },
+      { root: true },
+    )
+    expect(refused.exitCode).toBe(3)
+    expect(refused.text).toContain('running as root')
+    expect(refused.text).not.toContain('APP_ENV')
+    expect((await credentials(root, ids)).session).toBe(true)
+    const allowed = await recover(
+      root,
+      { email: ADMIN, 'sign-out': true, yes: true, 'allow-root': true },
+      { root: true },
+    )
+    expect(allowed.exitCode).toBeUndefined()
+    expect(allowed.text).toContain('--allow-root')
+    expect((await credentials(root, ids)).session).toBe(false)
   })
 
   test('--list shows the platform admins (global role admin) and nobody else', async () => {
@@ -594,10 +653,56 @@ describe('auth:recover', () => {
     ])
   })
 
-  test('says plainly that the owner was not mailed', async () => {
+  test('says plainly that the owner was not mailed, and why', async () => {
     const root = await app()
     const run = await recover(root, { email: ADMIN, 'sign-out': true, yes: true })
-    expect(run.text).toContain('was not mailed')
+    expect(run.text).toContain('was not mailed (no mailer is bound (AuthMailerToken))')
+  })
+
+  test("with the app's mailer and event bus: the owner is mailed, the events are published", async () => {
+    const root = await app()
+    await seedCredentials(root, ADMIN)
+    const booted = fakeApp()
+    const run = await recover(
+      root,
+      { email: ADMIN, 'reset-2fa': true, yes: true },
+      { appPorts: booted.appPorts },
+    )
+    expect(run.exitCode, run.text).toBeUndefined()
+    expect(run.text).not.toContain('was not mailed')
+    expect(booted.sent.map((m) => [m.kind, m.to])).toEqual([['credentials-removed', ADMIN]])
+    expect(booted.events.map((e) => e.type)).toEqual(
+      expect.arrayContaining([
+        'session.revoked',
+        'token.revoked',
+        'passkey.removed',
+        'two-factor.disabled',
+      ]),
+    )
+    // Mail is sent before the app is shut down, and the app is shut down once.
+    expect(booted.closed()).toBe(1)
+  })
+
+  test('an app without a mailer: events still published, the owner told nothing', async () => {
+    const root = await app()
+    await seedCredentials(root, ADMIN)
+    const booted = fakeApp(false)
+    const run = await recover(
+      root,
+      { email: ADMIN, 'sign-out': true, yes: true },
+      { appPorts: booted.appPorts },
+    )
+    expect(run.exitCode, run.text).toBeUndefined()
+    expect(booted.sent).toEqual([])
+    expect(booted.events.map((e) => e.type)).toContain('session.revoked')
+    expect(run.text).toContain('was not mailed (no mailer is bound (AuthMailerToken))')
+  })
+
+  test('--list does not boot the app', async () => {
+    const root = await app()
+    const booted = fakeApp()
+    await recover(root, { list: true }, { appPorts: booted.appPorts })
+    expect(booted.boots).toEqual([])
   })
 
   test('the real audit record lands in storage/logs/auth_audit.log, with no email or secret', async () => {

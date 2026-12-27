@@ -46,6 +46,7 @@ import {
   usage,
 } from './command-support.ts'
 import type { PromptTerminal } from './hidden-prompt.ts'
+import { bootAppPorts, type CommandPorts } from './identity/app-ports.ts'
 import { type PasswordSource, passwordSource } from './password-source.ts'
 import { printable } from './printable.ts'
 import {
@@ -61,7 +62,16 @@ export interface RecoverCommandOptions {
   /** The terminal for hidden password prompts. Default: the process's stdin/stderr. */
   readonly terminal?: () => PromptTerminal
   /** Reads piped input for `--password-stdin`. Default: the process's stdin. */
-  readonly readStdin?: (max: number) => Promise<string>
+  readonly readStdin?: (max: number, signal: AbortSignal) => Promise<string>
+  /** How long `--password-stdin` waits (default 30 s; shorter in tests). */
+  readonly stdinTimeoutMs?: number
+  /** Whether the process runs as root. Default: `process.getuid() === 0` (never on Windows). */
+  readonly isRoot?: () => boolean
+  /**
+   * The app's mailer and event sink for a run that may change something. Default: boot the app
+   * ({@link bootAppPorts}), so the owner is mailed and the app's listeners see the events.
+   */
+  readonly appPorts?: (root: string) => Promise<CommandPorts>
   /** The audit writer for a project. Default: the framework log (recover-audit.ts). */
   readonly audit?: (project: {
     readonly root: string
@@ -77,6 +87,8 @@ interface RecoveryPlan {
   readonly resetPassword: boolean
   readonly reset2fa: boolean
   readonly signOut: boolean
+  /** Why the owner is not mailed about the change (no app mailer): said after the change. */
+  readonly unmailed?: string
 }
 
 type Outcome = { readonly exitCode?: number; readonly data?: unknown } | undefined
@@ -138,6 +150,8 @@ function plus(changes: RecoveryChanges, removed: RecoveryRemoved): RecoveryChang
 export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthCommand {
   const terminal = options.terminal ?? processTerminal
   const auditFor = options.audit ?? appRecoveryAudit
+  const isRoot = options.isRoot ?? (() => process.getuid?.() === 0)
+  const appPortsFor = options.appPorts ?? bootAppPorts
 
   /** Ask before changing anything: a prompt in a terminal, `--yes` otherwise. */
   async function confirmed(
@@ -334,7 +348,7 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
         recoveryCodes: changes.recoveryCodes,
       }),
     )
-    notifyNote(ctx, recovery)
+    notifyNote(ctx, recovery, plan)
     const audit = await audited(ctx, write, actions, account.id, changes)
     return {
       ...(audit.written ? {} : { exitCode: 1 }),
@@ -349,8 +363,13 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
   }
 
   /** Say plainly when the owner is not mailed (never imply a mail went out). */
-  function notifyNote(ctx: AuthCommandContext, recovery: RecoveryAdmin): void {
-    if (!recovery.notifies) ctx.out.info(passwordMessage('recover_not_notified'))
+  function notifyNote(ctx: AuthCommandContext, recovery: RecoveryAdmin, plan: RecoveryPlan): void {
+    if (!recovery.notifies)
+      ctx.out.info(
+        passwordMessage('recover_not_notified', {
+          reason: printable(plan.unmailed ?? 'no mailer is bound (AuthMailerToken)'),
+        }),
+      )
   }
 
   async function listAccounts(
@@ -381,7 +400,7 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
     description:
       'Get back into the app from the server: list admins, reset a password, create an admin, reset 2FA, sign a user out',
     details:
-      "Account recovery for whoever holds the server's terminal (like php artisan tinker, but guided and audited). Without flags, in a terminal, it lists the platform admins and asks what to do. With flags: --list [--team <slug>] lists admins (or a team's owners); --email <email> with --reset-password (asked hidden), --password-env <VAR> or --password-stdin sets a new password; --reset-2fa removes two-factor, recovery codes and passkeys so the account enrolls again; --sign-out ends every session and API token; --create-admin --email <email> creates an admin (global role admin, email confirmed). Passwords are never flags. The database and APP_ENV are shown before anything changes; outside a terminal a change needs --yes. Every change writes an audit record to storage/logs/auth_audit.log and the app's log. Exit codes: 1 done but the audit record failed, 2 usage, 3 refused, 4 the email already has an account, 5 database unreachable, 130 cancelled.",
+      "Account recovery for whoever holds the server's terminal (like php artisan tinker, but guided and audited). Without flags, in a terminal, it lists the platform admins and asks what to do. With flags: --list [--team <slug>] lists admins (or a team's owners); --email <email> with --reset-password (asked hidden), --password-env <VAR> or --password-stdin sets a new password; --reset-2fa removes two-factor, recovery codes and passkeys so the account enrolls again; --sign-out ends every session and API token; --create-admin --email <email> creates an admin (global role admin, email confirmed). Passwords are never flags. The database and APP_ENV are shown before anything changes; outside a terminal a change needs --yes. Every change writes an audit record to storage/logs/auth_audit.log and the app's log. As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 1 done but the audit record failed, 2 usage, 3 refused, 4 the email already has an account, 5 database unreachable, 130 cancelled.",
     flags: {
       list: { type: 'boolean', description: 'List the platform admins (global role admin)' },
       team: { type: 'string', description: "With --list: list this team's owners (slug or id)" },
@@ -412,6 +431,10 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
       },
       name: { type: 'string', description: 'With --create-admin: display name' },
       yes: { type: 'boolean', description: 'Skip the confirmation (needed without a terminal)' },
+      'allow-root': {
+        type: 'boolean',
+        description: 'Run even as root (only when the app itself runs as root)',
+      },
     },
     examples: [
       'node strut auth:recover',
@@ -422,6 +445,15 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
     ],
     async run(ctx) {
       const f = ctx.flags
+      // As root, the audit log and SQLite journal files it creates would belong to root, and the
+      // app (another user) could no longer write them: refuse unless the operator says so.
+      if (isRoot()) {
+        if (f['allow-root'] !== true) {
+          ctx.out.warn(passwordMessage('recover_root_refused'))
+          return { exitCode: 3 }
+        }
+        ctx.out.warn(passwordMessage('recover_root_allowed'))
+      }
       const list = f['list'] === true
       const team = str(f['team'])
       const flagEmail = str(f['email'])
@@ -459,6 +491,9 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
           terminal,
           forgetEnv: true,
           ...(options.readStdin ? { readStdin: options.readStdin } : {}),
+          ...(options.stdinTimeoutMs !== undefined
+            ? { stdinTimeoutMs: options.stdinTimeoutMs }
+            : {}),
         })
         if (decided.kind === 'refused') return refuse(ctx, decided, 2)
         source = decided
@@ -466,7 +501,20 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
 
       return guarded(ctx, async () => {
         const root = ctx.requireProject().root
-        const idp = await openIdentityAdmin({ root })
+        // Listing changes nothing: only a run that may change something boots the app.
+        const app = list || team !== undefined ? undefined : await appPortsFor(root)
+        const ports = app?.ports
+        let idp: IdentityAdmin
+        try {
+          idp = await openIdentityAdmin({
+            root,
+            ...(ports?.mails ? { mailer: ports.mailer } : {}),
+            ...(ports ? { events: ports.events } : {}),
+          })
+        } catch (error) {
+          await app?.close()
+          throw error
+        }
         try {
           const recovery = await idp.recovery()
           ctx.out.info(
@@ -510,9 +558,12 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
           }
           if (plan.createAdmin && source)
             return await createAdmin(ctx, idp, recovery, plan, source, prompter, yes, write)
-          return await changeAccount(ctx, idp, recovery, plan, source, prompter, yes, write)
+          const told = app?.reason === undefined ? plan : { ...plan, unmailed: app.reason }
+          return await changeAccount(ctx, idp, recovery, told, source, prompter, yes, write)
         } finally {
+          // The engine's mail first (it may use the app's mailer), then the app.
           await idp.close()
+          await app?.close()
         }
       })
     },

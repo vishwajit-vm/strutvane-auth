@@ -8,7 +8,9 @@
  *   `forgetEnv` the variable is deleted from this process once read, so nothing started later
  *   (a child process, a crash report) inherits it.
  * - `--password-stdin` reads one line from piped input (`< secret.txt`, a secret manager's CLI).
- *   It refuses a terminal: a terminal in its normal mode would echo what is typed.
+ *   It refuses a terminal: a terminal in its normal mode would echo what is typed. It waits at
+ *   most {@link STDIN_TIMEOUT_MS}: a pipe whose writer never writes or closes (a secret manager
+ *   waiting for a login) must not leave a recovery command hanging with the database open.
  * - Otherwise, in a terminal, a hidden prompt asked twice ({@link askNewPassword}).
  * - With no terminal and no source, the caller gets `source_missing` and changes nothing: never a
  *   visible prompt, never a guess.
@@ -23,6 +25,9 @@ import { canPromptHidden, type PromptTerminal, readHidden } from './hidden-promp
 
 /** The longest piped input read for `--password-stdin` (far above any password rule's maximum). */
 export const MAX_STDIN_BYTES = 4096
+
+/** How long `--password-stdin` waits for the first line before refusing (`stdin_timeout`). */
+export const STDIN_TIMEOUT_MS = 30_000
 
 /** A refusal: a catalog key and the values it needs. */
 export interface PasswordRefusal {
@@ -46,8 +51,13 @@ export interface PasswordSourceOptions {
   readonly interactive?: boolean
   /** The terminal, looked up only when a prompt is needed. */
   readonly terminal: () => PromptTerminal
-  /** Reads piped input up to `max` bytes (default: the process's stdin; a fake one in tests). */
-  readonly readStdin?: (max: number) => Promise<string>
+  /**
+   * Reads piped input up to `max` bytes (default: the process's stdin; a fake one in tests),
+   * and stops when `signal` aborts (the timeout).
+   */
+  readonly readStdin?: (max: number, signal: AbortSignal) => Promise<string>
+  /** How long to wait for piped input (default {@link STDIN_TIMEOUT_MS}). */
+  readonly stdinTimeoutMs?: number
   /** Delete the `--password-env` variable from `process.env` once read. */
   readonly forgetEnv?: boolean
 }
@@ -74,10 +84,21 @@ export async function passwordSource(options: PasswordSourceOptions): Promise<Pa
   }
   if (options.stdin === true) {
     if (options.terminal().input.isTTY === true) return { kind: 'refused', refused: 'stdin_tty' }
+    const timeoutMs = options.stdinTimeoutMs ?? STDIN_TIMEOUT_MS
+    const signal = AbortSignal.timeout(timeoutMs)
     let text: string
     try {
-      text = await (options.readStdin ?? readProcessStdin)(MAX_STDIN_BYTES)
+      text = await untilAborted(
+        (options.readStdin ?? readProcessStdin)(MAX_STDIN_BYTES, signal),
+        signal,
+      )
     } catch {
+      if (signal.aborted)
+        return {
+          kind: 'refused',
+          refused: 'stdin_timeout',
+          values: { seconds: Math.ceil(timeoutMs / 1000) },
+        }
       return { kind: 'refused', refused: 'stdin_unreadable' }
     }
     // A full buffer with no line end: the password was cut. Setting a cut password would lock
@@ -97,6 +118,25 @@ export async function passwordSource(options: PasswordSourceOptions): Promise<Pa
   if (options.interactive === false || !canPromptHidden(io.input))
     return { kind: 'refused', refused: 'source_missing' }
   return { kind: 'prompt', io }
+}
+
+/** `work`, or a rejection once `signal` aborts, whichever comes first (a reader may ignore it). */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 /**
@@ -136,19 +176,29 @@ export interface PipedInput {
 
 /**
  * Read piped input until the first line ends, the input ends, or `max` bytes arrived (more is
- * cut: only the first line is used). The stream is paused afterwards so the process can exit.
+ * cut: only the first line is used), or `signal` aborts (rejects with its reason). The stream is
+ * paused afterwards so the process can exit.
  *
  * @example
- * const text = await readPipedInput(process.stdin, MAX_STDIN_BYTES)
+ * const text = await readPipedInput(process.stdin, MAX_STDIN_BYTES, AbortSignal.timeout(30_000))
  */
-export function readPipedInput(input: PipedInput, max: number): Promise<string> {
+export function readPipedInput(
+  input: PipedInput,
+  max: number,
+  signal?: AbortSignal,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
+    const onAbort = () => {
+      detach()
+      reject(signal?.reason)
+    }
     const detach = () => {
       input.off('data', onData)
       input.off('end', onEnd)
       input.off('error', onError)
+      signal?.removeEventListener('abort', onAbort)
       input.pause()
     }
     const onEnd = () => {
@@ -165,6 +215,8 @@ export function readPipedInput(input: PipedInput, max: number): Promise<string> 
       detach()
       reject(error)
     }
+    if (signal?.aborted) return reject(signal.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
     input.on('data', onData)
     input.on('end', onEnd)
     input.on('error', onError)
@@ -173,4 +225,5 @@ export function readPipedInput(input: PipedInput, max: number): Promise<string> 
 }
 
 /** The process's own stdin, read only when `--password-stdin` asks for it. */
-const readProcessStdin = (max: number): Promise<string> => readPipedInput(process.stdin, max)
+const readProcessStdin = (max: number, signal: AbortSignal): Promise<string> =>
+  readPipedInput(process.stdin, max, signal)

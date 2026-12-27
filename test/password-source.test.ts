@@ -92,6 +92,52 @@ describe('passwordSource', () => {
   })
 })
 
+describe('--password-stdin timeout', () => {
+  test('a pipe that never writes is refused after the timeout (stdin_timeout), the stream released', async () => {
+    const input = new PassThrough()
+    const decided = await passwordSource({
+      stdin: true,
+      terminal: terminal(false),
+      readStdin: (max, signal) => readPipedInput(input, max, signal),
+      stdinTimeoutMs: 50,
+    })
+    expect(decided).toEqual({ kind: 'refused', refused: 'stdin_timeout', values: { seconds: 1 } })
+    expect(input.listenerCount('data')).toBe(0)
+    expect(input.isPaused()).toBe(true)
+  })
+
+  test('a reader that ignores the signal is still cut off', async () => {
+    const decided = await passwordSource({
+      stdin: true,
+      terminal: terminal(false),
+      readStdin: () => new Promise<string>(() => undefined),
+      stdinTimeoutMs: 20,
+    })
+    expect(decided).toMatchObject({ refused: 'stdin_timeout' })
+  })
+
+  test('input in time is read as usual', async () => {
+    const input = new PassThrough()
+    const decided = passwordSource({
+      stdin: true,
+      terminal: terminal(false),
+      readStdin: (max, signal) => readPipedInput(input, max, signal),
+      stdinTimeoutMs: 5_000,
+    })
+    input.write(`${SECRET}
+`)
+    expect(await decided).toEqual({ kind: 'given', password: SECRET })
+  })
+
+  test('readPipedInput rejects at once on an already-aborted signal', async () => {
+    const input = new PassThrough()
+    await expect(
+      readPipedInput(input, MAX_STDIN_BYTES, AbortSignal.abort(new Error('late'))),
+    ).rejects.toThrow('late')
+    expect(input.listenerCount('data')).toBe(0)
+  })
+})
+
 describe('readPipedInput', () => {
   test('stops at the first line ending', async () => {
     const input = new PassThrough()

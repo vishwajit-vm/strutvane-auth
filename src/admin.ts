@@ -35,6 +35,8 @@ import { IdentityAdminError } from './admin-error.ts'
 import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
+import type { AuthEventSink } from './engine/ports/events.ts'
+import type { AuthMailer } from './engine/ports/mailer.ts'
 import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
 import { appDatabaseSettings } from './identity/app-database.ts'
 import {
@@ -220,6 +222,14 @@ export interface IdentityAdminOptions {
   readonly root?: string
   /** Allow an in-memory engine (tests only: nothing outlives the process). */
   readonly allowMemory?: boolean
+  /**
+   * The app's mailer (`identityPorts` / `bootAppPorts` in `identity/app-ports.ts`). With it, a
+   * password set or a recovery here mails the owner as the app would; `close()` waits for the
+   * mail. Without it (a seeder), nobody is mailed.
+   */
+  readonly mailer?: AuthMailer
+  /** The app's event sink: the engine's events (revocations included) reach its listeners. */
+  readonly events?: AuthEventSink
 }
 
 /** What {@link openIdentityAdmin} returns. */
@@ -396,6 +406,8 @@ export async function openIdentityAdmin(
       error: () => undefined,
     },
     deliverPasswordReset: async () => undefined,
+    ...(options.mailer ? { mailer: options.mailer } : {}),
+    ...(options.events ? { events: options.events } : {}),
   })
   if (identity.driver === 'memory' && options.allowMemory !== true) {
     await identity.close()
@@ -636,11 +648,15 @@ export async function openIdentityAdmin(
         teams: resolveFeatures(project.auth, {
           tenancy: tenancyOn(await tenancySettings(undefined, project.root)),
         }).teams,
-        // openIdentityAdmin builds the engine without the app's mailer, so nobody is mailed.
-        notifies: false,
+        // The owner is mailed only when the caller handed over the app's mailer.
+        notifies: options.mailer !== undefined,
       })
     },
-    close: () => identity.close(),
+    async close() {
+      // Mail goes out in the background: let it finish before the process may exit.
+      await identity.native?.auth.idle()
+      await identity.close()
+    },
   }
 
   /** The native engine and the account a token command is about (refused before any write). */

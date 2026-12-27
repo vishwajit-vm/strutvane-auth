@@ -99,8 +99,11 @@ export type PasswordCommandMessage =
   | 'recover_audit_failed'
   | 'recover_partial'
   | 'recover_not_notified'
+  | 'recover_root_refused'
+  | 'recover_root_allowed'
   | 'stdin_truncated'
   | 'stdin_unreadable'
+  | 'stdin_timeout'
 
 /** Every message of the password commands, keyed by a stable, lowercase snake_case code. */
 export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, string>> =
@@ -228,7 +231,13 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     recover_partial:
       '{email}: stopped part way ({reason}). Done before it stopped: {done}. Check the account and run the command again for the rest.',
     recover_not_notified:
-      'The account owner was not mailed (commands run without the app mailer). Tell them yourself if they should know.',
+      'The account owner was not mailed ({reason}). Tell them yourself if they should know.',
+    recover_root_refused:
+      'auth:recover is running as root. Files it writes (storage/logs/auth_audit.log, SQLite journal files) would belong to root, and the app could no longer write them. Run it as the user the app runs as (for example sudo -u <app-user> node strut auth:recover), or pass --allow-root if the app itself runs as root. Nothing was changed.',
+    recover_root_allowed:
+      'Running as root (--allow-root): files written now belong to root. Check the owner of storage/logs afterwards.',
+    stdin_timeout:
+      'No password arrived on the pipe within {seconds} seconds. Check the command that writes it (is it waiting for a login?). Nothing was changed.',
     stdin_truncated:
       'The piped password is longer than the input limit and was not read. Nothing was changed.',
     stdin_unreadable:
