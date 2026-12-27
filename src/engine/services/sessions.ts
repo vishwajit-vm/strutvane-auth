@@ -7,10 +7,14 @@
  * attacker. Signing out the others needs a recent password confirmation (Laravel's
  * `logoutOtherDevices($password)`), and rotates the current id.
  *
+ * Behind `features.browserSessions` (RFC-0030; on by default): off, the page's three routes and
+ * these methods are gone. The sessions themselves are not a feature: signing in, out, and out
+ * everywhere on a password change or reset work the same either way.
+ *
  * @module
  */
 
-import { type AuthDeps, emit } from '../core/deps.ts'
+import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
 import {
   assertNotImpersonating,
   requireActive,
@@ -37,7 +41,10 @@ export interface SessionView {
   readonly userAgent: string | null
 }
 
-/** Session management operations (always on with sign-in). */
+/**
+ * Session management operations, while `features.browserSessions` is on (the default). Off, every
+ * method throws the disabled-feature `not_found`, like any other switched-off feature.
+ */
 export interface SessionService {
   /**
    * The signed-in user's active sessions, newest first.
@@ -63,6 +70,7 @@ export const IMPERSONATION_LABEL = 'Signed in by an administrator'
 export function sessionService(deps: AuthDeps): SessionService {
   return {
     async list(req) {
+      requireFeature(deps, 'browserSessions')
       const active = await requireActive(deps, req)
       const now = deps.clock.now()
       return (await deps.store.listUserSessions(active.user.id))
@@ -84,6 +92,7 @@ export function sessionService(deps: AuthDeps): SessionService {
     },
 
     async revoke(req, input) {
+      requireFeature(deps, 'browserSessions')
       const active = await requireActive(deps, req)
       assertNotImpersonating(active)
       const target = (await deps.store.listUserSessions(active.user.id)).find(
@@ -95,6 +104,7 @@ export function sessionService(deps: AuthDeps): SessionService {
     },
 
     async revokeOthers(req) {
+      requireFeature(deps, 'browserSessions')
       const active = await requireActive(deps, req)
       assertNotImpersonating(active)
       requireRecentConfirmation(deps, active)

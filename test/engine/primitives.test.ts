@@ -402,10 +402,32 @@ describe('config', () => {
       }),
     ).toThrow(TypeError)
   })
-  it('fails at boot on nonsense', () => {
+  it('passkeys without a block use the app address exactly (RFC-0030), still checked', () => {
+    const derived = defineAuthConfig({ appUrl: 'https://x.test/app', features: { passkeys: true } })
+    expect(derived.passkeys).toEqual({
+      rpId: 'x.test',
+      rpName: 'x.test',
+      origins: ['https://x.test'],
+    })
+    // A written block wins over the derived one.
+    const written = defineAuthConfig({
+      appUrl: 'https://app.x.test',
+      features: { passkeys: true },
+      passkeys: { rpId: 'x.test', rpName: 'X', origins: ['https://app.x.test'] },
+    })
+    expect(written.passkeys?.rpId).toBe('x.test')
+    // Off: nothing derived.
+    expect(defineAuthConfig({ appUrl: 'https://x.test' }).passkeys).toBeUndefined()
+    // The derived block goes through the same checks: an IPv6 literal is no bare host name.
     expect(() =>
-      defineAuthConfig({ appUrl: 'https://x.test', features: { passkeys: true } }),
-    ).toThrow(/passkeys/)
+      defineAuthConfig({ appUrl: 'http://[::1]:3000', features: { passkeys: true } }),
+    ).toThrow(/passkeys rpId/)
+    // Plain http outside local development is refused before passkeys are even considered.
+    expect(() =>
+      defineAuthConfig({ appUrl: 'http://x.test', features: { passkeys: true } }),
+    ).toThrow(/https/)
+  })
+  it('fails at boot on nonsense', () => {
     expect(() => defineAuthConfig({ appUrl: 'https://x.test', passwords: { min: 4 } })).toThrow(
       RangeError,
     )

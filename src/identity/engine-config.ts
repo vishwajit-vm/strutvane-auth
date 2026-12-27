@@ -4,9 +4,9 @@
  * One file says how the app's config maps onto the engine, so the provider, the admin API and the
  * CLI commands build the same engine:
  * - **every feature switch is explicit** in the result, and off unless `config/auth.ts` turns it
- *   on (password sign-in and password confirmation are the two that default on). Nothing below
- *   this function supplies a default, so a key the app leaves out can never be switched on by a
- *   lower layer. `registration` is on only when `registration: true` (top level, v1) or
+ *   on (password sign-in, password confirmation and browser sessions are the three that default
+ *   on). Nothing below this function supplies a default, so a key the app leaves out can never
+ *   be switched on by a lower layer. `registration` is on only when `registration: true` (top level, v1) or
  *   `features.registration: true`; `teams` only with tenancy on (`config/tenancy.ts` `enabled`)
  *   or `features.teams: true`;
  * - role names: the platform roles and the tenant roles of the role map (split by each role's
@@ -36,6 +36,7 @@ export const FEATURE_KEYS: readonly (keyof ExplicitFeatures)[] = Object.freeze([
   'apiTokens',
   'teams',
   'impersonation',
+  'browserSessions',
 ])
 
 /** On only when the config says exactly `true` (a JavaScript config may hold anything). */
@@ -65,7 +66,22 @@ export function resolveFeatures(
     apiTokens: on(f['apiTokens']),
     teams: app.tenancy || on(f['teams']),
     impersonation: on(f['impersonation']),
+    // On unless switched off: apps from before the switch existed keep the page (RFC-0030).
+    browserSessions: onUnlessOff(f['browserSessions']),
   })
+}
+
+/**
+ * Whether `@strutvane/ui` should show sign-in screens (`features.screens`, RFC-0030): on unless
+ * the config says exactly `false`, so apps written before the switch keep their screens. Auth
+ * serves no screens itself; this only travels to ui through `GET {api}/auth/features`.
+ *
+ * @example
+ * resolveScreens({ features: { screens: false } }) // false
+ */
+export function resolveScreens(cfg: AuthConfig): boolean {
+  const f: Readonly<Record<string, unknown>> = cfg.features ?? {}
+  return onUnlessOff(f['screens'])
 }
 
 /**
