@@ -12,6 +12,7 @@
 import { TEAM_OWNER_ROLE } from '../config.ts'
 import { removeCredentials, removedAnything } from '../core/credentials.ts'
 import { type AuthDeps, accountKey, emit, sendMail } from '../core/deps.ts'
+import { epochOf } from '../core/sessions.ts'
 import { removePasskey } from '../core/sign-in-methods.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
@@ -585,8 +586,10 @@ export function systemService(deps: AuthDeps): SystemService {
       if (!user) return { status: 'not-found' }
       // Hash before revoking: scrypt is the slow part, and a hashing failure then changes nothing.
       const hash = await deps.hasher.hash(password)
-      const removed = await removeCredentials(deps, undefined, user, { secondFactors: false })
-      await deps.store.updateUser(user.id, { passwordHash: hash })
+      const removed = await removeCredentials(deps, undefined, user, {
+        secondFactors: false,
+        userPatch: { passwordHash: hash },
+      })
       // The lockout guards the OLD password against guessing; the account owner must be able to
       // sign in with the new one now (a password reset lifts it too).
       await deps.lockout.succeed(`login:${accountKey(deps, user.email)}`)
@@ -619,7 +622,7 @@ export function systemService(deps: AuthDeps): SystemService {
           })
         team = { teamId: id, memberSeq: member.seq ?? null }
       }
-      return mintToken(deps, undefined, user.id, input, team)
+      return mintToken(deps, undefined, user.id, input, team, epochOf(user))
     },
 
     async listTokens(userId) {

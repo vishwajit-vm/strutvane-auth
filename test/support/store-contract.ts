@@ -151,6 +151,36 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.listUserRoles(id)).toEqual([])
   })
 
+  it('0.5.7: the credentials epoch counts up per user and round-trips on sessions and tokens', async () => {
+    const s = await make()
+    const ada = (await s.createUser(user('u1', 'ada@b.io')))?.id ?? ''
+    const bea = (await s.createUser(user('u2', 'bea@b.io')))?.id ?? ''
+    expect((await s.findUserById(ada))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(1)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(2)
+    expect((await s.findUserById(ada))?.credentialsEpoch).toBe(2)
+    expect((await s.findUserById(bea))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.('999999')).toBeUndefined()
+    await s.createSession({ ...session('d'.repeat(64), ada, 'password'), credentialsEpoch: 2 })
+    await s.createSession(session('e'.repeat(64), bea, 'password'))
+    expect((await s.findSession('d'.repeat(64)))?.credentialsEpoch).toBe(2)
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch ?? 0).toBe(0)
+    await s.updateSession('e'.repeat(64), { credentialsEpoch: 5 })
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch).toBe(5)
+    await s.addToken({
+      id: '00000000-0000-4000-8000-0000000000e1',
+      userId: ada,
+      name: 'CI',
+      digest: 'f'.repeat(64),
+      abilities: ['*'],
+      createdAt: START,
+      lastUsedAt: null,
+      expiresAt: null,
+      credentialsEpoch: 2,
+    })
+    expect((await s.findTokenByDigest('f'.repeat(64)))?.credentialsEpoch).toBe(2)
+  })
+
   it('RFC-0030: listUserIdsWithRole lists the holders of a role, byte-exact, ordered by id', async () => {
     const s = await make()
     const ids: string[] = []

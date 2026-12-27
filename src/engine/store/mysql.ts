@@ -61,7 +61,15 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
-import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
+import {
+  EPOCH_COLUMN,
+  epochMissingWarning,
+  epochOf,
+  isMissingColumn,
+  isMissingTokenTeamColumn,
+  seqOf,
+  teamIdOf,
+} from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { transactionWithRetry } from './retry.ts'
 import {
@@ -147,6 +155,7 @@ const toUser = (r: Row): UserRecord => ({
   currentTeamId: strOrNull(r, 'current_team_id'),
   // Rows the app inserted without timestamps have none; the engine only displays it.
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => ({
@@ -165,6 +174,7 @@ const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => ({
   impersonatorId: strOrNull(r, 'impersonator_id'),
   ip: strOrNull(r, 'ip_address'),
   userAgent: strOrNull(r, 'user_agent'),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toOneTime = (r: Row): OneTimeRecord => ({
@@ -200,6 +210,7 @@ const toToken = (r: Row): TokenRecord => ({
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
   teamMemberSeq: seqOf(r['team_member_seq']),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -264,6 +275,7 @@ const USER_TIMESTAMPS: ReadonlySet<string> = new Set(['emailVerifiedAt', 'twoFac
 const SESSION_COLUMNS: Readonly<Record<string, string>> = {
   lastSeenAt: 'last_activity',
   passwordConfirmedAt: 'password_confirmed_at',
+  credentialsEpoch: 'credentials_epoch',
 }
 const PASSKEY_COLUMNS: Readonly<Record<string, string>> = {
   name: 'name',
@@ -330,6 +342,7 @@ export function mysqlAuthStore(
   options: MysqlAuthStoreOptions = {},
 ): AuthStore {
   const methodOf = sessionMethodReader('mysql', options.logger)
+  const warnEpochMissing = epochMissingWarning(options.logger)
   const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   const rows = async (fragment: SqlFragment): Promise<readonly Row[]> =>
     (await db.run(fragment)).rows
@@ -474,15 +487,39 @@ export function mysqlAuthStore(
       )
       return found.map((r) => userIdFrom(r['user_id'], 'user_roles.user_id')).sort(byUserId)
     },
+    async bumpCredentialsEpoch(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return undefined
+      try {
+        // No RETURNING in MySQL: the UPDATE locks the row until the transaction ends, so the read
+        // after it sees this bump and no other.
+        return await db.transaction(async () => {
+          const changed = await run(
+            sql`UPDATE ${id('users')} SET ${id(EPOCH_COLUMN)} = COALESCE(${id(EPOCH_COLUMN)}, 0) + 1 WHERE ${id('id')} = ${key}`,
+          )
+          if (changed !== 1) return undefined
+          const row = await first(
+            sql`SELECT ${id(EPOCH_COLUMN)} FROM ${id('users')} WHERE ${id('id')} = ${key}`,
+          )
+          return row ? epochOf(row[EPOCH_COLUMN]) : undefined
+        })
+      } catch (error) {
+        if (!isMissingColumn(error, [EPOCH_COLUMN])) throw error
+        warnEpochMissing()
+        return undefined
+      }
+    },
 
     async createSession(s) {
+      // The epoch column only when it is not 0: before the 0.5.7 migration every epoch is 0.
+      const epoch = s.credentialsEpoch ?? 0
       await run(
         sql`INSERT INTO ${id('auth_sessions')} (${id('id')}, ${id('user_id')}, ${id('state')}, ${id('method')},
              ${id('created_at')}, ${id('last_activity')}, ${id('expires_at')}, ${id('idle_ms')}, ${id('remember')},
-             ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')})
+             ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')}${epoch > 0 ? sql`, ${id(EPOCH_COLUMN)}` : sql``})
             VALUES (${s.digest}, ${s.userId}, ${s.state}, ${methodToStore(s)}, ${s.createdAt}, ${s.lastSeenAt},
              ${s.expiresAt}, ${s.idleMs}, ${s.remember ? 1 : 0}, ${s.passwordConfirmedAt},
-             ${s.impersonatorId}, ${s.ip}, ${s.userAgent})`,
+             ${s.impersonatorId}, ${s.ip}, ${s.userAgent}${epoch > 0 ? sql`, ${epoch}` : sql``})`,
       )
     },
     async findSession(digest) {
@@ -643,22 +680,19 @@ export function mysqlAuthStore(
     },
 
     async addToken(t) {
-      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
-      if (t.teamId)
-        await run(
-          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}, ${id('team_id')},
-               ${id('team_member_seq')})
-              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-               ${t.lastUsedAt}, ${t.expiresAt}, ${t.teamId}, ${t.teamMemberSeq ?? null})`,
-        )
-      else
-        await run(
-          sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-               ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
-              VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-               ${t.lastUsedAt}, ${t.expiresAt})`,
-        )
+      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      const epoch = t.credentialsEpoch ?? 0
+      const teamColumns = t.teamId ? sql`, ${id('team_id')}, ${id('team_member_seq')}` : sql``
+      const teamValues = t.teamId ? sql`, ${t.teamId}, ${t.teamMemberSeq ?? null}` : sql``
+      const epochColumn = epoch > 0 ? sql`, ${id(EPOCH_COLUMN)}` : sql``
+      const epochValue = epoch > 0 ? sql`, ${epoch}` : sql``
+      await run(
+        sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
+             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}${teamColumns}${epochColumn})
+            VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
+             ${t.lastUsedAt}, ${t.expiresAt}${teamValues}${epochValue})`,
+      )
     },
     async findTokenByDigest(digest) {
       const row = await first(

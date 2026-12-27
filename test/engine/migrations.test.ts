@@ -56,6 +56,8 @@ const AUTH_USER_COLUMNS = [
   'two_factor_confirmed_at',
   'two_factor_last_step',
   'current_team_id',
+  // 0.5.7: the credentials epoch (sessions and tokens issued under an older one stop working).
+  'credentials_epoch',
 ]
 
 let folder = ''

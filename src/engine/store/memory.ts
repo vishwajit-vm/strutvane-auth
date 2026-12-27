@@ -124,6 +124,13 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
         .map(([userId]) => userId)
         .sort(byUserId)
     },
+    async bumpCredentialsEpoch(userId) {
+      const u = users.get(userId)
+      if (!u) return undefined
+      const credentialsEpoch = (u.credentialsEpoch ?? 0) + 1
+      users.set(userId, { ...u, credentialsEpoch })
+      return credentialsEpoch
+    },
 
     async createSession(session) {
       sessions.set(session.digest, session)
