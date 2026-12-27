@@ -636,6 +636,8 @@ export async function openIdentityAdmin(
         teams: resolveFeatures(project.auth, {
           tenancy: tenancyOn(await tenancySettings(undefined, project.root)),
         }).teams,
+        // openIdentityAdmin builds the engine without the app's mailer, so nobody is mailed.
+        notifies: false,
       })
     },
     close: () => identity.close(),
@@ -670,7 +672,9 @@ async function describeTarget(
       environment: project.environment,
     })
     const { describeDatabase } = await import('@strutvane/framework/database')
-    return describeDatabase(settings)
+    // A query string or fragment can carry a password (`DB_URL=postgres://app@db/acme?password=…`,
+    // which drivers accept); this line is printed, so it never shows either.
+    return describeDatabase(settings).replace(/[?#]\S*/g, '')
   } catch {
     return 'the database in config/database.ts'
   }

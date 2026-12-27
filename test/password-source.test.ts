@@ -60,6 +60,27 @@ describe('passwordSource', () => {
     })
   })
 
+  test('--password-stdin refuses what nobody typed: a cut line, NULs, non-UTF-8, a read error', async () => {
+    const from = (text: string) => async (): Promise<string> => text
+    const read = (readStdin: () => Promise<string>) =>
+      passwordSource({ stdin: true, terminal: terminal(false), readStdin })
+    expect(await read(from('x'.repeat(MAX_STDIN_BYTES)))).toMatchObject({
+      refused: 'stdin_truncated',
+    })
+    // A UTF-16LE file (Windows PowerShell 5.1 `>`) arrives with NULs between the characters.
+    expect(await read(from('p\u0000w\u0000\n'))).toMatchObject({ refused: 'stdin_unreadable' })
+    expect(await read(from('caf\uFFFD long password\n'))).toMatchObject({
+      refused: 'stdin_unreadable',
+    })
+    expect(
+      await read(async () => {
+        throw new Error('broken pipe')
+      }),
+    ).toMatchObject({ refused: 'stdin_unreadable' })
+    // A UTF-8 byte order mark is not part of the password.
+    expect(await read(from(`\uFEFF${SECRET}\n`))).toEqual({ kind: 'given', password: SECRET })
+  })
+
   test('no source: a prompt in a terminal, else source_missing (also with --no-interactive)', async () => {
     expect((await passwordSource({ terminal: terminal(true) })).kind).toBe('prompt')
     expect(await passwordSource({ terminal: terminal(false) })).toMatchObject({
@@ -107,5 +128,7 @@ describe('printable', () => {
     expect(printable('ada\u202Emoc.evil@x')).toBe('ada?moc.evil@x')
     expect(printable('a\u001b[2Jb\u0085c\u2066d\u200fe\u061cf')).toBe('a?[2Jb?c?d?e?f')
     expect(printable('Zoë Ł 名前')).toBe('Zoë Ł 名前')
+    // Invisible format characters: zero-width, soft hyphen, BOM, line separator, tag characters.
+    expect(printable('a\u200bb\u00adc\ufeffd\u2028e\u{e0041}f')).toBe('a?b?c?d?e?f')
   })
 })

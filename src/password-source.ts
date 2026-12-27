@@ -74,10 +74,23 @@ export async function passwordSource(options: PasswordSourceOptions): Promise<Pa
   }
   if (options.stdin === true) {
     if (options.terminal().input.isTTY === true) return { kind: 'refused', refused: 'stdin_tty' }
-    const text = await (options.readStdin ?? readProcessStdin)(MAX_STDIN_BYTES)
-    // The first line, without its line ending; nothing after it is read as part of the password.
-    const password = /^([^\r\n]*)/.exec(text)?.[1] ?? ''
+    let text: string
+    try {
+      text = await (options.readStdin ?? readProcessStdin)(MAX_STDIN_BYTES)
+    } catch {
+      return { kind: 'refused', refused: 'stdin_unreadable' }
+    }
+    // A full buffer with no line end: the password was cut. Setting a cut password would lock
+    // out the very account being recovered, so refuse instead.
+    if (Buffer.byteLength(text) >= MAX_STDIN_BYTES && !/[\r\n]/.test(text))
+      return { kind: 'refused', refused: 'stdin_truncated' }
+    // The first line, without a UTF-8 byte order mark or its line ending; nothing after it is
+    // read as part of the password.
+    const password = /^([^\r\n]*)/.exec(text.replace(/^\uFEFF/, ''))?.[1] ?? ''
     if (password === '') return { kind: 'refused', refused: 'stdin_empty' }
+    // NULs (a UTF-16 file), other controls or U+FFFD (bytes that were not UTF-8): not what the
+    // operator typed, so not a password anyone knows.
+    if (/[\p{Cc}\uFFFD]/u.test(password)) return { kind: 'refused', refused: 'stdin_unreadable' }
     return { kind: 'given', password }
   }
   const io = options.terminal()

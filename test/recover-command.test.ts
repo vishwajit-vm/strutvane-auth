@@ -562,6 +562,44 @@ describe('auth:recover', () => {
     expect(run.text).toContain('disk full')
   })
 
+  test('a failure after the first change says what was done and audits it as partial (exit 1)', async () => {
+    const root = await app()
+    const ids = await seedCredentials(root, ADMIN)
+    // The second step (removing recovery codes) fails in the database; the first (the password)
+    // has already happened by then.
+    const db = new DatabaseSync(join(root, 'database', 'database.sqlite'))
+    db.exec(
+      "CREATE TRIGGER fail_codes BEFORE DELETE ON two_factor_recovery_codes BEGIN SELECT RAISE(ABORT, 'disk gone'); END",
+    )
+    db.close()
+    process.env['SV_RC_PW'] = NEW_PASSWORD
+    const run = await recover(root, {
+      email: ADMIN,
+      'password-env': 'SV_RC_PW',
+      'reset-2fa': true,
+      yes: true,
+    })
+    expect(run.exitCode).toBe(1)
+    expect(run.text).toContain('stopped part way')
+    expect(run.text).toContain('reset-password')
+    expect(run.text).not.toContain('Nothing was changed')
+    expect(await signsIn(root, ADMIN, NEW_PASSWORD)).toBe(true)
+    expect((await credentials(root, ids)).recoveryCodes).toBe(2)
+    expect(run.records).toEqual([
+      expect.objectContaining({
+        actions: ['reset-password'],
+        partial: true,
+        error: 'unexpected_error',
+      }),
+    ])
+  })
+
+  test('says plainly that the owner was not mailed', async () => {
+    const root = await app()
+    const run = await recover(root, { email: ADMIN, 'sign-out': true, yes: true })
+    expect(run.text).toContain('was not mailed')
+  })
+
   test('the real audit record lands in storage/logs/auth_audit.log, with no email or secret', async () => {
     const root = await app()
     process.env['SV_RC_PW'] = NEW_PASSWORD
@@ -600,6 +638,11 @@ describe('auth:recover', () => {
     expect(run.text).not.toContain('\u001b')
     expect(run.text).not.toContain('\u202E')
     expect(run.text).toContain(printable(crafted))
+    // The --json data too: JSON escapes C0 controls only, not bidi or C1 characters.
+    const json = JSON.stringify(run.result?.data)
+    expect(json).not.toContain('\u202E')
+    expect(json).not.toContain('\\u001b')
+    expect(json).toContain(printable(crafted))
   })
 
   describe('teams', () => {

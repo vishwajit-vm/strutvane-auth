@@ -39,6 +39,10 @@ export interface RecoveryAuditRecord {
   readonly actions: readonly RecoveryAction[]
   readonly userId: string
   readonly changes: RecoveryChanges
+  /** The run stopped after some of its actions (`actions` lists the ones that happened). */
+  readonly partial?: boolean
+  /** With `partial`: the error code that stopped it. */
+  readonly error?: string
 }
 
 /** Writes a record; rejects when it could not be written. */
@@ -83,6 +87,7 @@ export function auditFields(
     actions: [...record.actions],
     userId: record.userId,
     changes: { ...record.changes },
+    ...(record.partial ? { partial: true, error: record.error ?? 'unexpected_error' } : {}),
     operator: { ...operator },
     via: 'cli',
   })

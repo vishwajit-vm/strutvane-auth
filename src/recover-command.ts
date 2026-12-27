@@ -159,9 +159,15 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
     actions: readonly RecoveryAction[],
     userId: string,
     changes: RecoveryChanges,
+    error?: string,
   ): Promise<{ readonly written: boolean }> {
     try {
-      await write({ actions, userId, changes })
+      await write({
+        actions,
+        userId,
+        changes,
+        ...(error === undefined ? {} : { partial: true, error }),
+      })
       ctx.out.info(passwordMessage('recover_audit_written'))
       return { written: true }
     } catch (error) {
@@ -221,7 +227,7 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
       data: {
         actions: ['create-admin'],
         userId: user.id,
-        email: user.email,
+        email: printable(user.email),
         changes,
         audit: audit.written,
       },
@@ -268,27 +274,54 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
 
     const actions: RecoveryAction[] = []
     let changes = NOTHING
-    if (plan.resetPassword && source) {
-      const secret = await newPassword(source, passwordMessage('prompt_password', { email: shown }))
-      if (typeof secret !== 'string') return refuse(ctx, secret, 3)
-      const set = await idp.setPassword({ email: plan.email, password: secret })
-      actions.push('reset-password')
-      changes = {
-        ...changes,
-        password: true,
-        sessions: set.sessionsRevoked,
-        tokens: set.tokensRevoked,
+    try {
+      if (plan.resetPassword && source) {
+        const secret = await newPassword(
+          source,
+          passwordMessage('prompt_password', { email: shown }),
+        )
+        if (typeof secret !== 'string') return refuse(ctx, secret, 3)
+        const set = await idp.setPassword({ email: plan.email, password: secret })
+        actions.push('reset-password')
+        changes = {
+          ...changes,
+          password: true,
+          sessions: set.sessionsRevoked,
+          tokens: set.tokensRevoked,
+        }
       }
-    }
-    if (plan.reset2fa) {
-      changes = plus(changes, await recovery.resetSecondFactors(plan.email))
-      actions.push('reset-2fa')
-    }
-    if (plan.signOut) {
-      // A password or second-factor reset has already signed everything out.
-      if (!plan.resetPassword && !plan.reset2fa)
-        changes = plus(changes, await recovery.signOutEverywhere(plan.email))
-      actions.push('sign-out')
+      if (plan.reset2fa) {
+        changes = plus(changes, await recovery.resetSecondFactors(plan.email))
+        actions.push('reset-2fa')
+      }
+      if (plan.signOut) {
+        // A password or second-factor reset has already signed everything out.
+        if (!plan.resetPassword && !plan.reset2fa)
+          changes = plus(changes, await recovery.signOutEverywhere(plan.email))
+        actions.push('sign-out')
+      }
+    } catch (error) {
+      // Nothing changed yet: the usual message ("Nothing was changed.") is true.
+      if (actions.length === 0) throw error
+      // Something did change: say exactly what, and audit it, instead of a message that says
+      // nothing changed (and instead of no record at all).
+      const reason = error instanceof IdentityAdminError ? error.code : 'unexpected_error'
+      ctx.out.warn(
+        passwordMessage('recover_partial', { email: shown, done: actions.join(', '), reason }),
+      )
+      const audit = await audited(ctx, write, actions, account.id, changes, reason)
+      return {
+        exitCode: 1,
+        data: {
+          actions,
+          userId: account.id,
+          email: printable(account.email),
+          changes,
+          partial: true,
+          error: reason,
+          audit: audit.written,
+        },
+      }
     }
     ctx.out.success(
       passwordMessage('recover_done', {
@@ -301,11 +334,23 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
         recoveryCodes: changes.recoveryCodes,
       }),
     )
+    notifyNote(ctx, recovery)
     const audit = await audited(ctx, write, actions, account.id, changes)
     return {
       ...(audit.written ? {} : { exitCode: 1 }),
-      data: { actions, userId: account.id, email: account.email, changes, audit: audit.written },
+      data: {
+        actions,
+        userId: account.id,
+        email: printable(account.email),
+        changes,
+        audit: audit.written,
+      },
     }
+  }
+
+  /** Say plainly when the owner is not mailed (never imply a mail went out). */
+  function notifyNote(ctx: AuthCommandContext, recovery: RecoveryAdmin): void {
+    if (!recovery.notifies) ctx.out.info(passwordMessage('recover_not_notified'))
   }
 
   async function listAccounts(
@@ -434,7 +479,13 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
 
           if (list || team !== undefined) {
             const accounts = await listAccounts(ctx, recovery, team)
-            return { data: { team: team ?? null, accounts } }
+            // JSON escapes C0 controls only: stored values go through the same sanitiser.
+            const shown = accounts.map((a) => ({
+              ...a,
+              email: printable(a.email),
+              name: printable(a.name),
+            }))
+            return { data: { team: team === undefined ? null : printable(team), accounts: shown } }
           }
 
           let plan: RecoveryPlan
@@ -495,7 +546,7 @@ export function createRecoverCommand(options: RecoverCommandOptions = {}): AuthC
     const email = (
       await prompter.text(
         passwordMessage('recover_email_prompt'),
-        action !== 'create-admin' && first ? { default: first.email } : {},
+        action !== 'create-admin' && first ? { default: printable(first.email) } : {},
       )
     ).trim()
     if (email === '') {

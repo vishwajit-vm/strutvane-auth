@@ -58,6 +58,8 @@ export interface RecoveryAdmin {
   readonly signIn: { readonly password: boolean; readonly emailLink: boolean }
   /** Whether teams are on in this app (`--team` needs them). */
   readonly teams: boolean
+  /** Whether the account owner is mailed what changed (false: the CLI engine has no mailer). */
+  readonly notifies: boolean
   /**
    * The platform admins: holders of the global role `admin`, ordered by id.
    *
@@ -105,6 +107,8 @@ export interface RecoveryContext {
   readonly environment: string
   /** Teams in the app (its config/auth.ts and config/tenancy.ts), not the admin engine's. */
   readonly teams: boolean
+  /** The engine mails the account owner what changed (false: no mailer is wired in). */
+  readonly notifies: boolean
 }
 
 const view = (security: AccountSecurity): RecoveryAccount =>
@@ -186,6 +190,7 @@ export function createRecoveryAdmin(
       emailLink: config.features.emailLink,
     }),
     teams: context.teams,
+    notifies: context.notifies,
     async listAdmins() {
       const users = await system.usersWithRole(PLATFORM_ADMIN_ROLE)
       if (users === undefined)
@@ -216,7 +221,7 @@ export function createRecoveryAdmin(
     async resetSecondFactors(email) {
       const user = await userByEmail(email)
       const outcome = await system.resetSecondFactors(user.id)
-      // The owner's mail is queued in the background: let it go out before the process ends.
+      // Background work (mail, when the engine has a mailer) finishes before the process ends.
       await native.auth.idle()
       return settled(email, outcome)
     },

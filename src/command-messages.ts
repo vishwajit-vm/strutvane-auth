@@ -97,6 +97,10 @@ export type PasswordCommandMessage =
   | 'recover_created'
   | 'recover_audit_written'
   | 'recover_audit_failed'
+  | 'recover_partial'
+  | 'recover_not_notified'
+  | 'stdin_truncated'
+  | 'stdin_unreadable'
 
 /** Every message of the password commands, keyed by a stable, lowercase snake_case code. */
 export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, string>> =
@@ -221,6 +225,14 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
       '{email}: password {password}; {sessions} session(s) and {tokens} API token(s) revoked; two-factor {twoFactor}; {passkeys} passkey(s) and {recoveryCodes} recovery code(s) removed.',
     recover_created: 'Created the admin {email} ({id}). Sign in with the password you set.',
     recover_audit_written: "Audit record written (storage/logs/auth_audit.log and the app's log).",
+    recover_partial:
+      '{email}: stopped part way ({reason}). Done before it stopped: {done}. Check the account and run the command again for the rest.',
+    recover_not_notified:
+      'The account owner was not mailed (commands run without the app mailer). Tell them yourself if they should know.',
+    stdin_truncated:
+      'The piped password is longer than the input limit and was not read. Nothing was changed.',
+    stdin_unreadable:
+      'The piped password contains control characters or bytes that are not text (a UTF-16 file from Windows PowerShell?). Save it as UTF-8, one line. Nothing was changed.',
     recover_audit_failed:
       'The change was made, but its audit record could not be written ({reason}). Write down what was done, and check storage/logs and config/logging.ts.',
     done: 'Password set for {email}. Signed out {sessions} session(s) and revoked {tokens} personal access token(s). Sign in with the new password.',
