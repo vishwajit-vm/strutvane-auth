@@ -261,6 +261,17 @@ export interface AuthStore {
   /** Global roles (Laravel-style `user_roles`; names are defined in code). */
   listUserRoles(userId: string): Promise<readonly string[]>
   setUserRoles(userId: string, roles: readonly string[]): Promise<void>
+  /**
+   * The ids of the users holding the global role `role` (byte-exact match), ordered by id:
+   * `node strut auth:recover` lists the platform admins with it (RFC-0030 §5.4).
+   *
+   * Optional in 0.5.x so a custom store written for an earlier 0.5 still compiles: without it the
+   * admin list is unavailable (the command says so) and nothing else changes.
+   *
+   * @example
+   * const adminIds = await store.listUserIdsWithRole?.('admin')
+   */
+  listUserIdsWithRole?(role: string): Promise<readonly string[]>
 
   // Sessions
   createSession(session: SessionRecord): Promise<void>

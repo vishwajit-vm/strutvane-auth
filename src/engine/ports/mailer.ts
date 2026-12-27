@@ -68,8 +68,11 @@ export type AuthMail =
     }
   | {
       /**
-       * The first proof of the mailbox of a never-verified account removed what had been set up
-       * before it (a password, passkeys, sessions…; CONSISTENCY #114). Sent only when something was.
+       * Credentials were removed without a password change: the first proof of the mailbox of a
+       * never-verified account removed what had been set up before it (a password, passkeys,
+       * sessions…; CONSISTENCY #114), or an operator reset second factors or signed the account
+       * out everywhere from the server (`node strut auth:recover`, RFC-0030). Sent only when
+       * something was.
        */
       readonly kind: 'credentials-removed'
       readonly to: string

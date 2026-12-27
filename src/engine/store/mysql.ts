@@ -70,6 +70,7 @@ import {
   sessionMethodFields,
   sessionMethodReader,
 } from './session-method.ts'
+import { byUserId } from './user-order.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 /**
@@ -463,6 +464,15 @@ export function mysqlAuthStore(
             sql`INSERT INTO ${id('user_roles')} (${id('user_id')}, ${id('role')}) VALUES (${key}, ${role})`,
           )
       })
+    },
+    async listUserIdsWithRole(role) {
+      // Only rows whose account still exists: a role row whose user is gone is never listed as an
+      // admin. The role compares byte for byte (exact), like every other lookup here; sorted in
+      // code, not by the column's collation.
+      const found = await rows(
+        sql`SELECT ${id('user_id')} FROM ${id('user_roles')} WHERE ${exact('role', role)} AND ${id('user_id')} IN (SELECT ${id('id')} FROM ${id('users')})`,
+      )
+      return found.map((r) => userIdFrom(r['user_id'], 'user_roles.user_id')).sort(byUserId)
     },
 
     async createSession(s) {

@@ -1,0 +1,162 @@
+/**
+ * Where a command gets a NEW password from: one place for `auth:user:create`,
+ * `auth:user:password` and `auth:recover`, so the rules can't drift apart between them.
+ *
+ * The rules, and why:
+ * - **Never a flag.** A password in argv is visible in process listings and shell history.
+ * - `--password-env <NAME>` names an environment variable that holds it (scripts, CI). With
+ *   `forgetEnv` the variable is deleted from this process once read, so nothing started later
+ *   (a child process, a crash report) inherits it.
+ * - `--password-stdin` reads one line from piped input (`< secret.txt`, a secret manager's CLI).
+ *   It refuses a terminal: a terminal in its normal mode would echo what is typed.
+ * - Otherwise, in a terminal, a hidden prompt asked twice ({@link askNewPassword}).
+ * - With no terminal and no source, the caller gets `source_missing` and changes nothing: never a
+ *   visible prompt, never a guess.
+ *
+ * Every refusal is a catalog key ({@link PasswordCommandMessage}) with the values to fill in, so
+ * the caller prints it with its own exit code. No refusal ever contains the password.
+ *
+ * @module
+ */
+import type { PasswordCommandMessage } from './command-messages.ts'
+import { canPromptHidden, type PromptTerminal, readHidden } from './hidden-prompt.ts'
+
+/** The longest piped input read for `--password-stdin` (far above any password rule's maximum). */
+export const MAX_STDIN_BYTES = 4096
+
+/** A refusal: a catalog key and the values it needs. */
+export interface PasswordRefusal {
+  readonly refused: PasswordCommandMessage
+  readonly values?: Readonly<Record<string, string | number>>
+}
+
+/** What {@link passwordSource} decided. */
+export type PasswordSource =
+  | { readonly kind: 'given'; readonly password: string }
+  | { readonly kind: 'prompt'; readonly io: PromptTerminal }
+  | ({ readonly kind: 'refused' } & PasswordRefusal)
+
+/** Options for {@link passwordSource}. */
+export interface PasswordSourceOptions {
+  /** `--password-env`: the NAME of the environment variable holding the password. */
+  readonly envName?: string | undefined
+  /** `--password-stdin`: read one line from piped input. */
+  readonly stdin?: boolean
+  /** `false` with `--no-interactive`: never prompt. */
+  readonly interactive?: boolean
+  /** The terminal, looked up only when a prompt is needed. */
+  readonly terminal: () => PromptTerminal
+  /** Reads piped input up to `max` bytes (default: the process's stdin; a fake one in tests). */
+  readonly readStdin?: (max: number) => Promise<string>
+  /** Delete the `--password-env` variable from `process.env` once read. */
+  readonly forgetEnv?: boolean
+}
+
+/**
+ * Decide where the new password comes from, BEFORE anything is opened or looked up, so a missing
+ * source fails at once.
+ *
+ * @example
+ * ```ts
+ * const source = await passwordSource({ envName: 'NEW_PASSWORD', terminal: () => ({ input: process.stdin, output: process.stderr }) })
+ * if (source.kind === 'refused') return usage(passwordMessage(source.refused, source.values))
+ * ```
+ */
+export async function passwordSource(options: PasswordSourceOptions): Promise<PasswordSource> {
+  if (options.envName !== undefined && options.stdin === true)
+    return { kind: 'refused', refused: 'source_twice' }
+  if (options.envName !== undefined) {
+    const password = process.env[options.envName]
+    if (options.forgetEnv === true) delete process.env[options.envName]
+    if (!password) return { kind: 'refused', refused: 'env_empty', values: { name: options.envName } }
+    return { kind: 'given', password }
+  }
+  if (options.stdin === true) {
+    if (options.terminal().input.isTTY === true) return { kind: 'refused', refused: 'stdin_tty' }
+    const text = await (options.readStdin ?? readProcessStdin)(MAX_STDIN_BYTES)
+    // The first line, without its line ending; nothing after it is read as part of the password.
+    const password = /^([^\r\n]*)/.exec(text)?.[1] ?? ''
+    if (password === '') return { kind: 'refused', refused: 'stdin_empty' }
+    return { kind: 'given', password }
+  }
+  const io = options.terminal()
+  if (options.interactive === false || !canPromptHidden(io.input))
+    return { kind: 'refused', refused: 'source_missing' }
+  return { kind: 'prompt', io }
+}
+
+/**
+ * Ask for a new password twice on a terminal, without echo. Resolves the password, or a refusal
+ * (`prompt_empty`, `prompt_mismatch`) after which nothing must change.
+ *
+ * @throws {PromptAborted} on Ctrl+C / Ctrl+D (the caller exits 130).
+ * @example
+ * ```ts
+ * const asked = await askNewPassword(io, 'New password for ada@acme.test: ', 'Repeat the password: ')
+ * if ('refused' in asked) return refuse(asked)
+ * ```
+ */
+export async function askNewPassword(
+  io: PromptTerminal,
+  question: string,
+  repeat: string,
+): Promise<{ readonly password: string } | PasswordRefusal> {
+  const first = await readHidden(question, io)
+  if (first === '') return { refused: 'prompt_empty' }
+  const again = await readHidden(repeat, io)
+  if (again !== first) return { refused: 'prompt_mismatch' }
+  return { password: first }
+}
+
+/** The part of a readable stream {@link readPipedInput} uses (`process.stdin`, or a fake one). */
+export interface PipedInput {
+  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  on(event: 'end', listener: () => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
+  off(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  off(event: 'end', listener: () => void): unknown
+  off(event: 'error', listener: (error: Error) => void): unknown
+  resume(): unknown
+  pause(): unknown
+}
+
+/**
+ * Read piped input until the first line ends, the input ends, or `max` bytes arrived (more is
+ * cut: only the first line is used). The stream is paused afterwards so the process can exit.
+ *
+ * @example
+ * const text = await readPipedInput(process.stdin, MAX_STDIN_BYTES)
+ */
+export function readPipedInput(input: PipedInput, max: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    const detach = () => {
+      input.off('data', onData)
+      input.off('end', onEnd)
+      input.off('error', onError)
+      input.pause()
+    }
+    const onEnd = () => {
+      detach()
+      resolve(Buffer.concat(chunks).subarray(0, max).toString('utf8'))
+    }
+    const onData = (chunk: Buffer | string) => {
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      chunks.push(buffer)
+      size += buffer.length
+      if (size >= max || buffer.includes(0x0a)) onEnd()
+    }
+    const onError = (error: Error) => {
+      detach()
+      reject(error)
+    }
+    input.on('data', onData)
+    input.on('end', onEnd)
+    input.on('error', onError)
+    input.resume()
+  })
+}
+
+/** The process's own stdin, read only when `--password-stdin` asks for it. */
+const readProcessStdin = (max: number): Promise<string> => readPipedInput(process.stdin, max)

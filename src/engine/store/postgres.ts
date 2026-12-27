@@ -566,6 +566,15 @@ export function postgresAuthStore(
           await tx.query('INSERT INTO user_roles (user_id, role) VALUES ($1, $2)', [key, role])
       })
     },
+    async listUserIdsWithRole(role) {
+      // Joined to users: a role row whose account is gone is never listed as an admin.
+      return (
+        await all(
+          'SELECT r.user_id FROM user_roles r JOIN users u ON u.id = r.user_id WHERE r.role = $1 ORDER BY r.user_id',
+          [role],
+        )
+      ).map((r) => userIdFrom(r['user_id'], 'user_roles.user_id'))
+    },
 
     async createSession(s) {
       await db.query(

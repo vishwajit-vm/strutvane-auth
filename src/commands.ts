@@ -40,12 +40,19 @@ import {
   openIdentityAdmin,
 } from './admin.ts'
 import { passwordMessage } from './command-messages.ts'
-import { canPromptHidden, PromptAborted, type PromptTerminal, readHidden } from './hidden-prompt.ts'
+import { PromptAborted, type PromptTerminal } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
 import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
+import {
+  askNewPassword,
+  type PasswordRefusal,
+  type PasswordSource,
+  passwordSource,
+} from './password-source.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
+import { printable } from './printable.ts'
 import { tenancyEnabledInSource, tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
 /** The parts of the CLI's command context these commands use. */
@@ -177,6 +184,29 @@ async function guarded(
 const usage = (ctx: AuthCommandContext, message: string) => {
   ctx.out.warn(message)
   return { exitCode: 2 }
+}
+
+/** Print a password-source refusal (a catalog key) and return its exit code. */
+export const refuse = (
+  ctx: AuthCommandContext,
+  refusal: PasswordRefusal,
+  exitCode: number,
+): { readonly exitCode: number } => {
+  ctx.out.warn(passwordMessage(refusal.refused, refusal.values))
+  return { exitCode }
+}
+
+/**
+ * The new password from a decided source: as given, or asked twice on the terminal. A refusal
+ * (empty, the two entries differ) is returned for the caller to print; nothing has changed then.
+ */
+export async function newPassword(
+  source: Exclude<PasswordSource, { readonly kind: 'refused' }>,
+  question: string,
+): Promise<string | PasswordRefusal> {
+  if (source.kind === 'given') return source.password
+  const asked = await askNewPassword(source.io, question, passwordMessage('prompt_repeat'))
+  return 'refused' in asked ? asked : asked.password
 }
 
 /**
@@ -369,15 +399,12 @@ export function createUserCreateCommand(
       const name = str(ctx.flags['name']) ?? defaultNameFor(email)
       const roles = list(ctx.flags['role'])
       const verified = ctx.flags['verified'] === true
-      const envName = str(ctx.flags['password-env'])
-      let password: string | undefined
-      if (envName !== undefined) {
-        password = process.env[envName]
-        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
-      }
-      const io = password === undefined ? terminal() : undefined
-      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
-        return usage(ctx, passwordMessage('source_missing'))
+      const source = await passwordSource({
+        envName: str(ctx.flags['password-env']),
+        interactive: ctx.globals?.interactive !== false,
+        terminal,
+      })
+      if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
         const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
         try {
@@ -388,21 +415,11 @@ export function createUserCreateCommand(
               'email_unavailable',
               passwordMessage('create_taken', { email }),
             )
-          let secret = password
-          if (secret === undefined && io) {
-            const first = await readHidden(passwordMessage('create_prompt_password', { email }), io)
-            if (first === '') {
-              ctx.out.warn(passwordMessage('prompt_empty'))
-              return { exitCode: 3 }
-            }
-            const again = await readHidden(passwordMessage('prompt_repeat'), io)
-            if (again !== first) {
-              ctx.out.warn(passwordMessage('prompt_mismatch'))
-              return { exitCode: 3 }
-            }
-            secret = first
-          }
-          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const secret = await newPassword(
+            source,
+            passwordMessage('create_prompt_password', { email }),
+          )
+          if (typeof secret !== 'string') return refuse(ctx, secret, 3)
           const user = await idp.createUser({ email, name, password: secret, roles, verified })
           ctx.out.success(
             passwordMessage('create_done', {
@@ -481,15 +498,12 @@ export function createUserPasswordCommand(
     async run(ctx) {
       const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
       if (!email) return usage(ctx, passwordMessage('usage'))
-      const envName = str(ctx.flags['password-env'])
-      let password: string | undefined
-      if (envName !== undefined) {
-        password = process.env[envName]
-        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
-      }
-      const io = password === undefined ? terminal() : undefined
-      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
-        return usage(ctx, passwordMessage('source_missing'))
+      const source = await passwordSource({
+        envName: str(ctx.flags['password-env']),
+        interactive: ctx.globals?.interactive !== false,
+        terminal,
+      })
+      if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
         const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
         try {
@@ -500,21 +514,8 @@ export function createUserPasswordCommand(
               'validation_failed',
               passwordMessage('not_found', { email }),
             )
-          let secret = password
-          if (secret === undefined && io) {
-            const first = await readHidden(passwordMessage('prompt_password', { email }), io)
-            if (first === '') {
-              ctx.out.warn(passwordMessage('prompt_empty'))
-              return { exitCode: 3 }
-            }
-            const again = await readHidden(passwordMessage('prompt_repeat'), io)
-            if (again !== first) {
-              ctx.out.warn(passwordMessage('prompt_mismatch'))
-              return { exitCode: 3 }
-            }
-            secret = first
-          }
-          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const secret = await newPassword(source, passwordMessage('prompt_password', { email }))
+          if (typeof secret !== 'string') return refuse(ctx, secret, 3)
           const result = await idp.setPassword({ email, password: secret })
           ctx.out.success(
             passwordMessage('done', {
@@ -679,15 +680,6 @@ const memberAddCommand: AuthCommand = {
     })
   },
 }
-
-/**
- * A stored value made safe for a terminal: control characters and bidirectional overrides become
- * `?`. Token names are checked when created, but rows written before that check (or by another
- * client) are printed by `auth:token:list` too, and must never run as terminal escape sequences.
- */
-const printable = (text: string): string =>
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to replace them.
-  text.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '?')
 
 /** Epoch milliseconds as a UTC date and time, or `never`. */
 const when = (at: number | null): string =>
