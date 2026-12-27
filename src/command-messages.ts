@@ -177,73 +177,52 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     token_not_found: '{email} has no token with the id {id}. Nothing was changed.',
     token_revoked: 'Revoked token {id} of {email}. It stops working at once.',
     recover_usage:
-      "Usage: node strut auth:recover (in a terminal, it asks what to do), or with flags: --list [--team <slug>], --email <email> [--reset-password | --password-env <VAR> | --password-stdin] [--reset-2fa] [--sign-out] --yes, --create-admin --email <email> (--password-env <VAR> | --password-stdin) --yes. There is no terminal here to ask in, so nothing was changed.",
+      'Usage: node strut auth:recover (in a terminal, it asks what to do), or with flags: --list [--team <slug>], --email <email> [--reset-password | --password-env <VAR> | --password-stdin] [--reset-2fa] [--sign-out] --yes, --create-admin --email <email> (--password-env <VAR> | --password-stdin) --yes. There is no terminal here to ask in, so nothing was changed.',
     recover_native_only:
-      "Account recovery needs the native identity engine. With the deprecated Better Auth identity (identity: \"better-auth\" in config/auth.ts), use its own admin tools.",
+      'Account recovery needs the native identity engine. With the deprecated Better Auth identity (identity: "better-auth" in config/auth.ts), use its own admin tools.',
     recover_list_unsupported:
       "This app's identity store cannot list accounts by role (a custom store without listUserIdsWithRole). Name the account instead: node strut auth:recover --email <email> …",
-    recover_team_not_found:
-      "No team has the slug or id {team}. Nothing was changed.",
+    recover_team_not_found: 'No team has the slug or id {team}. Nothing was changed.',
     recover_no_way_in:
-      "Removing the second factors would leave {email} with no way to sign in (no password, and email links are off). Set a password in the same run: add --reset-password (asked hidden), --password-env <VAR> or --password-stdin. Nothing was changed.",
-    recover_target:
-      "Database: {target} (APP_ENV={environment})",
-    recover_admins_heading:
-      "Platform admins (global role \"admin\"):",
-    recover_owners_heading:
-      "Owners of team {team} (team role \"owner\"):",
+      'Removing the second factors would leave {email} with no way to sign in (no password, and email links are off). Set a password in the same run: add --reset-password (asked hidden), --password-env <VAR> or --password-stdin. Nothing was changed.',
+    recover_target: 'Database: {target} (APP_ENV={environment})',
+    recover_admins_heading: 'Platform admins (global role "admin"):',
+    recover_owners_heading: 'Owners of team {team} (team role "owner"):',
     recover_account_line:
-      "  {email}  {name}  created {created}  password {password}  two-factor {twoFactor}  passkeys {passkeys}",
+      '  {email}  {name}  created {created}  password {password}  two-factor {twoFactor}  passkeys {passkeys}',
     recover_no_admins:
-      "No platform admins (global role \"admin\") in this database. Create one: node strut auth:recover --create-admin --email <email>",
-    recover_no_owners:
-      "Team {team} has no owner.",
-    recover_plan_heading:
-      "About to change {email}:",
-    recover_plan_password:
-      "  - set a new password (signs out every session and API token)",
+      'No platform admins (global role "admin") in this database. Create one: node strut auth:recover --create-admin --email <email>',
+    recover_no_owners: 'Team {team} has no owner.',
+    recover_plan_heading: 'About to change {email}:',
+    recover_plan_password: '  - set a new password (signs out every session and API token)',
     recover_plan_reset_2fa:
-      "  - remove two-factor ({twoFactor}) with its recovery codes and {passkeys} passkey(s), and sign out every session and API token; the account enrolls again",
+      '  - remove two-factor ({twoFactor}) with its recovery codes and {passkeys} passkey(s), and sign out every session and API token; the account enrolls again',
     recover_plan_sign_out:
-      "  - sign out every session (remembered ones too) and revoke every API token",
+      '  - sign out every session (remembered ones too) and revoke every API token',
     recover_plan_create_admin:
-      "About to create {email} with the global role admin, email marked as confirmed.",
-    recover_confirm:
-      "Go ahead?",
+      'About to create {email} with the global role admin, email marked as confirmed.',
+    recover_confirm: 'Go ahead?',
     recover_confirm_needed:
-      "Changing an account without a terminal to confirm in needs --yes (check the plan above first). Nothing was changed.",
-    recover_cancelled:
-      "Cancelled. Nothing was changed.",
+      'Changing an account without a terminal to confirm in needs --yes (check the plan above first). Nothing was changed.',
+    recover_cancelled: 'Cancelled. Nothing was changed.',
     recover_nothing_to_do:
-      "Say what to do for {email}: --reset-password (asked hidden), --password-env <VAR> or --password-stdin, --reset-2fa, --sign-out. Nothing was changed.",
-    recover_email_required:
-      "--create-admin needs --email <email>. Nothing was changed.",
-    recover_email_prompt:
-      "Email of the account: ",
-    recover_email_repeat:
-      "Type the email again to confirm: ",
-    recover_email_mismatch:
-      "The two emails do not match. Nothing was changed.",
-    recover_create_password:
-      "Password for the new admin {email}: ",
-    recover_choose:
-      "What do you want to do?",
-    recover_action_password:
-      "Reset a password",
-    recover_action_create_admin:
-      "Create an admin",
-    recover_action_reset_2fa:
-      "Reset two-factor and passkeys (they enroll again)",
-    recover_action_sign_out:
-      "Sign a user out everywhere (sessions and API tokens)",
+      'Say what to do for {email}: --reset-password (asked hidden), --password-env <VAR> or --password-stdin, --reset-2fa, --sign-out. Nothing was changed.',
+    recover_email_required: '--create-admin needs --email <email>. Nothing was changed.',
+    recover_email_prompt: 'Email of the account: ',
+    recover_email_repeat: 'Type the email again to confirm: ',
+    recover_email_mismatch: 'The two emails do not match. Nothing was changed.',
+    recover_create_password: 'Password for the new admin {email}: ',
+    recover_choose: 'What do you want to do?',
+    recover_action_password: 'Reset a password',
+    recover_action_create_admin: 'Create an admin',
+    recover_action_reset_2fa: 'Reset two-factor and passkeys (they enroll again)',
+    recover_action_sign_out: 'Sign a user out everywhere (sessions and API tokens)',
     recover_done:
-      "{email}: password {password}; {sessions} session(s) and {tokens} API token(s) revoked; two-factor {twoFactor}; {passkeys} passkey(s) and {recoveryCodes} recovery code(s) removed.",
-    recover_created:
-      "Created the admin {email} ({id}). Sign in with the password you set.",
-    recover_audit_written:
-      "Audit record written (storage/logs/auth_audit.log and the app's log).",
+      '{email}: password {password}; {sessions} session(s) and {tokens} API token(s) revoked; two-factor {twoFactor}; {passkeys} passkey(s) and {recoveryCodes} recovery code(s) removed.',
+    recover_created: 'Created the admin {email} ({id}). Sign in with the password you set.',
+    recover_audit_written: "Audit record written (storage/logs/auth_audit.log and the app's log).",
     recover_audit_failed:
-      "The change was made, but its audit record could not be written ({reason}). Write down what was done, and check storage/logs and config/logging.ts.",
+      'The change was made, but its audit record could not be written ({reason}). Write down what was done, and check storage/logs and config/logging.ts.',
     done: 'Password set for {email}. Signed out {sessions} session(s) and revoked {tokens} personal access token(s). Sign in with the new password.',
   })
 

@@ -68,7 +68,8 @@ export async function passwordSource(options: PasswordSourceOptions): Promise<Pa
   if (options.envName !== undefined) {
     const password = process.env[options.envName]
     if (options.forgetEnv === true) delete process.env[options.envName]
-    if (!password) return { kind: 'refused', refused: 'env_empty', values: { name: options.envName } }
+    if (!password)
+      return { kind: 'refused', refused: 'env_empty', values: { name: options.envName } }
     return { kind: 'given', password }
   }
   if (options.stdin === true) {
