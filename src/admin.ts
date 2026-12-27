@@ -34,6 +34,7 @@ import { pathToFileURL } from 'node:url'
 import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
+import type { CredentialImpact, WaysIn } from './engine/ports/store.ts'
 import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
 import {
   type AppDatabaseSection,
@@ -328,6 +329,26 @@ export interface IdentityAdmin {
    * await idp.revokeToken({ email: 'ci@acme.test', id: tokenId })
    */
   revokeToken(input: { readonly email: string; readonly id: string }): Promise<void>
+  /**
+   * Counts of what turning sign-in features off would affect (`node strut auth:kit`, RFC-0030
+   * §2.2): numbers only. `undefined` when this identity cannot count (the deprecated Better Auth
+   * adapter, or a store without `credentialImpact`): refuse the downgrade then.
+   *
+   * @example
+   * await idp.kitImpact({ before, after }) // { twoFactorUsers: 2, passkeyUsers: 1, … }
+   */
+  kitImpact(input: {
+    readonly before: WaysIn
+    readonly after: WaysIn
+  }): Promise<CredentialImpact | undefined>
+  /**
+   * Revoke every personal access token (each emits `token.revoked`). Resolves to the number
+   * revoked, or `undefined` when this identity cannot list them. Native engine only.
+   *
+   * @example
+   * await idp.revokeAllTokens() // 3
+   */
+  revokeAllTokens(): Promise<number | undefined>
   close(): Promise<void>
 }
 
@@ -619,6 +640,12 @@ export async function openIdentityAdmin(
           'validation_failed',
           passwordMessage('token_not_found', { email: user.email, id: input.id }),
         )
+    },
+    async kitImpact(input) {
+      return identity.native?.auth.kitSwitch.impact(input)
+    },
+    async revokeAllTokens() {
+      return identity.native?.auth.kitSwitch.revokeAllTokens()
     },
     close: () => identity.close(),
   }

@@ -27,6 +27,7 @@ import type { AuthMailer } from './ports/mailer.ts'
 import type { AuthStore } from './ports/store.ts'
 import { type EmailLinkService, emailLinkService } from './services/email-link.ts'
 import { type ImpersonationService, impersonationService } from './services/impersonation.ts'
+import { type KitSwitchService, kitSwitchService } from './services/kit-switch.ts'
 import { type PasskeyService, passkeyService } from './services/passkeys.ts'
 import { type PasswordResetService, passwordResetService } from './services/password-reset.ts'
 import { type PasswordService, passwordService } from './services/passwords.ts'
@@ -109,6 +110,8 @@ export interface Auth {
   readonly teams: TeamService
   readonly impersonation: ImpersonationService
   readonly system: SystemService
+  /** Counts and token revocation for `node strut auth:kit` (RFC-0030 §2.2). */
+  readonly kitSwitch: KitSwitchService
   /** Resolves once queued background work (mail) has settled: for tests and graceful shutdown. */
   idle(): Promise<void>
 }
@@ -208,6 +211,7 @@ export function createAuth(ports: AuthPorts): Auth {
     teams,
     impersonation: impersonationService(deps),
     system: systemService(deps),
+    kitSwitch: kitSwitchService(deps),
     idle: () => deps.background.idle(),
   }
   return Object.freeze(auth)

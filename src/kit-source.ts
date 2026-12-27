@@ -41,7 +41,9 @@ interface FeaturesBlock {
   /** The end offset of the last entry's value, and whether a comma follows it. */
   readonly last: { readonly end: number; readonly comma: boolean } | undefined
   /** The marker comment, when present. */
-  readonly marker: { readonly start: number; readonly end: number; readonly kit: string } | undefined
+  readonly marker:
+    | { readonly start: number; readonly end: number; readonly kit: string }
+    | undefined
 }
 
 /** The config object and, when present, its `features` property. */

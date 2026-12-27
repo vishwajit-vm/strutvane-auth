@@ -148,7 +148,21 @@ export function passwordMessage(
   key: PasswordCommandMessage,
   values: Readonly<Record<string, string | number>> = {},
 ): string {
-  return PASSWORD_COMMAND_MESSAGES[key].replace(/\{(\w+)\}/g, (whole, name: string) =>
+  return fillMessage(PASSWORD_COMMAND_MESSAGES[key], values)
+}
+
+/**
+ * Fill a catalog message: each `{name}` becomes `values.name`; a missing value stays as written,
+ * so a forgotten value is visible instead of silently empty. Shared by every command catalog.
+ *
+ * @example
+ * fillMessage('Hello {who}', { who: 'Ada' }) // 'Hello Ada'
+ */
+export function fillMessage(
+  template: string,
+  values: Readonly<Record<string, string | number>> = {},
+): string {
+  return template.replace(/\{(\w+)\}/g, (whole, name: string) =>
     Object.hasOwn(values, name) ? String(values[name]) : whole,
   )
 }

@@ -68,6 +68,26 @@ const BACKSPACE = new Set(['\u007f', '\b'])
  * ```
  */
 export function readHidden(question: string, terminal: PromptTerminal): Promise<string> {
+  return readTerminal(question, terminal, false)
+}
+
+/**
+ * Ask `question` on `terminal` and resolve what was typed, echoing it: for confirmations that are
+ * not secret (`node strut auth:kit` asks for the kit name before a downgrade). Same keys, same
+ * cancellation and the same terminal restore as {@link readHidden}.
+ *
+ * @throws {PromptAborted} on Ctrl+C, Ctrl+D or when the input ends.
+ * @example
+ * ```ts
+ * const answer = await readVisible('Type "basic" to confirm: ', { input: process.stdin, output: process.stderr })
+ * ```
+ */
+export function readVisible(question: string, terminal: PromptTerminal): Promise<string> {
+  return readTerminal(question, terminal, true)
+}
+
+/** The shared raw-mode reader behind {@link readHidden} and {@link readVisible}. */
+function readTerminal(question: string, terminal: PromptTerminal, echo: boolean): Promise<string> {
   const { input, output } = terminal
   if (!canPromptHidden(input) || !input.setRawMode)
     return Promise.reject(new TypeError('readHidden needs a terminal (TTY) input'))
@@ -97,10 +117,15 @@ export function readHidden(question: string, terminal: PromptTerminal): Promise<
       for (const char of text) {
         if (ENTER.has(char)) return finish({ value: chars.join('') })
         if (ABORT.has(char)) return finish({ error: new PromptAborted() })
-        if (BACKSPACE.has(char)) chars.pop()
+        if (BACKSPACE.has(char)) {
+          if (chars.pop() !== undefined && echo) output.write('\b \b')
+        }
         // An escape sequence arrives in one chunk: skip the rest of it.
         else if (char === '\u001b') return
-        else if (char >= ' ') chars.push(char)
+        else if (char >= ' ') {
+          chars.push(char)
+          if (echo) output.write(char)
+        }
       }
     }
     const onEnd = () => finish({ error: new PromptAborted() })

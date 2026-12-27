@@ -13,6 +13,7 @@ export default defineConfig({
     provider: 'src/provider.ts',
     admin: 'src/admin.ts',
     commands: 'src/commands.ts',
+    kits: 'src/kits.ts',
   },
   format: 'esm',
   platform: 'node',

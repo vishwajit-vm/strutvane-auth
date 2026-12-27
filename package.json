@@ -71,6 +71,10 @@
       "types": "./dist/commands.d.mts",
       "default": "./dist/commands.mjs"
     },
+    "./kits": {
+      "types": "./dist/kits.d.mts",
+      "default": "./dist/kits.mjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [

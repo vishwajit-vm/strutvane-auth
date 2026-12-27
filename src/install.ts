@@ -10,13 +10,21 @@
  *    file and edits only what changes. A framework without it (0.2.0-next.1 and older) gets the
  *    exact lines printed instead: auth never rewrites a file it cannot parse (fail safe).
  * 2. **Copies the migrations** into `database/migrations` (decision #2; same as `auth:migration`).
- * 3. **Writes `config/auth.ts`** with the Recommended features when the app has none (never
- *    overwrites one; the installer writes it from your answers).
+ * 3. **Writes `config/auth.ts`** with a kit's switches when the app has none (`--kit`, default
+ *    `full`, RFC-0030; never overwrites one: `node strut auth:kit` switches kits later).
  *
  * @module
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { kitMarker } from './kit-source.ts'
+import {
+  type AuthKitName,
+  DEFAULT_AUTH_KIT,
+  KIT_FEATURE_KEYS,
+  type KitAnswers,
+  kitFeatures,
+} from './kits.ts'
 
 /** The provider list file of a v2 app. */
 export const PROVIDERS_FILE = 'bootstrap/providers.ts'
@@ -138,25 +146,22 @@ export async function registerAuthProvider(
 }
 
 /**
- * The Recommended `config/auth.ts` (the same features the skeleton's template holds), written
- * only when the app has none.
+ * A new `config/auth.ts` for `kit` (RFC-0030 §3.2): the kit's switches with every key explicit,
+ * the marker comment `node strut auth:kit` reads, and the common-password check. Public sign-up
+ * and teams stay off unless `answers` turn them on (review F-02).
+ *
+ * @example
+ * authConfigSource('basic') // "// Sign-in features, … features: {\n    // Auth kit: basic. …"
  */
-export const DEFAULT_AUTH_CONFIG = `// Sign-in features, read by @strutvane/auth. Written by \`node strut install:auth\`; edit freely.
+export function authConfigSource(kit: AuthKitName, answers: KitAnswers = {}): string {
+  const features = kitFeatures(kit, answers)
+  return `// Sign-in features, read by @strutvane/auth. Written by \`node strut install:auth\`; edit freely.
 // APP_KEY is the one root secret: every signing and encryption key is derived from it.
+// Switch kits (api, headless, basic, full) with: node strut auth:kit <kit>
 export default {
   features: {
-    password: true,
-    emailLink: false,
-    // Public sign-up stays off: B2B apps are invite-only unless you decide otherwise.
-    registration: false,
-    emailVerification: true,
-    passwordReset: true,
-    passwordConfirmation: true,
-    twoFactor: true,
-    passkeys: false,
-    apiTokens: true,
-    teams: false,
-    impersonation: false,
+    ${kitMarker(kit)}
+${KIT_FEATURE_KEYS.map((key) => `    ${key}: ${features[key]},`).join('\n')}
   },
   passwords: {
     // Refuse the most common passwords (decision #142). false turns the check off.
@@ -164,17 +169,23 @@ export default {
   },
 }
 `
+}
+
+/** The `config/auth.ts` `install:auth` writes when no kit is chosen: the default kit's. */
+export const DEFAULT_AUTH_CONFIG: string = authConfigSource(DEFAULT_AUTH_KIT)
 
 /**
- * Write `config/auth.ts` when it is missing. Returns whether it was written (never overwrites).
+ * Write `config/auth.ts` for `kit` when it is missing. Returns whether it was written (never
+ * overwrites: an existing file changes kit only through `node strut auth:kit`).
  *
  * @example
  * ensureAuthConfig(root) // true on an app created without sign-in
+ * ensureAuthConfig(root, 'api') // the api kit's switches
  */
-export function ensureAuthConfig(root: string): boolean {
+export function ensureAuthConfig(root: string, kit: AuthKitName = DEFAULT_AUTH_KIT): boolean {
   const file = join(root, 'config', 'auth.ts')
   if (existsSync(file)) return false
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, DEFAULT_AUTH_CONFIG, { flag: 'wx' })
+  writeFileSync(file, authConfigSource(kit), { flag: 'wx' })
   return true
 }

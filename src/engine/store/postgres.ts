@@ -56,6 +56,7 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
 import { retryOnConflict } from './retry.ts'
 import {
   methodToStore,
@@ -813,6 +814,19 @@ export function postgresAuthStore(
     },
     async deleteUserTokens(userId) {
       return count('DELETE FROM personal_access_tokens WHERE user_id = $1 RETURNING 1', [userId])
+    },
+    async listAllTokens() {
+      return (
+        await all('SELECT id, user_id FROM personal_access_tokens ORDER BY created_at', [])
+      ).map((r) => ({ id: String(r['id']), userId: String(r['user_id']) }))
+    },
+    async credentialImpact(input) {
+      return credentialImpactFrom(
+        await one(
+          credentialImpactSql(input, { userIdText: 'CAST(u.id AS TEXT)', placeholder: '$1' }),
+          [input.now],
+        ),
+      )
     },
     async deleteTeamTokens(userId, teamId) {
       // Not inside a transaction, so a missing column fails this statement only.

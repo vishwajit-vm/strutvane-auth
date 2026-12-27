@@ -63,6 +63,7 @@ import type {
 } from '../ports/store.ts'
 import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { credentialImpactFrom, wayIn } from './impact.ts'
 import { transactionWithRetry } from './retry.ts'
 import {
   methodToStore,
@@ -677,6 +678,34 @@ export function mysqlAuthStore(
     },
     async deleteUserTokens(userId) {
       return run(sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)}`)
+    },
+    async listAllTokens() {
+      return (
+        await rows(
+          sql`SELECT ${id('id')}, ${id('user_id')} FROM ${id('personal_access_tokens')} ORDER BY ${id('created_at')}, ${id('seq')}`,
+        )
+      ).map((r) => ({ id: String(r['id']), userId: String(r['user_id']) }))
+    },
+    async credentialImpact(input) {
+      // MySQL compares the text user_id with the integer id numerically, so no cast is needed.
+      const parts = {
+        password: sql`u.password IS NOT NULL`,
+        passkey: sql`EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id)`,
+        always: sql`1 = 1`,
+        never: sql`1 = 0`,
+      }
+      const anyOf = (terms: readonly SqlFragment[]) => sql`(${sql.join(terms, ' OR ')})`
+      const before = wayIn(input.before, parts, anyOf)
+      const after = wayIn(input.after, parts, anyOf)
+      return credentialImpactFrom(
+        await first(sql`SELECT
+          (SELECT COUNT(*) FROM users u WHERE u.two_factor_confirmed_at IS NOT NULL AND u.two_factor_secret IS NOT NULL) AS two_factor_users,
+          (SELECT COUNT(DISTINCT user_id) FROM passkeys) AS passkey_users,
+          (SELECT COUNT(*) FROM users u WHERE ${before} AND NOT ${after}) AS stranded_users,
+          (SELECT COUNT(*) FROM personal_access_tokens WHERE expires_at IS NULL OR expires_at > ${input.now}) AS live_tokens,
+          (SELECT COUNT(*) FROM teams) AS teams,
+          (SELECT COUNT(*) FROM team_members) AS team_members`),
+      )
     },
     async deleteTeamTokens(userId, teamId) {
       try {

@@ -19,6 +19,8 @@
  * - `auth:token:create <email> --name [--ability P]... [--expires-in-days N]`,
  *   `auth:token:list <email>`, `auth:token:revoke <email> <id>`: personal access tokens from the
  *   server (B-16). The new token is printed once and never logged.
+ * - `auth:kit [api|headless|basic|full]`: shows the app's auth kit, or switches to another
+ *   (RFC-0030; see kit-command.ts). `install:auth --kit <kit>` picks the kit for a new config.
  * - `tenant:create --name --slug --owner <email>` and
  *   `tenant:member:add --tenant <slug|id> --email --role`: team commands. `node strut list`
  *   shows them only in an app with teams on (B-08: `hidden` is a getter that reads the
@@ -44,6 +46,9 @@ import { canPromptHidden, PromptAborted, type PromptTerminal, readHidden } from 
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
 import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
+import { createKitCommand } from './kit-command.ts'
+import { kitMessage } from './kit-messages.ts'
+import { AUTH_KIT_NAMES, DEFAULT_AUTH_KIT, isAuthKitName } from './kits.ts'
 import { copyAuthMigrations } from './migrations.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
 import { tenancyEnabledInSource, tenancyOn, tenancySettings } from './tenancy-settings.ts'
@@ -174,6 +179,11 @@ async function guarded(
   }
 }
 
+/** A command whose expected failures (database down, prompt cancelled) become exit codes. */
+export function guardedCommand(command: AuthCommand): AuthCommand {
+  return { ...command, run: (ctx) => guarded(ctx, () => command.run(ctx)) }
+}
+
 const usage = (ctx: AuthCommandContext, message: string) => {
   ctx.out.warn(message)
   return { exitCode: 2 }
@@ -271,12 +281,25 @@ const installCommand: AuthCommand = {
   name: 'install:auth',
   description: 'Install sign-in into this app: register the provider, copy the migrations',
   details:
-    'Adds @strutvane/auth/provider to bootstrap/providers.ts, copies the auth migrations into database/migrations and writes config/auth.ts if the app has none. Safe to run again: nothing that is already there is changed. Then run: node strut migrate',
+    'Adds @strutvane/auth/provider to bootstrap/providers.ts, copies the auth migrations into database/migrations and writes config/auth.ts if the app has none, with the switches of --kit (api, headless, basic or full; default full). Safe to run again: nothing that is already there is changed (switch kits later with node strut auth:kit). Then run: node strut migrate',
+  flags: {
+    kit: {
+      type: 'string',
+      description: `Auth kit for a new config/auth.ts: ${AUTH_KIT_NAMES.join(', ')} (default full)`,
+    },
+  },
+  examples: ['node strut install:auth', 'node strut install:auth --kit api'],
   async run(ctx) {
     return guarded(ctx, async () => {
+      const kit = ctx.flags['kit'] ?? DEFAULT_AUTH_KIT
+      if (!isAuthKitName(kit))
+        return usage(
+          ctx,
+          kitMessage('usage', { kit: String(kit), kits: AUTH_KIT_NAMES.join(', ') }),
+        )
       const root = ctx.requireProject().root
-      const config = ensureAuthConfig(root)
-      if (config) ctx.out.success('Created config/auth.ts')
+      const config = ensureAuthConfig(root, kit)
+      if (config) ctx.out.success(kitMessage('config_created_kit', { kit }))
       const provider = await registerAuthProvider(root, { warn: (m) => ctx.out.warn(m) })
       if (provider.status === 'added')
         ctx.out.success(`Registered the auth provider in ${PROVIDERS_FILE}`)
@@ -881,5 +904,6 @@ const commands: readonly AuthCommand[] = Object.freeze([
   tokenRevokeCommand,
   tenantCreateCommand,
   memberAddCommand,
+  guardedCommand(createKitCommand()),
 ])
 export default commands
