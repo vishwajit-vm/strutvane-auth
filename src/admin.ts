@@ -36,26 +36,20 @@ import { type PasswordCommandMessage, passwordMessage } from './command-messages
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
 import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
+import { appDatabaseSettings } from './identity/app-database.ts'
 import {
   type AppDatabaseSection,
   createAppIdentity,
   IdentitySetupError,
 } from './identity/app-identity.ts'
-import type {
-  IdentityEngine,
-  IdentityErrorCode,
-  IdentityResult,
-  IdentityUser,
-  TenantInfo,
-} from './identity/engine.ts'
-import { appDatabaseSettings } from './identity/app-database.ts'
-import { engineConfigFrom } from './identity/engine-config.ts'
+import type { IdentityEngine, IdentityResult, IdentityUser, TenantInfo } from './identity/engine.ts'
+import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { partitionRoles } from './policy/roles.ts'
 import { createRecoveryAdmin, type RecoveryAdmin } from './recovery-admin.ts'
-
-export { IdentitySetupError } from './identity/app-identity.ts'
+import { tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
 export { IdentityAdminError, type IdentityAdminIssue } from './admin-error.ts'
+export { IdentitySetupError } from './identity/app-identity.ts'
 
 /** What {@link IdentityAdmin.setPassword} did: counts only, never a secret. */
 export interface PasswordSetResult {
@@ -637,6 +631,11 @@ export async function openIdentityAdmin(
       return createRecoveryAdmin(native, {
         target: await describeTarget(project, identity.driver),
         environment: project.environment ?? 'production',
+        // The admin engine has teams on for seeders; recovery follows the app's own switch, as
+        // the team commands do (N-17).
+        teams: resolveFeatures(project.auth, {
+          tenancy: tenancyOn(await tenancySettings(undefined, project.root)),
+        }).teams,
       })
     },
     close: () => identity.close(),

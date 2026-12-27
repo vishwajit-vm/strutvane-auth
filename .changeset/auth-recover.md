@@ -1,0 +1,5 @@
+---
+"@strutvane/auth": patch
+---
+
+`node strut auth:recover` (RFC-0030 §5): account recovery from the server's terminal. Lists the platform admins (global role `admin`) or a team's owners (`--team`), resets a password (hidden prompt, `--password-env` or `--password-stdin`; never a flag), creates an admin, removes an account's two-factor, recovery codes and passkeys so it enrolls again (refused if it would leave no way in), or signs it out of every session and API token. It names the database and `APP_ENV`, shows the plan and asks to confirm (`--yes` outside a terminal), prints stored values with control characters replaced, and writes an audit record to `storage/logs/auth_audit.log` and the app's log. New engine pieces: `auth.system.usersWithRole`, `accountSecurity`, `resetSecondFactors` and `signOutEverywhere`, `IdentityAdmin.recovery()`, and an optional `AuthStore.listUserIdsWithRole` on every bundled store (a custom store without it still compiles; only the admin list is unavailable). `auth:user:create` and `auth:user:password` now share one password-source helper with it (no change in behaviour).

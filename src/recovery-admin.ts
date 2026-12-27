@@ -18,6 +18,7 @@ import type { UserRecord } from './engine/ports/store.ts'
 import type { AccountSecurity, CredentialResetOutcome } from './engine/services/system.ts'
 import { IdentitySetupError } from './identity/identity-setup-error.ts'
 import type { NativeIdentityEngine } from './identity/native.ts'
+import { printable } from './printable.ts'
 
 /** One account as `auth:recover` shows it. */
 export interface RecoveryAccount {
@@ -102,6 +103,8 @@ export interface RecoveryAdmin {
 export interface RecoveryContext {
   readonly target: string
   readonly environment: string
+  /** Teams in the app (its config/auth.ts and config/tenancy.ts), not the admin engine's. */
+  readonly teams: boolean
 }
 
 const view = (security: AccountSecurity): RecoveryAccount =>
@@ -153,7 +156,10 @@ export function createRecoveryAdmin(
   const userByEmail = async (email: string): Promise<UserRecord> => {
     const user = await system.findUserByEmail(email)
     if (!user)
-      throw new IdentityAdminError('validation_failed', passwordMessage('not_found', { email }))
+      throw new IdentityAdminError(
+        'validation_failed',
+        passwordMessage('not_found', { email: printable(email) }),
+      )
     return user
   }
 
@@ -163,20 +169,23 @@ export function createRecoveryAdmin(
     if (outcome.status === 'no-way-in')
       throw new IdentityAdminError(
         'validation_failed',
-        passwordMessage('recover_no_way_in', { email }),
+        passwordMessage('recover_no_way_in', { email: printable(email) }),
       )
     // Deleted between the lookup and the write: the same answer as an unknown email.
-    throw new IdentityAdminError('validation_failed', passwordMessage('not_found', { email }))
+    throw new IdentityAdminError(
+      'validation_failed',
+      passwordMessage('not_found', { email: printable(email) }),
+    )
   }
 
-  return Object.freeze({
+  const admin: RecoveryAdmin = {
     target: context.target,
     environment: context.environment,
     signIn: Object.freeze({
       password: config.features.password,
       emailLink: config.features.emailLink,
     }),
-    teams: config.features.teams,
+    teams: context.teams,
     async listAdmins() {
       const users = await system.usersWithRole(PLATFORM_ADMIN_ROLE)
       if (users === undefined)
@@ -184,7 +193,7 @@ export function createRecoveryAdmin(
       return accounts(users)
     },
     async listTeamOwners(team) {
-      if (!config.features.teams)
+      if (!context.teams)
         throw new IdentityAdminError(
           'validation_failed',
           passwordMessage('teams_off', { command: 'auth:recover --team' }),
@@ -193,7 +202,7 @@ export function createRecoveryAdmin(
       if (!found)
         throw new IdentityAdminError(
           'validation_failed',
-          passwordMessage('recover_team_not_found', { team }),
+          passwordMessage('recover_team_not_found', { team: printable(team) }),
         )
       const members = await system.listMembers(found.id)
       return accounts(members.filter((m) => m.member.role === TEAM_OWNER_ROLE).map((m) => m.user))
@@ -217,5 +226,6 @@ export function createRecoveryAdmin(
       await native.auth.idle()
       return settled(email, outcome)
     },
-  })
+  }
+  return Object.freeze(admin)
 }

@@ -25,6 +25,9 @@
  *   plain-data `config/tenancy.ts` synchronously, because the CLI reads it before any app config
  *   is loaded), and in an app with teams off they refuse to run (exit 3) and say how to turn
  *   teams on (N-17).
+ * - `auth:recover`: account recovery from the server's terminal (RFC-0030 §5): list admins,
+ *   reset a password, create an admin, reset second factors, sign a user out everywhere, each
+ *   with an audit record. See recover-command.ts.
  *
  * Exit codes follow the CLI: 0 success, 2 usage, 3 validation, 4 conflict, 5 database, 130 a
  * prompt cancelled with Ctrl+C.
@@ -40,67 +43,28 @@ import {
   openIdentityAdmin,
 } from './admin.ts'
 import { passwordMessage } from './command-messages.ts'
-import { PromptAborted, type PromptTerminal } from './hidden-prompt.ts'
+import {
+  type AuthCommand,
+  type AuthCommandContext,
+  guarded,
+  newPassword,
+  processTerminal,
+  refuse,
+  str,
+  usage,
+} from './command-support.ts'
+import type { PromptTerminal } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
 import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
-import {
-  askNewPassword,
-  type PasswordRefusal,
-  type PasswordSource,
-  passwordSource,
-} from './password-source.ts'
+import { passwordSource } from './password-source.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
 import { printable } from './printable.ts'
+import { createRecoverCommand } from './recover-command.ts'
 import { tenancyEnabledInSource, tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
-/** The parts of the CLI's command context these commands use. */
-export interface AuthCommandContext {
-  readonly flags: Readonly<Record<string, string | boolean | string[] | undefined>>
-  /** Positional arguments, for commands that declare `args`. */
-  readonly args?: Readonly<Record<string, string | string[] | undefined>>
-  /** `interactive` is `false` with `--no-interactive`: never prompt then. */
-  readonly globals?: { readonly interactive?: boolean }
-  requireProject(): { readonly root: string }
-  readonly out: {
-    line(text?: string): void
-    success(text: string): void
-    info(text: string): void
-    warn(text: string): void
-    /** Text on stdout exactly as given, also with `--quiet` (human mode only). */
-    raw?(text: string): void
-    /** `true` with `--json`: only the returned `data` is printed. */
-    readonly json?: boolean
-  }
-}
-
-/** A contributed command, in the CLI's shape. */
-export interface AuthCommand {
-  readonly name: string
-  readonly description: string
-  readonly details?: string
-  readonly args?: Readonly<
-    Record<string, { readonly description?: string; readonly required?: boolean }>
-  >
-  readonly flags?: Readonly<
-    Record<
-      string,
-      {
-        readonly type: 'boolean' | 'string'
-        readonly description?: string
-        /** A string flag that may be given more than once (the CLI hands over a list). */
-        readonly multiple?: boolean
-      }
-    >
-  >
-  readonly examples?: readonly string[]
-  /** Left out of `node strut list` (still runnable, still in `node strut help <name>`). */
-  readonly hidden?: boolean
-  run(
-    ctx: AuthCommandContext,
-  ): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>
-}
+export type { AuthCommand, AuthCommandContext } from './command-support.ts'
 
 const BREAKPOINT = '--> statement-breakpoint'
 
@@ -110,9 +74,6 @@ const list = (v: unknown): string[] =>
     .filter((x): x is string => typeof x === 'string')
     .map((x) => x.trim())
     .filter((x) => x !== '')
-
-const str = (v: unknown): string | undefined =>
-  typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
 
 /** `20261114083000` for a Date (UTC), the framework's migration name prefix. */
 export function migrationStamp(date: Date): string {
@@ -148,65 +109,6 @@ export function toMigrationFile(
     statements.join(`;\n${BREAKPOINT}\n`) + ';',
     '',
   ].join('\n')
-}
-
-/** Turn an expected failure into a message and an exit code. */
-async function guarded(
-  ctx: AuthCommandContext,
-  run: () => Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>,
-): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined> {
-  try {
-    return await run()
-  } catch (error) {
-    if (error instanceof IdentityAdminError) {
-      ctx.out.warn(error.message)
-      return { exitCode: error.code === 'email_unavailable' ? 4 : 3 }
-    }
-    if (error instanceof IdentitySetupError) {
-      ctx.out.warn(error.message)
-      return { exitCode: 3 }
-    }
-    if (error instanceof PromptAborted) {
-      ctx.out.warn(passwordMessage('prompt_aborted'))
-      return { exitCode: 130 }
-    }
-    const code = (error as { code?: unknown }).code
-    if (typeof code === 'string' && /^(?:ECONNREFUSED|ENOTFOUND|28P01|3D000|57P03)$/.test(code)) {
-      ctx.out.warn(
-        `Cannot reach the database (${code}). Check DB_* in .env and that it is running.`,
-      )
-      return { exitCode: 5 }
-    }
-    throw error
-  }
-}
-
-const usage = (ctx: AuthCommandContext, message: string) => {
-  ctx.out.warn(message)
-  return { exitCode: 2 }
-}
-
-/** Print a password-source refusal (a catalog key) and return its exit code. */
-export const refuse = (
-  ctx: AuthCommandContext,
-  refusal: PasswordRefusal,
-  exitCode: number,
-): { readonly exitCode: number } => {
-  ctx.out.warn(passwordMessage(refusal.refused, refusal.values))
-  return { exitCode }
-}
-
-/**
- * The new password from a decided source: as given, or asked twice on the terminal. A refusal
- * (empty, the two entries differ) is returned for the caller to print; nothing has changed then.
- */
-export async function newPassword(
-  source: Exclude<PasswordSource, { readonly kind: 'refused' }>,
-  question: string,
-): Promise<string | PasswordRefusal> {
-  if (source.kind === 'given') return source.password
-  const asked = await askNewPassword(source.io, question, passwordMessage('prompt_repeat'))
-  return 'refused' in asked ? asked : asked.password
 }
 
 /**
@@ -333,9 +235,6 @@ const installCommand: AuthCommand = {
     })
   },
 }
-
-/** The real terminal, looked up only when a prompt is needed (never at import). */
-const processTerminal = (): PromptTerminal => ({ input: process.stdin, output: process.stderr })
 
 /** The name an account gets when `--name` is left out: the part of the email before the @. */
 export function defaultNameFor(email: string): string {
@@ -873,5 +772,6 @@ const commands: readonly AuthCommand[] = Object.freeze([
   tokenRevokeCommand,
   tenantCreateCommand,
   memberAddCommand,
+  createRecoverCommand(),
 ])
 export default commands

@@ -10,6 +10,9 @@
  * @module
  */
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to replace them.
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+
 /**
  * `text` with control and bidirectional-control characters replaced by `?`.
  *
@@ -17,6 +20,5 @@
  * printable('ada\u202Emoc.evil@x') // 'ada?moc.evil@x'
  */
 export function printable(text: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to replace them.
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '?')
+  return text.replace(UNPRINTABLE, '?')
 }
