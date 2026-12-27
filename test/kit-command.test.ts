@@ -5,7 +5,15 @@
  * tokens, keeps every other stored credential). Through the same command object the CLI runs.
  */
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -168,10 +176,17 @@ const registered = () => {
 }
 
 const run = async (root: string, kit?: string, flags: Record<string, string | boolean> = {}) => {
-  const c = cli(root, kit, flags)
+  // Each CLI run is a new process, so it imports config/auth.ts fresh. One test process caches
+  // the module by its path, so the run happens in a copy at a new path, copied back after.
+  const copy = mkdtempSync(join(tmpdir(), 'sv-auth-kit-run-'))
+  dirs.push(copy)
+  cpSync(root, copy, { recursive: true })
+  const c = cli(copy, kit, flags)
   const result = (await registered().run(c.ctx)) as
     | { exitCode?: number; data?: Record<string, unknown> }
     | undefined
+  rmSync(root, { recursive: true, force: true })
+  cpSync(copy, root, { recursive: true })
   return { ...c, exitCode: result?.exitCode ?? 0, data: result?.data }
 }
 
@@ -366,6 +381,87 @@ describe('auth:kit downgrade fails closed', () => {
     const yes = await createKitCommand(() => answering('basic') as never).run(right.ctx)
     expect(yes?.exitCode ?? 0, right.lines.join('\n')).toBe(0)
     expect(kitOf(root).kit).toBe('basic')
+  })
+})
+
+describe('auth:kit after a downgrade (security review)', () => {
+  it('a run on the kit already written sweeps API tokens made since, and only then', async () => {
+    const root = await app('full')
+    expect((await run(root, 'basic', { confirm: true })).exitCode).toBe(0)
+    // Nothing to sweep: plain "already".
+    expect((await run(root, 'basic')).data).toMatchObject({ changed: false, revokedTokens: 0 })
+    // A token made while the app still ran the old kit (or by a script) is found and revoked.
+    await withStore(root, async (s) => {
+      const ada = await s.findUserByEmail(ADA)
+      if (ada === undefined) throw new Error('no Ada')
+      await s.addToken({
+        id: '00000000-0000-4000-8000-0000000000c1',
+        userId: ada.id,
+        name: 'late',
+        digest: 'late-digest',
+        abilities: ['*'],
+        createdAt: 1,
+        lastUsedAt: null,
+        expiresAt: null,
+      })
+    })
+    const unconfirmed = await run(root, 'basic')
+    expect(unconfirmed.exitCode).toBe(3)
+    expect(count(root, 'personal_access_tokens')).toBe(1)
+    const swept = await run(root, 'basic', { confirm: true })
+    expect(swept.exitCode, swept.text()).toBe(0)
+    expect(swept.data).toMatchObject({ changed: false, revokedTokens: 1 })
+    expect(count(root, 'personal_access_tokens')).toBe(0)
+  })
+
+  it('refuses to count an app with no database (counts would all be zero)', async () => {
+    const root = await app('full')
+    rmSync(join(root, 'config', 'database.ts'))
+    const before = configOf(root)
+    const got = await run(root, 'basic', { confirm: true })
+    expect(got.exitCode).toBe(3)
+    expect(got.text()).toMatch(/in memory/)
+    expect(configOf(root)).toBe(before)
+  })
+
+  it('refuses a file whose features do not load as they read (a second features key)', async () => {
+    const source = `${authConfigSource('full').replace(/\n}\n$/, '')}\n  features: { apiTokens: false },\n}\n`
+    const root = await app('full', source, false)
+    const got = await run(root, 'basic', { confirm: true })
+    expect(got.exitCode).toBe(3)
+    expect(got.text()).toMatch(/does not load as/)
+    expect(configOf(root)).toBe(source)
+  })
+
+  it('never overwrites an edit made while the prompt waited', async () => {
+    const root = await app('full')
+    const file = join(root, 'config', 'auth.ts')
+    const input = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode(this: { isRaw: boolean }, m: boolean) {
+        this.isRaw = m
+        return this
+      },
+      resume(this: { emit: (e: string, b: Buffer) => void }) {
+        setImmediate(() => {
+          writeFileSync(file, `${readFileSync(file, 'utf8')}// edited meanwhile\n`)
+          this.emit('data', Buffer.from('basic\r', 'utf8'))
+        })
+        return this
+      },
+      pause() {
+        return this
+      },
+    })
+    const c = cli(root, 'basic', {}, { interactive: true })
+    const got = await createKitCommand(
+      () => ({ input, output: { write: () => true } }) as never,
+    ).run(c.ctx)
+    expect(got).toMatchObject({ exitCode: 3 })
+    expect(c.lines.join('\n')).toMatch(/changed while this command was waiting/)
+    expect(configOf(root)).toMatch(/edited meanwhile/)
+    expect(kitOf(root).kit).toBe('full')
   })
 })
 

@@ -22,6 +22,20 @@ Kits are presets of the `config/auth.ts` switches: `api` (Sanctum), `headless` (
 - New switches `browserSessions` (routes + service gated) and `screens`; passkeys block derived
   from `APP_URL` when missing (the installer writes `passkeys: true` without one: boot failed).
 
+## Security review (security-reviewer agent, on a9fac41): no critical or high
+
+Fixed on this branch, each with a test:
+- counting refuses an app whose identity would be in memory unless it asks for memory;
+- a run on the kit already written sweeps live API tokens when API tokens are off (after the
+  restart, or after a hand edit), and the restart message says to run it again;
+- every kit switch must load exactly as the text reads, or nothing is written;
+- an entry on the `features {` line is moved below the marker, and non-kit entries must survive;
+- an edit made while the prompt waited is never overwritten;
+- the passkeys hint names the derived relying party and says to pin it in production.
+
+Left: no audit record of a kit switch or of the mass token revoke yet (waits for the shared audit
+helper of feat/auth-recover); a stored-rpId check at boot.
+
 ## Verified (targeted runs only, through capped.cmd; full gate is GitHub CI)
 
 - lint + typecheck clean; kits 14, kit-source, kit-command 19, store contract (memory, SQLite,

@@ -182,6 +182,18 @@ describe('writeKitSource', () => {
     expectReads(edit.source, 'full')
   })
 
+  it('an entry on the brace line is moved below the marker, never commented out', () => {
+    const edit = writeKitSource(
+      'export default {\n  features: { custom: false,\n    twoFactor: true,\n  },\n}\n',
+      kitFeatures('api'),
+      'api',
+    )
+    if (!edit.ok) throw new Error(edit.reason)
+    expectReads(edit.source, 'api')
+    const read = readKitSource(edit.source)
+    expect(read.ok && read.features['custom']).toBe(false)
+  })
+
   it('adds the comma a last entry without one needs', () => {
     const edit = writeKitSource(
       'export default {\n  features: {\n    twoFactor: true\n  },\n}\n',

@@ -24,6 +24,8 @@ export type KitCommandMessage =
   | 'teams_tenancy'
   | 'top_registration'
   | 'unreadable'
+  | 'not_loaded'
+  | 'changed_meanwhile'
   | 'already'
   | 'plan_header'
   | 'plan_on'
@@ -49,6 +51,7 @@ export type KitCommandMessage =
   | 'passkeys_derived'
   | 'screens_changed'
   | 'restart'
+  | 'restart_sweep'
   | 'config_created_kit'
 
 /** The messages of {@link kitMessage}. */
@@ -72,6 +75,10 @@ export const KIT_COMMAND_MESSAGES: Readonly<Record<KitCommandMessage, string>> =
     'config/auth.ts also has a top-level `registration: true`, which keeps public sign-up open. Remove it (the kit sets features.registration), then run this again. Nothing was changed.',
   unreadable:
     'config/auth.ts cannot be edited safely ({reason}). Put this block in its default export by hand, then run node strut auth:kit {kit} again:',
+  not_loaded:
+    "config/auth.ts does not load as the plain object it reads as (features.{key} differs: a later spread, a second features key or code the editor can't follow), so it can't be edited safely. Nothing was changed.",
+  changed_meanwhile:
+    'config/auth.ts changed while this command was waiting, so it was not overwritten. Run node strut auth:kit {kit} again.',
   already: 'Already on the {kit} kit. Nothing to change.',
   plan_header: 'Switching to the {kit} kit:',
   plan_on: '  on:   {keys}',
@@ -104,10 +111,12 @@ export const KIT_COMMAND_MESSAGES: Readonly<Record<KitCommandMessage, string>> =
   written: 'Wrote the {kit} kit to config/auth.ts.',
   migrate: 'Run: node strut migrate',
   passkeys_derived:
-    'Passkeys use APP_URL as the relying party (its host and origin). Add a `passkeys: { rpId, rpName, origins }` block to config/auth.ts to share them across subdomains.',
+    'Passkeys use APP_URL as the relying party ("{rpId}"). A passkey works only for the relying party it was made for, so pin it in production (changing APP_URL later would stop every passkey): add a `passkeys: { rpId, rpName, origins }` block to config/auth.ts.',
   screens_changed:
     'Sign-in screens are now {state}: @strutvane/ui reads this from GET /api/auth/features when it starts.',
   restart: 'Restart the app to apply it.',
+  restart_sweep:
+    'Restart the app to apply it, then run node strut auth:kit {kit} again: it revokes any API token created before the restart.',
   config_created_kit: 'Created config/auth.ts with the {kit} kit.',
 })
 

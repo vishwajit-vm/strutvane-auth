@@ -208,14 +208,7 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
       const tenancy = tenancyOn(await tenancySettings(undefined, root))
       const source = readFileSync(file, 'utf8')
       const read = readKitSource(source)
-      // The file's text is the truth for what it sets: it is what gets edited, and the reader
-      // accepts only literal true/false entries (no spread, no expression), so it loads as it
-      // reads. The loaded config fills in the keys the literal leaves out (engine defaults).
-      // Reading the text also keeps a second run in one process honest: Node caches the
-      // imported module, the text is read fresh.
-      const current = writtenFeatures(
-        read.ok ? { ...cfg, features: { ...cfg.features, ...read.features } } : cfg,
-      )
+      const current = writtenFeatures(cfg)
       const recorded = read.ok ? read.kit : undefined
       const topRegistration = cfg.registration === true
       if (requested === undefined)
@@ -235,15 +228,36 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         return { exitCode: 3, data: { kit: requested, manual: true } }
       }
       if (!read.ok) return manual(read.reason)
+      // The literal edited must be the one that runs: a later spread, a second `features` key, a
+      // getter, or text the scanner misread would make the edit (and the status) a lie. Every
+      // switch must load exactly as the text reads, or nothing is written.
+      const loaded = (cfg.features ?? {}) as Readonly<Record<string, unknown>>
+      const mismatch = KIT_FEATURE_KEYS.find((key) => loaded[key] !== read.features[key])
+      if (mismatch !== undefined) {
+        ctx.out.warn(kitMessage('not_loaded', { key: mismatch }))
+        return { exitCode: 3 }
+      }
       if (topRegistration && !plan.features.registration) {
         ctx.out.warn(kitMessage('top_registration'))
         return { exitCode: 3 }
       }
       const edit = writeKitSource(source, plan.features, requested)
       if (!edit.ok) return manual(edit.reason)
-      if (!edit.changed) {
+      const already = {
+        data: { kit: requested, changed: false, enabled: [], disabled: [], kept: [] },
+      }
+      // With API tokens off, every run counts live tokens, so a run after the restart (or after
+      // a hand edit to apiTokens: false) sweeps tokens made in between: they would revive the
+      // day API tokens turn on again.
+      const counts = plan.disabled.some((k) => COUNTED.has(k)) || !plan.features.apiTokens
+      if (!edit.changed && !counts) {
         ctx.out.success(kitMessage('already', { kit: requested }))
-        return { data: { kit: requested, changed: false, enabled: [], disabled: [], kept: [] } }
+        return already
+      }
+      if (!edit.changed) {
+        const swept = await downgrade(ctx, root, cfg, current, plan, terminal, false)
+        if (swept.outcome !== undefined) return swept.outcome
+        return { data: { ...already.data, revokedTokens: swept.revoked } }
       }
       ctx.out.info(kitMessage('plan_header', { kit: requested }))
       if (plan.enabled.length > 0)
@@ -257,8 +271,8 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
       if (tenancy && !plan.features.teams) ctx.out.info(kitMessage('teams_tenancy'))
 
       let revokedTokens = 0
-      if (plan.disabled.some((k) => COUNTED.has(k))) {
-        const result = await downgrade(ctx, root, current, plan, terminal)
+      if (counts) {
+        const result = await downgrade(ctx, root, cfg, current, plan, terminal, true)
         if (result.outcome !== undefined) return result.outcome
         revokedTokens = result.revoked
       } else if (plan.disabled.length > 0) {
@@ -277,6 +291,11 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         return { data: { kit: requested, changed: false, pretend: true } }
       }
 
+      // A prompt can wait as long as the operator does: never overwrite an edit made meanwhile.
+      if (readFileSync(file, 'utf8') !== source) {
+        ctx.out.warn(kitMessage('changed_meanwhile', { kit: requested }))
+        return { exitCode: 3, data: { kit: requested, changed: false, revokedTokens } }
+      }
       replaceFile(file, edit.source)
       ctx.out.success(kitMessage('written', { kit: requested }))
       let migrations: readonly string[] = []
@@ -288,10 +307,12 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         if (migrations.length > 0) ctx.out.info(kitMessage('migrate'))
       }
       if (plan.enabled.includes('passkeys') && cfg.passkeys === undefined)
-        ctx.out.info(kitMessage('passkeys_derived'))
+        ctx.out.info(kitMessage('passkeys_derived', { rpId: rpIdOf(project.appUrl) }))
       if (plan.enabled.includes('screens') || plan.disabled.includes('screens'))
         ctx.out.info(kitMessage('screens_changed', { state: plan.features.screens ? 'on' : 'off' }))
-      ctx.out.info(kitMessage('restart'))
+      ctx.out.info(
+        kitMessage(plan.features.apiTokens ? 'restart' : 'restart_sweep', { kit: requested }),
+      )
       return {
         data: {
           kit: requested,
@@ -307,24 +328,46 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
   }
 }
 
+/** The relying party id passkeys get from `APP_URL` (shown so it can be pinned). */
+const rpIdOf = (appUrl: string): string => {
+  try {
+    return new URL(appUrl).hostname
+  } catch {
+    return appUrl
+  }
+}
+
 /**
- * The downgrade steps that need the database: count, refuse what must be refused, show the
- * impact, stop on `--pretend`, confirm, revoke tokens. `outcome` set means "stop with this".
+ * The steps that need the database: count, refuse what must be refused, show the impact, stop on
+ * `--pretend`, confirm, revoke tokens. `outcome` set means "stop with this". `changing` is false
+ * for a run on the kit already written, which only sweeps live API tokens.
  */
 async function downgrade(
   ctx: AuthCommandContext,
   root: string,
+  cfg: AuthConfig,
   current: KitFeatures,
   plan: ReturnType<typeof planKitSwitch>,
   terminal: () => PromptTerminal,
+  changing: boolean,
 ): Promise<{ readonly outcome?: Outcome; readonly revoked: number }> {
-  // An in-memory app keeps nothing between runs, so its counts are all zero (and honest).
-  const idp = await openIdentityAdmin({ root, allowMemory: true })
+  // Counts from a fresh in-memory store are all zero whatever the real database holds, which
+  // would wave through a downgrade that strands accounts. So memory is accepted only when the
+  // app asks for it (`session.driver: 'memory'`); otherwise openIdentityAdmin refuses and says
+  // how to configure the database.
+  const idp = await openIdentityAdmin({ root, allowMemory: cfg.session?.driver === 'memory' })
   try {
     const impact = await idp.kitImpact({ before: ways(current), after: ways(plan.features) })
     if (impact === undefined) {
       ctx.out.warn(kitMessage('impact_unavailable'))
       return { outcome: { exitCode: 3 }, revoked: 0 }
+    }
+    if (!changing && impact.liveTokens === 0) {
+      ctx.out.success(kitMessage('already', { kit: plan.target }))
+      return {
+        outcome: { data: { kit: plan.target, changed: false, revokedTokens: 0 } },
+        revoked: 0,
+      }
     }
     const off = new Set(plan.disabled)
     if (off.has('teams') && impact.teams > 0) {
@@ -344,7 +387,7 @@ async function downgrade(
       ctx.out.info(kitMessage('impact_passkeys', { count: impact.passkeyUsers }))
       kept.push(kitMessage('purge_passkeys'))
     }
-    const revokes = off.has('apiTokens') && impact.liveTokens > 0
+    const revokes = !plan.features.apiTokens && impact.liveTokens > 0
     if (revokes) ctx.out.warn(kitMessage('impact_tokens', { count: impact.liveTokens }))
     if (kept.length > 0) {
       ctx.out.info(kitMessage('kept_data'))
@@ -364,7 +407,7 @@ async function downgrade(
     }
     // Revoke first, write the switch after: a failure in between leaves fewer live credentials,
     // never a switch turned off over tokens that would revive when it turns on again.
-    if (off.has('apiTokens')) {
+    if (revokes) {
       const revoked = await idp.revokeAllTokens()
       if (revoked === undefined) {
         ctx.out.warn(kitMessage('impact_unavailable'))

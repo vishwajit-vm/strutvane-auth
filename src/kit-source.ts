@@ -481,10 +481,14 @@ export function writeKitSource(
         }
         const line = kitMarker(kit)
         if (block.marker === undefined) {
+          // An entry on the brace's own line moves to the next line: the marker is a line
+          // comment and would otherwise swallow it.
+          const lineEnd = source.indexOf('\n', block.open)
+          const rest = source.slice(block.open + 1, lineEnd === -1 ? source.length : lineEnd)
           splices.push({
             start: block.open + 1,
             end: block.open + 1,
-            text: `${eol}${entryIndent}${line}`,
+            text: `${eol}${entryIndent}${line}${rest.trim() === '' ? '' : `${eol}${entryIndent}`}`,
           })
         } else if (source.slice(block.marker.start, block.marker.end).trimEnd() !== line) {
           splices.push({ start: block.marker.start, end: block.marker.end, text: line })
@@ -499,6 +503,19 @@ export function writeKitSource(
     for (const key of KIT_FEATURE_KEYS)
       if (check.features[key] !== features[key])
         return { ok: false, reason: 'the edited file did not read back as expected' }
+    // Entries that are not kit switches must survive exactly as they were.
+    const before = readKitSource(source)
+    const kitKeys: ReadonlySet<string> = new Set(KIT_FEATURE_KEYS)
+    if (before.ok) {
+      const others = (f: Readonly<Record<string, boolean>>) =>
+        JSON.stringify(
+          Object.entries(f)
+            .filter(([k]) => !kitKeys.has(k))
+            .sort(),
+        )
+      if (others(before.features) !== others(check.features))
+        return { ok: false, reason: 'the edited file did not keep its other entries' }
+    }
     return { ok: true, source: edited, changed: edited !== source }
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : 'unreadable source' }
