@@ -24,7 +24,6 @@ export type KitCommandMessage =
   | 'teams_tenancy'
   | 'top_registration'
   | 'unreadable'
-  | 'not_loaded'
   | 'already'
   | 'plan_header'
   | 'plan_on'
@@ -73,8 +72,6 @@ export const KIT_COMMAND_MESSAGES: Readonly<Record<KitCommandMessage, string>> =
     'config/auth.ts also has a top-level `registration: true`, which keeps public sign-up open. Remove it (the kit sets features.registration), then run this again. Nothing was changed.',
   unreadable:
     'config/auth.ts cannot be edited safely ({reason}). Put this block in its default export by hand, then run node strut auth:kit {kit} again:',
-  not_loaded:
-    "config/auth.ts does not load as the plain object it reads as (features.{key} differs), so it can't be edited safely. Nothing was changed.",
   already: 'Already on the {kit} kit. Nothing to change.',
   plan_header: 'Switching to the {kit} kit:',
   plan_on: '  on:   {keys}',

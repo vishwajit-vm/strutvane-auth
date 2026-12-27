@@ -273,7 +273,7 @@ The provider connects to the app only through the framework kernel (container to
     await idp.close()
   }
   ```
-- **Commands:** `node strut add auth` installs the package; then `install:auth` (registers the provider, copies the migrations, writes `config/auth.ts` if missing), `auth:migration` (copies the migrations), `auth:user:create --email <email> [--name] [--role <role>]… [--verified] [--password-env VAR]` (an account that can sign in: `--role` gives it roles from `config/auth.ts`, an unknown one is refused before anything is written; `--verified` marks the email as confirmed, so email verification does not hold its first sign-in, and without it the command says so; `--name` defaults to the part before the @; the password is asked twice, hidden, in a terminal or read from that environment variable, never a flag), `auth:user:password <email>` (below), `auth:token:create <email> --name <name> [--ability <pattern>]… [--expires-in-days N] [--team <slug|id>]` (a personal access token from the server, like Sanctum's `createToken`: the same rules as the settings route, printed once on its own line, or as `data.plainText` with `--json`; `--team` binds it to one of the account's teams, see API tokens), `auth:token:list <email>` (ids, names, abilities, bound team, dates; never a token), `auth:token:revoke <email> <id>`, `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role` (teams only: listed by `node strut list` only when `config/tenancy.ts` says `enabled: true`, and in an app with teams off they change nothing, exit 3 and say how to turn teams on: `features.teams: true` in `config/auth.ts` and `enabled: true` in `config/tenancy.ts`). In a teams app `auth:user:create` says when the new account is in no team yet.
+- **Commands:** `node strut add auth` installs the package; then `install:auth [--kit <kit>]` (registers the provider, copies the migrations, writes `config/auth.ts` for the kit if missing), `auth:kit [kit]` (see Auth kits), `auth:migration` (copies the migrations), `auth:user:create --email <email> [--name] [--role <role>]… [--verified] [--password-env VAR]` (an account that can sign in: `--role` gives it roles from `config/auth.ts`, an unknown one is refused before anything is written; `--verified` marks the email as confirmed, so email verification does not hold its first sign-in, and without it the command says so; `--name` defaults to the part before the @; the password is asked twice, hidden, in a terminal or read from that environment variable, never a flag), `auth:user:password <email>` (below), `auth:token:create <email> --name <name> [--ability <pattern>]… [--expires-in-days N] [--team <slug|id>]` (a personal access token from the server, like Sanctum's `createToken`: the same rules as the settings route, printed once on its own line, or as `data.plainText` with `--json`; `--team` binds it to one of the account's teams, see API tokens), `auth:token:list <email>` (ids, names, abilities, bound team, dates; never a token), `auth:token:revoke <email> <id>`, `tenant:create --name --slug --owner <email>` and `tenant:member:add --tenant <slug> --email --role` (teams only: listed by `node strut list` only when `config/tenancy.ts` says `enabled: true`, and in an app with teams off they change nothing, exit 3 and say how to turn teams on: `features.teams: true` in `config/auth.ts` and `enabled: true` in `config/tenancy.ts`). In a teams app `auth:user:create` says when the new account is in no team yet.
 - **Set a password: `node strut auth:user:password <email>`** (or `--email <email>`). For an account that already exists, for example the first admin whose one-time password was never shown, or anyone locked out of a local app:
 
   ```text
@@ -286,6 +286,42 @@ The provider connects to the app only through the framework kernel (container to
   - **What changes with it:** every session of the account (remembered sign-ins too) and every personal access token is revoked, as are outstanding reset and email links and remembered devices, so other devices are signed out; a password lockout on the account is lifted; `auth.password.changed` is published with `via: 'system'` and the owner gets the `password-changed` mail (`via: 'system'`) listing what was removed. Passkeys and the authenticator app (TOTP) stay: the operator knows the new password too, so the second factor still has to stand behind it.
   - **Exit codes:** 2 usage (no email, an empty variable, no terminal), 3 refused (unknown email, a refused password, the two entries differ, an app that keeps accounts in memory), 5 database unreachable, 130 cancelled (Ctrl+C).
   - Native engine only (the deprecated Better Auth identity uses its password reset). There is no "must change at next sign-in" flag yet (forced password change, #29).
+
+## Auth kits: pick what you need, switch later
+
+An app picks one of four kits: presets of the sign-in switches in `config/auth.ts` (RFC-0030). A kit is a starting point, not a mode: auth only ever reads the switches. The table is data in `@strutvane/auth/kits` (`AUTH_KITS`, `kitFeatures(kit, answers)`), which the installer reads too.
+
+| Switch | `api` (Sanctum) | `headless` (Fortify) | `basic` (Breeze) | `full` (Jetstream, default) |
+|---|---|---|---|---|
+| password | on | sign-in method | sign-in method | sign-in method |
+| emailLink | off | sign-in method | sign-in method | sign-in method |
+| registration | off | asked (off) | asked (off) | asked (off) |
+| emailVerification | off | on | on | on |
+| passwordConfirmation | on | on | on | on |
+| twoFactor | off | on | off | on |
+| passkeys | off | on | off | on |
+| apiTokens | on | on | off | on |
+| browserSessions | off | on | off | on |
+| teams | off | asked (off) | off | asked (off) |
+| impersonation | off | off | off | off |
+| screens | off | off | on | on |
+
+"Asked" switches stay off unless you say yes (public sign-up and teams are never opened by default). "Sign-in method" is password, email links or both (default: password). Teams also follow `config/tenancy.ts`: tenancy on turns teams on whatever the kit says.
+
+```bash
+node strut install:auth --kit api     # a new config/auth.ts with the api kit (default: full)
+node strut auth:kit                   # which kit, which switches, what overrides them
+node strut auth:kit full              # switch up: writes the switches, copies missing migrations
+node strut auth:kit basic --pretend   # switch down: the plan and what it affects, nothing changed
+node strut auth:kit basic --confirm   # switch down outside a terminal (in one, you type the kit name)
+```
+
+- **Only the `features` object changes**, value by value, with a marker comment naming the kit; every other line of the file stays. A file it can't edit safely (a spread, an expression) is left alone and the block to paste is printed.
+- **Switching down fails closed.** It counts what is affected first, and refuses (changing nothing) when teams exist and teams would turn off, or when any account would be left with no way to sign in. Two-factor secrets and passkeys are kept, unused, so switching back restores them; the statements that would delete them are printed for you to run after a backup. API tokens are revoked when API tokens turn off, because a token left in place would work again the day they turn back on.
+- **Switches you changed by hand are kept** (and listed) unless you pass `--reset-custom`. A switch the kit leaves to you (sign-up, teams, the sign-in method) keeps its value.
+- **`GET {api}/auth/features`** answers which features are on (booleans, the same for every caller; teams only when they are served; a `recoveryHint` naming `node strut auth:recover` only under `APP_ENV=local` or `development`). `@strutvane/ui` reads it to pick its screens; `screens: false` means the app brings its own.
+- **New switches:** `browserSessions` (the sessions page, `/user/sessions` and `/user/other-sessions`; on by default, so older apps keep it) and `screens` (read by ui only). `passkeys` no longer needs a `passkeys` block: without one the relying party is `APP_URL` (its host and origin).
+- Exit codes: 2 unknown kit, 3 refused or not confirmed, 5 database unreachable, 130 cancelled.
 
 ## Migrating from v1 (Better Auth → native)
 

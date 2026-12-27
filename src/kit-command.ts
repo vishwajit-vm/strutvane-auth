@@ -206,9 +206,16 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
       const project = await loadAuthProject(root)
       const cfg = project.auth
       const tenancy = tenancyOn(await tenancySettings(undefined, root))
-      const current = writtenFeatures(cfg)
       const source = readFileSync(file, 'utf8')
       const read = readKitSource(source)
+      // The file's text is the truth for what it sets: it is what gets edited, and the reader
+      // accepts only literal true/false entries (no spread, no expression), so it loads as it
+      // reads. The loaded config fills in the keys the literal leaves out (engine defaults).
+      // Reading the text also keeps a second run in one process honest: Node caches the
+      // imported module, the text is read fresh.
+      const current = writtenFeatures(
+        read.ok ? { ...cfg, features: { ...cfg.features, ...read.features } } : cfg,
+      )
       const recorded = read.ok ? read.kit : undefined
       const topRegistration = cfg.registration === true
       if (requested === undefined)
@@ -228,16 +235,6 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         return { exitCode: 3, data: { kit: requested, manual: true } }
       }
       if (!read.ok) return manual(read.reason)
-      // The file must load as what it reads as: a spread or an import could change a value.
-      const mismatch = Object.entries(read.features).find(
-        ([key, value]) =>
-          (KIT_FEATURE_KEYS as readonly string[]).includes(key) &&
-          current[key as KitFeature] !== value,
-      )
-      if (mismatch) {
-        ctx.out.warn(kitMessage('not_loaded', { key: mismatch[0] }))
-        return { exitCode: 3 }
-      }
       if (topRegistration && !plan.features.registration) {
         ctx.out.warn(kitMessage('top_registration'))
         return { exitCode: 3 }

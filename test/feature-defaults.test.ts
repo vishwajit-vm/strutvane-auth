@@ -20,7 +20,10 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true })
 })
 
-/** The defaults when config/auth.ts says nothing: password sign-in and confirmation only. */
+/**
+ * The defaults when config/auth.ts says nothing: password sign-in, confirmation and the browser
+ * sessions page (on by default since RFC-0030, so older apps keep it).
+ */
 const ALL_OFF = Object.freeze({
   password: true,
   registration: false,
@@ -32,6 +35,7 @@ const ALL_OFF = Object.freeze({
   apiTokens: false,
   teams: false,
   impersonation: false,
+  browserSessions: true,
 })
 
 /** Every engine route, as the engine knows it (independent of which features are on). */

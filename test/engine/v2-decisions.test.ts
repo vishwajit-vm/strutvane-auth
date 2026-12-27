@@ -112,6 +112,8 @@ describe('#25/#107: feature switches', () => {
       apiTokens: false,
       teams: false,
       impersonation: false,
+      // RFC-0030: on by default, so apps from before the switch keep the sessions page.
+      browserSessions: true,
     })
   })
 
