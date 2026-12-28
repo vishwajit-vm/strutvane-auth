@@ -12,7 +12,8 @@
  *   rows the other transaction left; inside an app transaction it is not retried;
  * - auth#40: every other store transaction (single-use takes, role and recovery-code replacement,
  *   team creation, role renames, counter increments) picked as a deadlock victim the same way is
- *   retried, with the other writer rolling back and committing, and decides from what it left;
+ *   retried, with the other writer rolling back and committing, and decides from what it left; the
+ *   credentials epoch (one row lock, never a victim on its own) rises once per call;
  * - `createAppIdentity` from the skeleton's flat config/database.ts, with the password only in the
  *   environment the app booted with (not in `process.env`, N-02): a persistent store, a sign-in,
  *   and a second instance that sees the account; never an in-memory fallback.
@@ -739,6 +740,53 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
       const expected = end === 'COMMIT' ? 14 : 4
       expect(outcome.value).toBe(expected)
       expect(await mysqlCounterStore(db, clock).get(key)).toBe(expected)
+    }
+  })
+
+  /**
+   * auth#40: `bumpCredentialsEpoch` runs in the retry helper like every store transaction, but on
+   * its own it holds a single row lock (an `UPDATE` by primary key, then a plain read), so it
+   * cannot close a lock cycle: there is no forced-deadlock test for it (the unit suite proves the
+   * wiring). Measured here instead, on the real servers, is what the epoch promises: a bump that
+   * waits behind another writer's lock still raises the epoch once, from what that writer left, and
+   * parallel bumps each read their own value.
+   */
+  test('auth#40: bumpCredentialsEpoch raises the epoch exactly once per call, behind a lock and in parallel', async () => {
+    for (const end of ENDS) {
+      await wipe()
+      const store = mysqlAuthStore(db)
+      const userId = await userWithPasskeys(store, `epoch-${end}@acme.test`, 0, true)
+      expect(await store.bumpCredentialsEpoch?.(userId)).toBe(1)
+      // The other writer holds a shared lock on the user, the store's UPDATE waits for the
+      // exclusive one, then the other writer upgrades its own lock. MySQL 8.4 and MariaDB 11.4
+      // grant the upgrade (the store holds nothing yet), so no deadlock: the store runs once.
+      const { outcome, attempts } = await forcedDeadlock('epoch', end, {
+        hold: (o) =>
+          o.query('SELECT id FROM users WHERE id = ? LOCK IN SHARE MODE', [Number(userId)]),
+        start: async (c) => mysqlAuthStore(c).bumpCredentialsEpoch?.(userId),
+        close: (o) => o.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [Number(userId)]),
+        commit: (o) =>
+          o.query('UPDATE users SET credentials_epoch = credentials_epoch + 10 WHERE id = ?', [
+            Number(userId),
+          ]),
+      })
+      expect(outcome.error).toBeUndefined()
+      expect(attempts).toBe(1)
+      // The bump lands on what the other writer committed, and its read sees that bump.
+      const expected = end === 'COMMIT' ? 12 : 2
+      expect(outcome.value).toBe(expected)
+
+      // Parallel bumps on separate connections: every call gets its own, distinct epoch.
+      const instances = await Promise.all(Array.from({ length: 6 }, () => open()))
+      const bumps = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          mysqlAuthStore(instances[i % instances.length] ?? db).bumpCredentialsEpoch?.(userId),
+        ),
+      )
+      expect([...bumps].sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual(
+        Array.from({ length: 12 }, (_, i) => expected + 1 + i),
+      )
+      expect(await store.bumpCredentialsEpoch?.(userId)).toBe(expected + 13)
     }
   })
 

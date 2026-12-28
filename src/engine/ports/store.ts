@@ -39,7 +39,8 @@
  *   and the shared counter's `increment` also run as one transaction that InnoDB can pick as a
  *   deadlock victim. Each one only writes its own rows and decides from what it reads inside the
  *   attempt, so the store retries it as a whole like the guards, with the same limits and the same
- *   rule: outside an app transaction only.
+ *   rule: outside an app transaction only. `bumpCredentialsEpoch` (one row lock, so not a victim
+ *   on its own) runs in the same helper, so every MySQL store transaction follows one rule.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.

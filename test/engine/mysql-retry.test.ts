@@ -171,6 +171,20 @@ const CASES: readonly Case[] = [
     ],
     result: 5,
   },
+  {
+    name: 'bumpCredentialsEpoch: the rolled-back +1 is applied once, and the read follows it',
+    call: async (s) => s.bumpCredentialsEpoch?.('7'),
+    fail: 'SELECT `credentials_epoch` FROM',
+    reply: (q) =>
+      q.startsWith('SELECT') ? { rows: [{ credentials_epoch: 3 }] } : { rowsAffected: 1 },
+    statements: [
+      '1: UPDATE `users` SET',
+      '1: SELECT `credentials_epoch` FROM',
+      '2: UPDATE `users` SET',
+      '2: SELECT `credentials_epoch` FROM',
+    ],
+    result: 3,
+  },
 ]
 
 /**

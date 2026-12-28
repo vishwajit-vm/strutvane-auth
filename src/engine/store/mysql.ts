@@ -24,7 +24,8 @@
  * - "another way to sign in remains" (auth#35): a transaction that locks the user's `users` row
  *   and their passkey rows (locking reads, which always see the latest commit), so two removals
  *   of one user's passkeys are serialised;
- * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
+ * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked;
+ * - the credentials epoch: an `UPDATE` (+1), then a read of the row it just locked.
  *
  * **Every transaction here runs in {@link transactionWithRetry}** (the guards since auth#38, the
  * rest since auth#40): when InnoDB picks it as a deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the
@@ -506,8 +507,10 @@ export function mysqlAuthStore(
       if (key === undefined) return undefined
       try {
         // No RETURNING in MySQL: the UPDATE locks the row until the transaction ends, so the read
-        // after it sees this bump and no other.
-        return await db.transaction(async () => {
+        // after it sees this bump and no other. On its own it holds that one row lock, so it never
+        // closes a lock cycle; it still runs in the retry helper like every transaction here
+        // (auth#40): if a deadlock ever rolls it back, the +1 is gone and the retry adds it once.
+        return await transactionWithRetry(db, async () => {
           const changed = await run(
             sql`UPDATE ${id('users')} SET ${id(EPOCH_COLUMN)} = COALESCE(${id(EPOCH_COLUMN)}, 0) + 1 WHERE ${id('id')} = ${key}`,
           )
