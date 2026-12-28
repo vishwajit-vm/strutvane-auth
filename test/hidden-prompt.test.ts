@@ -5,7 +5,7 @@
  */
 import { EventEmitter } from 'node:events'
 import { describe, expect, test } from 'vitest'
-import { canPromptHidden, PromptAborted, readHidden } from '../src/hidden-prompt.ts'
+import { canPromptHidden, PromptAborted, readHidden, readVisible } from '../src/hidden-prompt.ts'
 
 class FakeTty extends EventEmitter {
   isTTY: boolean | undefined = true
@@ -113,5 +113,35 @@ describe('readHidden', () => {
     expect(canPromptHidden(broken)).toBe(true)
     await expect(readHidden('? ', broken.terminal)).rejects.toThrow(/not a real terminal/)
     expect(broken.listenerCount('data')).toBe(0)
+  })
+})
+
+describe('readVisible (auth:kit confirmations)', () => {
+  test('echoes what is typed, Backspace erases on screen, the terminal is restored', async () => {
+    const tty = new FakeTty()
+    const answer = readVisible('Type "basic" to confirm: ', tty.terminal)
+    tty.type('basx', '\x7f', 'ic', '\r')
+    expect(await answer).toBe('basic')
+    expect(tty.written).toEqual([
+      'Type "basic" to confirm: ',
+      'b',
+      'a',
+      's',
+      'x',
+      '\b \b',
+      'i',
+      'c',
+      '\n',
+    ])
+    expect(tty.rawModes).toEqual([true, false])
+    settled(tty)
+  })
+
+  test('Ctrl+C cancels like the hidden prompt', async () => {
+    const tty = new FakeTty()
+    const answer = readVisible('? ', tty.terminal)
+    tty.type('\x03')
+    await expect(answer).rejects.toBeInstanceOf(PromptAborted)
+    settled(tty)
   })
 })

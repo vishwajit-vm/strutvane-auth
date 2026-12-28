@@ -1,3 +1,5 @@
+# feat/auth-kits: auth kits for @strutvane/auth (RFC-0030, accepted: decision #150, hub#78)
+
 # fix/test-cleanup: auth's test runs leave no temp folders, containers or volumes (2026-12-15)
 
 Branch off `origin/main` ee22043. PR to `main`, not merged. Test-only: no changeset.
@@ -32,50 +34,95 @@ new store-contract helpers).
 
 # feat/auth-recover: `node strut auth:recover` (RFC-0030 §5), PR #44 (2026-12-28)
 
-Held for the lead's decision on RFC-0030 (hub#78). Do not merge before that. Do not run
-`changeset version` here.
+Kits are presets of the `config/auth.ts` switches: `api` (Sanctum), `headless` (Fortify),
+`basic` (Breeze), `full` (Jetstream, default). Auth reads only the switches, never the kit name.
 
 ## Done
 
-- `auth:recover`: list admins or a team's owners, reset a password, create an admin, reset second
-  factors, sign out everywhere; audit record through the framework log (`recover-audit.ts`).
-- Admin commands boot the app for its mailer and event bus (`identity/app-ports.ts`).
-- Credentials epoch checked on every request (migration `add_credentials_epoch_columns`).
-- Hardening after the security review:
-  - **Pending and late enrollments.** A second-factor reset also deletes passkey registration
-    challenges. Every enrollment (TOTP setup and confirmation, recovery codes, passkey
-    registration) checks after its write that its session still stands (`core/enrollment.ts`,
-    `sessionStanding`, `keepEnrollment`). If not, the enrollment is undone and the request answers
-    `unauthenticated`.
-    - A passkey taken back after a real revocation also signs the account out again: sessions are
-      deleted and the epoch is raised, which retires tokens.
-    - A rotation by the user's own request (a team switch) only fails the enrollment; nobody is
-      signed out and no token is retired.
-    - A confirmation never confirms a secret set up after the reset. It compares its own
-      `confirmedAt` with a tolerance under 1 s, for `timestamp` columns without fractional seconds.
-  - **Root.** Every command that opens the app's database refuses to run as root unless
-    `--allow-root`, through one helper (`refuseRoot`, `ALLOW_ROOT_FLAG` in `command-support.ts`).
-  - **`--password-env`.** A NAME that a `.env` or `.env.*` file defines is refused
-    (`env-file-names.ts`). It drops a byte order mark, matches file names in any case, and on
-    Windows matches variable names in any case.
-  - **Audit file.** Written by the framework's log driver; auth opens no file itself.
+- `src/kits.ts` (subpath `@strutvane/auth/kits`): the table as data (`AUTH_KITS`), `kitFeatures`
+  (answers for registration / teams / sign-in method; asked switches default off), `kitsMatching`,
+  `planKitSwitch` (asked switches keep their value; hand-changed ones are kept unless
+  `resetCustom`).
+- `src/kit-source.ts`: edits only the `features` object of `config/auth.ts` (literal true/false
+  entries, a marker comment); refuses spreads, expressions, duplicates; keeps CRLF; never throws
+  (fuzzed in `test/kit-source.test.ts`).
+- `src/kit-command.ts` `auth:kit` (registered in `commands.ts` with one line, wrapped by
+  `guardedCommand`): status; upgrade copies missing migrations; downgrade counts through
+  `IdentityAdmin.kitImpact` (`store.credentialImpact`, one SQL query per engine), refuses teams
+  data and stranded accounts, revokes tokens before writing (`kitSwitch.revokeAllTokens`), needs
+  `--confirm` or a typed kit name (`readVisible`), atomic file replace.
+- `install:auth --kit`; `authConfigSource(kit)` replaces the old hand-written default.
+- `GET {api}/auth/features` (`src/features-report.ts`, provider case).
+- New switches `browserSessions` (routes + service gated) and `screens`; passkeys block derived
+  from `APP_URL` when missing (the installer writes `passkeys: true` without one: boot failed).
 
-## Left open
+## Security review (security-reviewer agent, on a9fac41): no critical or high
 
-- The framework's safe-file guard (framework PR #74): raise auth's framework floor once framework
-  0.5.9+ ships.
-- On a store without credentials epochs, an API token created from a session that existed only
-  while a passkey was being taken back is not revoked.
-- A fresh sign-in in the same browser during a passkey registration reads as a revocation, so the
-  account is signed out once (documented in `core/enrollment.ts`).
-- With Better Auth identity, `auth:migration` opens the database but has no root check.
-- `install:auth` and `auth:migration` keep no root check: they only write project source files.
+Fixed on this branch, each with a test:
+- counting refuses an app whose identity would be in memory unless it asks for memory;
+- a run on the kit already written sweeps live API tokens when API tokens are off (after the
+  restart, or after a hand edit), and the restart message says to run it again;
+- every kit switch must load exactly as the text reads, or nothing is written;
+- an entry on the `features {` line is moved below the marker, and non-kit entries must survive;
+- an edit made while the prompt waited is never overwritten;
+- the passkeys hint names the derived relying party and says to pin it in production.
+
+Left: no audit-file record of a kit switch or of the mass token revoke yet (see "Left" below); a
+stored-rpId check at boot.
+
+## Verified (targeted runs only, through capped.cmd; full gate is GitHub CI)
+
+- lint + typecheck clean; kits 14, kit-source, kit-command 19, store contract (memory, SQLite,
+  PGlite), features endpoint 4, kit-switch (3 stores), hidden-prompt, provider-v2, v2-decisions,
+  feature-defaults and the other affected files: all passed (agent-reported).
+
+## Merged with main (auth#44, `auth:recover`, 83bb33f), 2026-12-28
+
+Both features stay complete. auth#44 brought `auth:recover`, the credentials epoch, enrollment
+revocation (`core/enrollment.ts`), the shared command plumbing (`command-support.ts`), the root
+rule and the `--password-env` `.env` check.
+- `auth:kit` uses the same root rule (`refuseRoot`, `ALLOW_ROOT_FLAG`): it opens the database on a
+  downgrade.
+- One copy of each helper: `guardedCommand` moved into `command-support.ts` next to `guarded`;
+  `kit-command.ts` uses the shared `processTerminal`, and its `AuthCommand` types now come from
+  `command-support.ts`.
+- `admin.ts` has both `kitImpact` / `revokeAllTokens` and `recovery()`; `close()` waits for mail
+  (from main).
+- `provider.ts` keeps `featuresReport`; the event sink now comes from `identity/app-ports.ts`.
+- After the merge review: a downgrade prints the target database and `APP_ENV` (`IdentityAdmin.target()`,
+  shared with `auth:recover`) before the impact and the confirm; the bulk token revoke boots the
+  app's ports (`bootAppPorts`) so `token.revoked` events reach the app's listeners, and says so
+  when the app could not be booted; the purge SQL hint points to `auth:recover --reset-2fa` for a
+  per-account reset with events and an audit record.
+
+## Left (and why)
+
+- Teams follow tenancy: `config/tenancy.ts` turns teams on; `auth:kit` cannot change tenancy
+  (it is the framework's). The status says so.
+- Upgrades copy missing migrations and print `node strut migrate`: add-on commands cannot call
+  other CLI commands, and running migrations here would duplicate migrate's production guard.
+- ui gating of screens: ui must read `GET /auth/features` (strutvane-ui change).
+- The audit record of an `auth:kit` run (RFC-0030 §2.1 step 5): `auth:recover`'s writer
+  (`recover-audit.ts`) is now on main, but its record shape is recovery-specific. Generalising
+  it so both commands share one writer is a follow-up.
+- A top-level `registration: true` is not edited: `auth:kit` refuses and says to remove it.
+- A token created between `revokeAllTokens` and the file write survives (the app is still on
+  the old kit then); a second `auth:kit` run revokes nothing new because the switch is off. Restart
+  the app after a downgrade.
+
+## Next
+
+- CI on the PR (Linux, Windows, macOS); fix anything the full suite finds.
+- The coordinator gates this branch 3x, then versions both changesets (auth-recover and the
+  kits) into one auth release. Do not run `changeset version` here.
+- The installer (create-strutvane `feat/auth-choice`) consumes `@strutvane/auth/kits` once this
+  is released.
 
 ## How to verify
 
 ```
 npm ci && npm run ci
-npx vitest run test/engine/enrollment-revocation.test.ts test/command-guards.test.ts test/env-file-names.test.ts test/recover-command.test.ts
+npx vitest run test/kit-command.test.ts test/kits.test.ts test/kit-source.test.ts test/command-guards.test.ts test/recover-command.test.ts test/engine/enrollment-revocation.test.ts
 ```
 
 `npm run test:integration` needs Docker (PostgreSQL 18, MySQL 8.4, MariaDB 11.4).

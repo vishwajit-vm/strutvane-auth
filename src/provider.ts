@@ -9,7 +9,7 @@
  * - on `http.onRequest` (handler `auth.identity`), resolves the actor (and tenant, with
  *   tenancy on) for every request, and answers the auth endpoints itself:
  *   `POST {api}/auth/sign-up`, `POST {api}/auth/sign-in`, `POST {api}/auth/sign-out`,
- *   `GET {api}/auth/me`, and for tenancy `POST|GET {api}/auth/tenants` and
+ *   `GET {api}/auth/me`, `GET {api}/auth/features` (public booleans for ui, RFC-0030 §3.3), and for tenancy `POST|GET {api}/auth/tenants` and
  *   `POST {api}/auth/switch-tenant` (members only; the creator becomes `owner`);
  * - enforces policy field rules: `resource.serialize` drops fields the actor may not read and
  *   `resource.beforeWrite` refuses writes to fields the actor may not write (see field-rules.ts).
@@ -79,6 +79,7 @@ import { assertAuthConfigLoaded, projectRoot, tenancySettings } from './app-conf
 import type { AuthConfig } from './config.ts'
 import { createAuthHandler } from './engine/http/routes.ts'
 import { AUTH_ERRORS } from './errors.ts'
+import { featuresReport } from './features-report.ts'
 import { registerFieldRules } from './field-rules.ts'
 import { isBearerRequest } from './http/bearer.ts'
 import { resolveClientIp, trustedProxies } from './http/client-ip.ts'
@@ -92,7 +93,7 @@ import {
 } from './identity/app-identity.ts'
 import { identityPorts } from './identity/app-ports.ts'
 import type { IdentityEngine, IdentityResult } from './identity/engine.ts'
-import { engineConfigFrom } from './identity/engine-config.ts'
+import { engineConfigFrom, resolveFeatures, resolveScreens } from './identity/engine-config.ts'
 import type { NativeIdentityEngine } from './identity/native.ts'
 import { authenticateRequest } from './middleware/core.ts'
 import { loadPolicies } from './policy/discover.ts'
@@ -555,6 +556,20 @@ export function createAuthProvider(): Provider {
         )
       }
       const native = identity.engine
+      // `GET {api}/auth/features` (RFC-0030 §3.3): fixed for the life of the process, so built
+      // once. The deprecated Better Auth adapter reports the config's switches.
+      const engineFeatures = resolveFeatures(cfg, { tenancy: tenancyOn })
+      const featuresBody = JSON.stringify(
+        featuresReport({
+          features: identity.native?.auth.config.features ?? {
+            ...engineFeatures,
+            passwordReset: engineFeatures.password,
+          },
+          screens: resolveScreens(cfg),
+          teamsServed: tenancyOn,
+          environment: envName(section<{ env?: unknown }>(app, 'app')?.env) ?? appEnvironment(app),
+        }),
+      )
       if (seedEmail && cfg.seedAdmin?.password) {
         // Idempotent: a persistent store already holds the account after the first boot. An
         // existing account is never modified (its password may have been changed since).
@@ -777,6 +792,17 @@ export function createAuthProvider(): Provider {
                 }
                 case 'POST /sign-out':
                   return answer(toResponse(await native.signOut(p.request), fail))
+                case 'GET /features':
+                  // Public booleans, the same for every caller: cacheable for a minute.
+                  return answer(
+                    new Response(featuresBody, {
+                      status: 200,
+                      headers: {
+                        'content-type': 'application/json',
+                        'cache-control': 'public, max-age=60',
+                      },
+                    }),
+                  )
                 case 'GET /me': {
                   const auth = await native.authenticate(p.request)
                   if (!auth.actor) return answer(fail(new UnauthenticatedError(), auth.headers))

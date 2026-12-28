@@ -120,6 +120,17 @@ export async function guarded(
   }
 }
 
+/**
+ * A command whose expected failures (database down, prompt cancelled) become exit codes: its whole
+ * `run` goes through {@link guarded}.
+ *
+ * @example
+ * const kit = guardedCommand(createKitCommand())
+ */
+export function guardedCommand(command: AuthCommand): AuthCommand {
+  return { ...command, run: (ctx) => guarded(ctx, () => command.run(ctx)) }
+}
+
 /** Print a usage message and return exit code 2. */
 export const usage = (ctx: AuthCommandContext, message: string) => {
   ctx.out.warn(message)
@@ -168,7 +179,7 @@ export const ALLOW_ROOT_FLAG: {
 /**
  * Refuse to run as root, for every command that opens the app's database through the admin API
  * (`auth:user:create`, `auth:user:password`, `auth:token:create`, `auth:token:list`,
- * `auth:token:revoke`, `tenant:create`, `tenant:member:add`, `auth:recover`). One check, so the
+ * `auth:token:revoke`, `tenant:create`, `tenant:member:add`, `auth:recover`, `auth:kit`). One check, so the
  * commands can't drift apart.
  *
  * Why: run as root, the files such a command creates (SQLite journal and WAL files next to the

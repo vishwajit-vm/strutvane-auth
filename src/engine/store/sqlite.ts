@@ -40,6 +40,7 @@ import {
   teamIdOf,
 } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
 import {
   methodToStore,
   type SessionMethodReader,
@@ -610,6 +611,19 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
     },
     async deleteUserTokens(userId) {
       return run('DELETE FROM personal_access_tokens WHERE user_id = ?', userId)
+    },
+    async listAllTokens() {
+      return all('SELECT id, user_id FROM personal_access_tokens ORDER BY created_at, rowid').map(
+        (r) => ({ id: String(r['id']), userId: String(r['user_id']) }),
+      )
+    },
+    async credentialImpact(input) {
+      return credentialImpactFrom(
+        get(
+          credentialImpactSql(input, { userIdText: 'CAST(u.id AS TEXT)', placeholder: '?' }),
+          input.now,
+        ),
+      )
     },
     async deleteTeamTokens(userId, teamId) {
       try {

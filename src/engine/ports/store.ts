@@ -257,6 +257,43 @@ export interface InvitationRecord {
   readonly expiresAt: number
 }
 
+/** A token's id and owner (no secret, no digest). */
+export interface TokenOwner {
+  readonly id: string
+  readonly userId: string
+}
+
+/** The ways in that count for {@link CredentialImpactInput} (the engine's switches). */
+export interface WaysIn {
+  readonly password: boolean
+  readonly passkeys: boolean
+  /** On: every account can sign in by a link to its email, so nobody is ever left without a way. */
+  readonly emailLink: boolean
+}
+
+/** What a feature change is measured against. */
+export interface CredentialImpactInput {
+  /** The switches now, and after the change. */
+  readonly before: WaysIn
+  readonly after: WaysIn
+  /** Tokens that expire at or before this instant (epoch ms) are not counted as live. */
+  readonly now: number
+}
+
+/** Counts only: what turning features off would affect. */
+export interface CredentialImpact {
+  /** Users with a confirmed authenticator app (TOTP). */
+  readonly twoFactorUsers: number
+  /** Users with at least one passkey. */
+  readonly passkeyUsers: number
+  /** Users who can sign in with `before` and could not with `after`. */
+  readonly strandedUsers: number
+  /** Personal access tokens that have not expired. */
+  readonly liveTokens: number
+  readonly teams: number
+  readonly teamMembers: number
+}
+
 /**
  * The storage port. See the module comment for the rules.
  *
@@ -392,6 +429,20 @@ export interface AuthStore {
    * deleted; 0 on a schema without the 0.5.3 token columns (no token can be bound there).
    */
   deleteTeamTokens(userId: string, teamId: string): Promise<number>
+  /**
+   * Every token's id and owner, so `node strut auth:kit` can revoke them all one by one (with a
+   * `token.revoked` event each) when `apiTokens` goes off (RFC-0030 §2.2). Optional: without it
+   * that downgrade is refused.
+   */
+  listAllTokens?(): Promise<readonly TokenOwner[]>
+
+  // Kit switches (RFC-0030 §2.2)
+  /**
+   * Counts of what turning features off would affect, for `node strut auth:kit`: never an email,
+   * a secret or an id, only numbers. Optional: a store without it makes every downgrade that
+   * needs these counts refuse (fail closed).
+   */
+  credentialImpact?(input: CredentialImpactInput): Promise<CredentialImpact>
 
   // Teams
   /**

@@ -86,6 +86,7 @@ export type {
 } from './engine/ports/events.ts'
 export type { AuthMail, AuthMailer, RemovedCredentials } from './engine/ports/mailer.ts'
 export type * from './engine/ports/store.ts'
+export type { KitSwitchService } from './engine/services/kit-switch.ts'
 export type { PasskeyMode, PasskeyView } from './engine/services/passkeys.ts'
 export type { SessionView } from './engine/services/sessions.ts'
 export type {

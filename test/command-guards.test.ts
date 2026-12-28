@@ -25,6 +25,7 @@ const CREDENTIAL_COMMANDS = [
   'tenant:create',
   'tenant:member:add',
   'auth:recover',
+  'auth:kit',
 ] as const
 
 /** Flags that get each command past its usage checks (so the root check is what stops it). */
@@ -37,6 +38,7 @@ const FLAGS: Record<(typeof CREDENTIAL_COMMANDS)[number], AuthCommandContext['fl
   'tenant:create': { name: 'Acme', slug: 'acme', owner: 'ada@acme.test' },
   'tenant:member:add': { tenant: 'acme', email: 'ada@acme.test', role: 'member' },
   'auth:recover': { email: 'ada@acme.test', 'sign-out': true, yes: true },
+  'auth:kit': { confirm: true },
 }
 
 const realGetuid = Object.getOwnPropertyDescriptor(process, 'getuid')

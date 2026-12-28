@@ -1,5 +1,25 @@
 # @strutvane/auth
 
+## 0.5.7
+
+### Patch Changes
+
+- a9fac41: Auth kits (RFC-0030): pick `api`, `headless`, `basic` or `full` (default) and switch later.
+  
+  - `@strutvane/auth/kits`: the kit → switch table as data (`AUTH_KITS`, `kitFeatures`, `planKitSwitch`, `kitsMatching`), for the installer and tools.
+  - `node strut auth:kit [kit]`: shows the current kit, or switches. Upgrades write the switches and copy missing migrations. Downgrades fail closed: they count what is affected first, refuse when teams exist or an account would lose its only way in, revoke API tokens when they turn off, keep two-factor secrets and passkeys, and need `--confirm` (or a typed confirmation). `--pretend` and `--reset-custom`. Idempotent.
+  - `install:auth --kit <kit>` writes a new `config/auth.ts` for that kit.
+  - `GET {api}/auth/features`: public booleans for `@strutvane/ui` (plus a recovery hint in local development).
+  - New switches: `features.browserSessions` (the sessions routes, on by default) and `features.screens` (read by ui).
+  - `features.passkeys` without a `passkeys` block no longer fails the boot: the relying party comes from `APP_URL`.
+- 86e7fdb: `node strut auth:recover` (RFC-0030 §5): account recovery from the server's terminal. Lists the platform admins (global role `admin`) or a team's owners (`--team`), resets a password (hidden prompt, `--password-env` or `--password-stdin`; never a flag), creates an admin, removes an account's two-factor, recovery codes and passkeys so it enrolls again (refused if it would leave no way in), or signs it out of every session and API token. It names the database and `APP_ENV`, shows the plan and asks to confirm (`--yes` outside a terminal), prints stored values with control characters replaced, and writes an audit record to `storage/logs/auth_audit.log` and the app's log. New engine pieces: `auth.system.usersWithRole`, `accountSecurity`, `resetSecondFactors` and `signOutEverywhere`, `IdentityAdmin.recovery()`, and an optional `AuthStore.listUserIdsWithRole` on every bundled store (a custom store without it still compiles; only the admin list is unavailable). `auth:user:create` and `auth:user:password` now share one password-source helper with it (no change in behaviour).
+  
+  Admin commands notify the owner: `auth:recover` and `auth:user:password` boot the app for its mailer and event bus (one shared helper with the app's provider, `identity/app-ports.ts`), so the owner gets the usual mail and the app's listeners see the revocation events; without a mailer the command says nobody was mailed. `auth:recover` refuses to run as root unless `--allow-root`, and `--password-stdin` waits at most 30 seconds.
+  
+  Credentials epoch checked on every request: password changes and resets, second-factor resets and sign-out everywhere raise a per-user `credentials_epoch`; sessions and API tokens issued under an earlier epoch stop working. New migration `add_credentials_epoch_columns` (run `node strut auth:migration` and `node strut migrate`); without it revocation works as before. `AuthStore` gains an optional `bumpCredentialsEpoch` and optional `credentialsEpoch` fields on user, session and token records (custom stores still compile).
+  
+  Hardening: a second-factor reset also ends pending enrollments (a TOTP secret not yet confirmed, outstanding passkey registration challenges), and an enrollment request still running when credentials are revoked is taken back when it finishes (TOTP setup and confirmation, recovery codes, passkey registration; its session is gone, so it fails `unauthenticated`; a passkey taken back after a revocation also signs the account out again). Every command that opens the app's database (`auth:user:create`, `auth:user:password`, `auth:token:create`, `auth:token:list`, `auth:token:revoke`, `tenant:create`, `tenant:member:add`, `auth:recover`) refuses to run as root unless `--allow-root`, through one shared check. `--password-env` refuses a variable name that one of the project's `.env` files (`.env`, `.env.*`) also defines (file names in any case; on Windows variable names in any case too), because the CLI loads those files into the environment. The `auth:recover` audit file is written by the framework's log driver; auth opens no file itself.
+
 ## 0.5.6
 
 ### Patch Changes

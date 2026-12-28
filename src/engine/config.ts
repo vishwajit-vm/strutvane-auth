@@ -44,6 +44,14 @@ export interface AuthFeatures {
   readonly teams: boolean
   /** Admin impersonation. */
   readonly impersonation: boolean
+  /**
+   * "Browser sessions" in settings (Jetstream's page): list your signed-in devices and sign one
+   * or all the others out (`GET /user/sessions`, `DELETE /user/sessions/:handle`,
+   * `DELETE /user/other-sessions`). On by default, so apps written before the switch existed
+   * keep the routes; the `api` and `basic` kits turn it off (RFC-0030). Off removes only these
+   * routes: sessions themselves, and signing out everywhere on a password change, stay.
+   */
+  readonly browserSessions: boolean
 }
 
 /**
@@ -187,6 +195,11 @@ export interface AuthConfigInput {
      */
     readonly personal?: boolean
   }
+  /**
+   * The WebAuthn relying party. Optional: with `features.passkeys` on and no block, it is the
+   * app's own address (see {@link passkeysFromAppUrl}). Write one to share passkeys across
+   * subdomains (`rpId: 'acme.test'`) or to name more origins.
+   */
   readonly passkeys?: PasskeyConfig
   readonly limits?: Partial<RateLimits>
   readonly lockout?: {
@@ -281,6 +294,7 @@ export const DEFAULT_FEATURES: AuthFeatures = Object.freeze({
   apiTokens: false,
   teams: false,
   impersonation: false,
+  browserSessions: true,
 })
 
 /** Defaults for {@link RateLimits} (v1's values, plus the new flows). */
@@ -451,6 +465,22 @@ function assertSecureCookieOrigin(url: URL, features: AuthFeatures): void {
 }
 
 /**
+ * The relying party when `features.passkeys` is on and `config/auth.ts` has no `passkeys` block:
+ * the app's own address (`APP_URL`), exactly. The rpId is the host name (the narrowest choice: no
+ * sibling subdomain can answer a ceremony), the only origin is the app's origin, and the name the
+ * browser shows is the host. Derived at boot, never written into the config, so the same file
+ * works in development and production (a literal `localhost` block would not). The result goes
+ * through the same checks as a written block, so a plain-http address outside local development
+ * still fails the boot.
+ *
+ * @example
+ * passkeysFromAppUrl(new URL('https://app.acme.test')) // { rpId: 'app.acme.test', rpName: 'app.acme.test', origins: ['https://app.acme.test'] }
+ */
+export function passkeysFromAppUrl(url: URL): PasskeyConfig {
+  return { rpId: url.hostname, rpName: url.hostname, origins: [url.origin] }
+}
+
+/**
  * Resolve `config/auth.ts` with defaults, failing at boot on nonsense (fail closed).
  *
  * @example
@@ -483,10 +513,6 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
   if (features.emailLink && url.protocol !== 'https:' && !isLocalHost(url.hostname))
     throw new TypeError(
       'auth config: features.emailLink needs an https appUrl outside local development',
-    )
-  if (features.passkeys && input.passkeys === undefined)
-    throw new TypeError(
-      'auth config: features.passkeys needs a `passkeys: { rpId, rpName, origins }` block',
     )
   if (features.impersonation && !features.passwordConfirmation)
     throw new TypeError(
@@ -588,7 +614,12 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
     roles,
     tenantRoles: resolveTenantRoles(input.tenantRoles, roles),
     teams: Object.freeze({ personal: input.teams?.personal ?? true }),
-    passkeys: input.passkeys === undefined ? undefined : checkPasskeys(input.passkeys),
+    passkeys:
+      input.passkeys !== undefined
+        ? checkPasskeys(input.passkeys)
+        : features.passkeys
+          ? checkPasskeys(passkeysFromAppUrl(url))
+          : undefined,
     limits: Object.freeze(limits),
     lockout: { threshold, baseMs: lockoutBaseMs, maxMs: lockoutMaxMs },
   })
