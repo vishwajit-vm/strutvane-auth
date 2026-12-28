@@ -5,16 +5,17 @@
  * commands, and running one created a tenant the app never scopes by. The CLI loads a package's
  * commands once, before any app config is read, and lists them without asking the package, so the
  * commands cannot be registered conditionally: they are hidden from `node strut list`, and with
- * teams off they refuse to run (exit 3), change nothing, and say how to turn teams on. Every test
+ * teams off they refuse to run (exit 3), change nothing, and say how to turn teams on. Since 0.5.3
+ * (B-08) `hidden` is read when `node strut list` asks, from the project's `config/tenancy.ts`. Every test
  * runs on a new app's real config files (the skeleton's `defineConfig` files, SQLite), through the
  * same path the CLI takes.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { openIdentityAdmin } from '../src/admin.ts'
-import commands, { type AuthCommandContext } from '../src/commands.ts'
+import commands, { type AuthCommandContext, tenancyListed } from '../src/commands.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 import { writeSkeletonConfig } from './support/skeleton-config.ts'
 
@@ -43,6 +44,8 @@ interface Teams {
   readonly feature: boolean
   /** `enabled` in config/tenancy.ts; `undefined` writes no config/tenancy.ts at all. */
   readonly tenancy?: boolean
+  /** `false`: skip the two accounts (for tests that only read the config files). */
+  readonly accounts?: boolean
 }
 
 /** A new SQLite app (skeleton config files), migrated, with two accounts and no tenant yet. */
@@ -73,6 +76,8 @@ async function app(teams: Teams): Promise<string> {
     `APP_KEY=${APP_KEY}\nAPP_ENV=local\nAPP_URL=http://localhost:3000\nDB_CONNECTION=sqlite\n`,
   )
   sqliteWithAuthSchema(join(root, 'database', 'database.sqlite')).close()
+  // Accounts cost two password hashes and a config load; tests that only read files skip them.
+  if (teams.accounts === false) return root
   const idp = await openIdentityAdmin({ root })
   try {
     await idp.ensureUser({ email: OWNER, name: 'Olivia', password: PASSWORD })
@@ -122,17 +127,48 @@ async function hasTenant(root: string, slug: string): Promise<boolean> {
 }
 
 describe('N-17: team commands follow the teams switch', () => {
-  test('both are hidden from node strut list, and their help says they are for teams', () => {
+  test('their help says they are for teams; every other auth command stays listed', () => {
     for (const name of TEAM_COMMANDS) {
       const c = command(name)
-      expect(c.hidden).toBe(true)
       expect(c.description).toMatch(/teams only/)
       expect(c.details).toMatch(/features\.teams in config\/auth\.ts/)
       expect(c.details).toMatch(/enabled in config\/tenancy\.ts/)
+      expect(c.details).toMatch(/Listed by node strut list only in an app with teams on/)
     }
-    // Every other auth command stays listed.
     for (const c of commands.filter((x) => !x.name.startsWith('tenant:')))
       expect(c.hidden).toBeUndefined()
+  })
+
+  test('B-08: node strut list shows them in a teams app, and only there (read when asked)', async () => {
+    const on = await app({ feature: true, tenancy: true, accounts: false })
+    const off = await app({ feature: false, tenancy: false, accounts: false })
+    const none = await app({ feature: false, accounts: false })
+    // A project is a folder with config/ and a package.json (the skeleton writes both).
+    for (const root of [on, off, none])
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\n')
+    const cwd = vi.spyOn(process, 'cwd')
+    try {
+      for (const [root, hidden] of [
+        [on, false],
+        [off, true],
+        [none, true],
+      ] as const) {
+        // From the project root and from a folder inside it, as `node strut` may run.
+        for (const where of [root, join(root, 'database')]) {
+          cwd.mockReturnValue(where)
+          for (const name of TEAM_COMMANDS)
+            expect(command(name).hidden, `${where} ${name}`).toBe(hidden)
+        }
+      }
+      // Outside any project: hidden.
+      cwd.mockReturnValue(tmpdir())
+      expect(command('tenant:create').hidden).toBe(true)
+    } finally {
+      cwd.mockRestore()
+    }
+    expect(tenancyListed(on)).toBe(true)
+    expect(tenancyListed(off)).toBe(false)
+    expect(tenancyListed(undefined)).toBe(false)
   })
 
   test('teams off (the skeleton default): each refuses with exit 3, says how to turn teams on, and writes nothing', async () => {

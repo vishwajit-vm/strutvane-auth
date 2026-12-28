@@ -8,10 +8,19 @@ import type { Auth, AuthState } from '../../src/engine/auth.ts'
 import { defineAuthConfig } from '../../src/engine/config.ts'
 import type { SignInResult } from '../../src/engine/core/sign-in.ts'
 import { AuthError, type AuthErrorCode } from '../../src/engine/errors.ts'
-import type { AuthEvent } from '../../src/engine/ports/events.ts'
+import type { AuthEvent, LoginMethod, SessionMethod } from '../../src/engine/ports/events.ts'
 import type { AuthMail } from '../../src/engine/ports/mailer.ts'
-import type { SessionPatch, UserPatch } from '../../src/engine/ports/store.ts'
+import type {
+  AuthStore,
+  PasskeyRemoval,
+  SessionPatch,
+  SessionRecord,
+  SignInCredential,
+  UserPatch,
+} from '../../src/engine/ports/store.ts'
 import type { PasskeyMode } from '../../src/engine/services/passkeys.ts'
+import type { SessionView } from '../../src/engine/services/sessions.ts'
+import type { SystemService } from '../../src/engine/services/system.ts'
 
 function configTypes(): void {
   defineAuthConfig({
@@ -126,6 +135,42 @@ function stateIsReadonly(state: AuthState, auth: Auth): void {
   void [mode, bad]
 }
 
+/** auth#36: a stored method may be one this version does not know; code must handle it. */
+function sessionMethods(state: AuthState, view: SessionView, row: SessionRecord): LoginMethod[] {
+  expectTypeOf<SessionMethod>().toEqualTypeOf<LoginMethod | 'unknown'>()
+  expectTypeOf(state.session.method).toEqualTypeOf<SessionMethod>()
+  expectTypeOf(view.method).toEqualTypeOf<SessionMethod>()
+  expectTypeOf(row.method).toEqualTypeOf<SessionMethod>()
+  // @ts-expect-error a session's method is not a known LoginMethod until 'unknown' is ruled out
+  const assumed: LoginMethod = state.session.method
+  const known: LoginMethod[] = state.session.method === 'unknown' ? [] : [state.session.method]
+  // @ts-expect-error unknown values are never invented: the set stays closed
+  const invented: SessionMethod = 'social'
+  void [assumed, invented]
+  return known
+}
+
+/** auth#35: the guarded removal's inputs and outcomes are closed sets. */
+async function passkeyRemoval(store: AuthStore, system: SystemService): Promise<void> {
+  expectTypeOf<SignInCredential>().toEqualTypeOf<'password' | 'passkey'>()
+  expectTypeOf<PasskeyRemoval>().toEqualTypeOf<
+    'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'
+  >()
+  // @ts-expect-error optional on the port in 0.5.x (a 0.5.4 custom store still compiles): callers must check
+  await store.deletePasskeyKeepingSignIn('1', 'p', ['passkey'])
+  const remove = store.deletePasskeyKeepingSignIn
+  if (remove === undefined) return
+  await remove('1', 'p', ['password', 'passkey'], { allowLast: true })
+  // @ts-expect-error an email link is the app's config, not a stored credential the store counts
+  await remove('1', 'p', ['email-link'])
+  // @ts-expect-error the credentials that count are required: there is no silent default
+  await remove('1', 'p')
+  const outcome: PasskeyRemoval = await system.removePasskey({ userId: '1', passkeyId: 'p' })
+  // @ts-expect-error removing the last way in is an explicit boolean, never a truthy string
+  await system.removePasskey({ userId: '1', passkeyId: 'p', allowLastSignInMethod: 'yes' })
+  void outcome
+}
+
 describe('engine: misuse that must not compile', () => {
   it('every check above is a compile-time check (an unused @ts-expect-error fails the typecheck)', () => {
     for (const check of [
@@ -136,6 +181,8 @@ describe('engine: misuse that must not compile', () => {
       errorCodes,
       storePatches,
       stateIsReadonly,
+      sessionMethods,
+      passkeyRemoval,
     ])
       expectTypeOf(check).toBeFunction()
   })

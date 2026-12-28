@@ -16,18 +16,36 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
   MemberRecord,
   OneTimeRecord,
   PasskeyRecord,
+  PasskeyRemoval,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import {
+  EPOCH_COLUMN,
+  epochMissingWarning,
+  epochOf,
+  isMissingColumn,
+  isMissingTokenTeamColumn,
+  seqOf,
+  teamIdOf,
+} from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
 import { fromTimestamp, toTimestamp, userIdFrom, userKey } from './users-table.ts'
 
 type Row = Record<string, unknown>
@@ -75,10 +93,10 @@ const toUser = (r: Row): UserRecord => ({
   currentTeamId: strOrNull(r, 'current_team_id'),
   // Rows the app inserted without timestamps have none; the engine only displays it.
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
-const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
 
 /** Exactly one of `allowed`, or a TypeError: an unknown value is never mapped to a default. */
 function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): T {
@@ -88,13 +106,14 @@ function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): 
   return found
 }
 
-const toSession = (r: Row): SessionRecord => {
+const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => {
   return {
     digest: str(r, 'id'),
     userId: str(r, 'user_id'),
     // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
     state: oneOf(r, 'state', SESSION_STATES),
-    method: oneOf(r, 'method', SESSION_METHODS),
+    // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
+    ...sessionMethodFields(methodOf, r['method']),
     createdAt: num(r, 'created_at'),
     lastSeenAt: num(r, 'last_activity'),
     expiresAt: num(r, 'expires_at'),
@@ -104,6 +123,7 @@ const toSession = (r: Row): SessionRecord => {
     impersonatorId: strOrNull(r, 'impersonator_id'),
     ip: strOrNull(r, 'ip_address'),
     userAgent: strOrNull(r, 'user_agent'),
+    credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
   }
 }
 
@@ -138,6 +158,9 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -152,6 +175,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -191,6 +215,7 @@ function userPatch(patch: object): Record<string, unknown> {
 const SESSION_COLUMNS = {
   lastSeenAt: 'last_activity',
   passwordConfirmedAt: 'password_confirmed_at',
+  credentialsEpoch: 'credentials_epoch',
 } as const
 const PASSKEY_COLUMNS = {
   name: 'name',
@@ -215,6 +240,15 @@ function setClause(
   return { sql: parts.join(', '), values }
 }
 
+/** Options for {@link sqliteAuthStore}. */
+export interface SqliteAuthStoreOptions {
+  /**
+   * Where the store reports rows it reads in a safe way instead of throwing (a session `method`
+   * this version does not know, auth#36). The app provider passes the framework's logger.
+   */
+  readonly logger?: AuthLogger
+}
+
 /**
  * An {@link AuthStore} on a `node:sqlite` database. The tables must exist: the app's migrations
  * create them (`node strut migrate`); this store never creates or alters one.
@@ -222,10 +256,13 @@ function setClause(
  * @example
  * ```ts
  * import { DatabaseSync } from 'node:sqlite'
- * const store = sqliteAuthStore(new DatabaseSync('database/database.sqlite'))
+ * const store = sqliteAuthStore(new DatabaseSync('database/database.sqlite'), { logger })
  * ```
  */
-export function sqliteAuthStore(db: DatabaseSync): AuthStore {
+export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOptions = {}): AuthStore {
+  const methodOf = sessionMethodReader('sqlite', options.logger)
+  const warnEpochMissing = epochMissingWarning(options.logger)
+  const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const get = (sql: string, ...params: SQLInputValue[]): Row | undefined =>
     db.prepare(sql).get(...params) as Row | undefined
@@ -233,11 +270,16 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     db.prepare(sql).all(...params) as Row[]
   const run = (sql: string, ...params: SQLInputValue[]): number =>
     Number(db.prepare(sql).run(...params).changes)
-  const tx = (fn: () => void): void => {
+  // The "another owner remains" check is part of the write: SQLite runs the statement under the
+  // database write lock, so two connections demoting each other cannot both pass it.
+  const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
+    WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
+  const tx = <T>(fn: () => T): T => {
     db.exec('BEGIN IMMEDIATE')
     try {
-      fn()
+      const result = fn()
       db.exec('COMMIT')
+      return result
     } catch (error) {
       db.exec('ROLLBACK')
       throw error
@@ -315,15 +357,36 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
           run('INSERT INTO user_roles (user_id, role) VALUES (?, ?)', key, role)
       })
     },
+    async listUserIdsWithRole(role) {
+      // Joined to users: a role row whose account is gone is never listed as an admin.
+      return all(
+        'SELECT r.user_id FROM user_roles r JOIN users u ON u.id = r.user_id WHERE r.role = ? ORDER BY r.user_id',
+        role,
+      ).map((r) => userIdFrom(r['user_id'], 'user_roles.user_id'))
+    },
+    async bumpCredentialsEpoch(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return undefined
+      try {
+        // One statement: SQLite runs it under its write lock, so two bumps never read the same value.
+        const row = get(
+          'UPDATE users SET credentials_epoch = COALESCE(credentials_epoch, 0) + 1 WHERE id = ? RETURNING credentials_epoch',
+          key,
+        )
+        return row ? epochOf(row[EPOCH_COLUMN]) : undefined
+      } catch (error) {
+        if (!isMissingColumn(error, [EPOCH_COLUMN])) throw error
+        warnEpochMissing()
+        return undefined
+      }
+    },
 
     async createSession(s) {
-      run(
-        `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember,
-           password_confirmed_at, impersonator_id, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      const values: SQLInputValue[] = [
         s.digest,
         s.userId,
         s.state,
-        s.method,
+        methodToStore(s),
         s.createdAt,
         s.lastSeenAt,
         s.expiresAt,
@@ -333,11 +396,20 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         s.impersonatorId,
         s.ip,
         s.userAgent,
+      ]
+      // The epoch column only when it is not 0: before the 0.5.7 migration every epoch is 0.
+      const epoch = s.credentialsEpoch ?? 0
+      run(
+        `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember,
+           password_confirmed_at, impersonator_id, ip_address, user_agent${epoch > 0 ? ', credentials_epoch' : ''})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${epoch > 0 ? ', ?' : ''})`,
+        ...values,
+        ...(epoch > 0 ? [epoch] : []),
       )
     },
     async findSession(digest) {
       const row = get('SELECT * FROM auth_sessions WHERE id = ?', digest)
-      return row ? toSession(row) : undefined
+      return row ? toSessionRow(row) : undefined
     },
     async updateSession(digest, patch) {
       const set = setClause(patch, SESSION_COLUMNS)
@@ -352,7 +424,7 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         : run('DELETE FROM auth_sessions WHERE user_id = ? AND id <> ?', userId, exceptDigest)
     },
     async listUserSessions(userId) {
-      return all('SELECT * FROM auth_sessions WHERE user_id = ?', userId).map(toSession)
+      return all('SELECT * FROM auth_sessions WHERE user_id = ?', userId).map(toSessionRow)
     },
 
     async putOneTime(r) {
@@ -460,11 +532,40 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     async deletePasskey(userId, id) {
       return run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId) === 1
     },
+    async deletePasskeyKeepingSignIn(userId, id, counted, options = {}) {
+      const key = userKey(userId)
+      if (key === undefined) return 'not-found'
+      // BEGIN IMMEDIATE takes the database write lock before the check: a removal on another
+      // connection waits (busy_timeout) and then sees this one's result (auth#35).
+      return tx((): PasskeyRemoval => {
+        const user = get('SELECT password FROM users WHERE id = ?', key)
+        if (!user || !get('SELECT 1 FROM passkeys WHERE id = ? AND user_id = ?', id, userId))
+          return 'not-found'
+        const otherWayIn: Record<SignInCredential, () => boolean> = {
+          password: () => strOrNull(user, 'password') !== null,
+          passkey: () =>
+            get('SELECT 1 FROM passkeys WHERE user_id = ? AND id <> ? LIMIT 1', userId, id) !==
+            undefined,
+        }
+        const last = !counted.some((kind) => otherWayIn[kind]())
+        if (last && options.allowLast !== true) return 'last-sign-in-method'
+        run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', id, userId)
+        return last ? 'ok-last' : 'ok'
+      })
+    },
 
     async addToken(t) {
-      run(
-        `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      const columns = [
+        'id',
+        'user_id',
+        'name',
+        'token',
+        'abilities',
+        'created_at',
+        'last_used_at',
+        'expires_at',
+      ]
+      const values: SQLInputValue[] = [
         t.id,
         t.userId,
         t.name,
@@ -473,6 +574,20 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
         t.createdAt,
         t.lastUsedAt,
         t.expiresAt,
+      ]
+      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      if (t.teamId) {
+        columns.push('team_id', 'team_member_seq')
+        values.push(t.teamId, t.teamMemberSeq ?? null)
+      }
+      if ((t.credentialsEpoch ?? 0) > 0) {
+        columns.push(EPOCH_COLUMN)
+        values.push(t.credentialsEpoch ?? 0)
+      }
+      run(
+        `INSERT INTO personal_access_tokens (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+        ...values,
       )
     },
     async findTokenByDigest(digest) {
@@ -495,6 +610,18 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run('DELETE FROM personal_access_tokens WHERE user_id = ?', userId)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return run(
+          'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+          userId,
+          teamId,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {
@@ -565,11 +692,41 @@ export function sqliteAuthStore(db: DatabaseSync): AuthStore {
       })
       return changed
     },
+    async removeMemberWithTokens(teamId, userId) {
+      let outcome: 'ok' | 'not-found' | 'last-admin' = 'not-found'
+      // One write transaction: a failing token delete rolls the member row back too.
+      tx(() => {
+        if (
+          run(
+            `DELETE FROM team_members WHERE team_id = ? AND user_id = ? AND ${keepsAdmin}`,
+            teamId,
+            userId,
+          ) === 1
+        ) {
+          outcome = 'ok'
+          try {
+            run(
+              'DELETE FROM personal_access_tokens WHERE user_id = ? AND team_id = ?',
+              userId,
+              teamId,
+            )
+          } catch (error) {
+            // Not migrated to 0.5.3: no token can be bound, nothing to delete.
+            if (!isMissingTokenTeamColumn(error)) throw error
+          }
+          return
+        }
+        outcome = get(
+          'SELECT 1 AS x FROM team_members WHERE team_id = ? AND user_id = ?',
+          teamId,
+          userId,
+        )
+          ? 'last-admin'
+          : 'not-found'
+      })
+      return outcome
+    },
     async changeMemberRole(teamId, userId, role) {
-      // The "another admin remains" check is part of the write: SQLite runs the statement under the
-      // database write lock, so two connections demoting each other cannot both pass it.
-      const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
-        WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
       const changed =
         role === null
           ? run(

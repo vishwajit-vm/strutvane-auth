@@ -372,6 +372,36 @@ describe('config', () => {
       defineAuthConfig({ appUrl: 'https://x.test', roles: 'admin-manager-member-viewer' }).roles,
     ).toEqual(['admin', 'manager', 'member', 'viewer'])
   })
+  it('B-06: links.invitationPath is a plain path on the app, never another host or a query', () => {
+    const path = (invitationPath?: string) =>
+      defineAuthConfig({
+        appUrl: 'https://x.test',
+        links: invitationPath === undefined ? {} : { invitationPath },
+      }).links.invitationPath
+    expect(path()).toBe('/team-invitations')
+    expect(path('/api/auth/team-invitations/')).toBe('/api/auth/team-invitations')
+    expect(path('/join')).toBe('/join')
+    for (const bad of [
+      '',
+      'join',
+      '//evil.test',
+      '/join?x=1',
+      '/join#x',
+      '/a/../b',
+      '/a/./b',
+      '/%2e%2e',
+      'https://evil.test/join',
+      '/a b',
+      '/a\\b',
+    ])
+      expect(() => path(bad), bad).toThrow(/invitationPath must be an absolute path/)
+    expect(() =>
+      defineAuthConfig({
+        appUrl: 'https://x.test',
+        links: { invitationPath: 42 as unknown as string },
+      }),
+    ).toThrow(TypeError)
+  })
   it('fails at boot on nonsense', () => {
     expect(() =>
       defineAuthConfig({ appUrl: 'https://x.test', features: { passkeys: true } }),

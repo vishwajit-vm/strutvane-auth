@@ -3,7 +3,7 @@
  * connections genuinely run in parallel. PGlite (the unit suites) runs one statement at a time,
  * so the races of CONSISTENCY #117 can only be shown here.
  */
-import pg from 'pg'
+import type pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { manualClock } from '../../src/engine/ports/clock.ts'
 import type { AuthStore, UserRecord } from '../../src/engine/ports/store.ts'
@@ -15,7 +15,14 @@ import {
 } from '../../src/engine/store/postgres.ts'
 import { Browser, harness, PASSWORD, rejectsWith, START } from '../engine/helpers/harness.ts'
 import { authSchema } from '../support/auth-schema.ts'
-import { createDatabase, ignoreForcedDrop, type TestDatabase } from './helpers.ts'
+import { removeKeeping, session, userWithPasskeys } from '../support/store-contract.ts'
+import {
+  closePool,
+  createDatabase,
+  ignoreForcedDrop,
+  type TestDatabase,
+  testPool,
+} from './helpers.ts'
 
 let db: TestDatabase
 let client: PostgresClient
@@ -37,8 +44,7 @@ const user = (id: string): UserRecord => ({
 
 /** A second, independent pool on the same database: another app instance. */
 function instance(): AuthStore {
-  const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
-  pool.on('error', ignoreForcedDrop)
+  const pool = testPool({ connectionString: db.url(), max: 4 })
   pools.push(pool)
   return postgresAuthStore(pgPoolClient(pool))
 }
@@ -52,7 +58,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  for (const pool of pools) await pool.end().catch(() => undefined)
+  for (const pool of pools) await closePool(pool)
   await db?.drop()
 })
 
@@ -176,7 +182,7 @@ describe('PostgreSQL store on a real server: races (#117)', () => {
   it('counters are shared and atomic across instances', async () => {
     const clock = manualClock(START)
     const counters = Array.from({ length: 4 }, () => {
-      const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
+      const pool = testPool({ connectionString: db.url(), max: 4 })
       pools.push(pool)
       return postgresCounterStore(pgPoolClient(pool), clock)
     })
@@ -188,9 +194,189 @@ describe('PostgreSQL store on a real server: races (#117)', () => {
   })
 })
 
+/**
+ * The isolation levels a database may be set to (`default_transaction_isolation`). The guards
+ * must hold at every one: READ COMMITTED (PostgreSQL's default) by waiting on locks, REPEATABLE
+ * READ and SERIALIZABLE by locking reads that abort a stale transaction (40001), which the store
+ * retries. Never a zero-passkey or zero-owner outcome.
+ */
+const ISOLATION = [
+  ['read committed', 'read\\ committed'],
+  ['repeatable read', 'repeatable\\ read'],
+  ['serializable', 'serializable'],
+] as const
+
+/** Another app instance whose every transaction runs at `level` (a pool-wide server setting). */
+function instanceAt(level: string): AuthStore {
+  const pool = testPool({
+    connectionString: db.url(),
+    max: 4,
+    options: `-c default_transaction_isolation=${level}`,
+  })
+  pools.push(pool)
+  return postgresAuthStore(pgPoolClient(pool))
+}
+
+/** The level a store's transactions actually run at (proves the setting took effect). */
+async function isolationOf(level: string): Promise<string> {
+  const pool = testPool({
+    connectionString: db.url(),
+    max: 1,
+    options: `-c default_transaction_isolation=${level}`,
+  })
+  pools.push(pool)
+  const row = await pgPoolClient(pool).transaction(
+    async (tx) => (await tx.query('SHOW transaction_isolation')).rows[0],
+  )
+  return String(row?.['transaction_isolation'])
+}
+
+/** Every rejection must be a serialization conflict the store gave up on: fail closed, nothing else. */
+function onlyConflicts(results: readonly PromiseSettledResult<unknown>[]): void {
+  for (const r of results)
+    if (r.status === 'rejected')
+      expect(String((r.reason as { code?: unknown }).code)).toMatch(/^(40001|40P01)$/)
+}
+
+describe.each(ISOLATION)(
+  'PostgreSQL guards at %s: lock the rows they decide from (auth#35, #117)',
+  (name, level) => {
+    const BOTH = ['password', 'passkey'] as const
+    const tag = name.replace(' ', '')
+
+    it('the pool really runs at this level', async () => {
+      expect(await isolationOf(level)).toBe(name)
+    })
+
+    it('a passkey removal that waits on another one sees its commit (never zero passkeys)', async () => {
+      const userId = await userWithPasskeys(store, `lock-${tag}@acme.test`, 2, false, `lock-${tag}`)
+      // Another instance is mid-way through removing passkey 1: it holds the user's lock and has
+      // deleted, but not committed.
+      const other = await db.admin.connect()
+      try {
+        await other.query('BEGIN')
+        await other.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId])
+        await other.query('DELETE FROM passkeys WHERE id = $1', [`lock-${tag}-1`])
+        const pending = removeKeeping(instanceAt(level))(userId, `lock-${tag}-2`, BOTH)
+        await new Promise((r) => setTimeout(r, 200))
+        await other.query('COMMIT')
+        // Passkey 2 is now the last way in: refused (after a retry under the stricter levels).
+        expect(await pending).toBe('last-sign-in-method')
+      } finally {
+        other.release()
+      }
+      expect((await store.listPasskeys(userId)).map((p) => p.id)).toEqual([`lock-${tag}-2`])
+    })
+
+    it('race: two instances removing the last two passkeys at once never leave zero', async () => {
+      const [one, two] = [instanceAt(level), instanceAt(level)]
+      for (let i = 0; i < 25; i++) {
+        const prefix = `r2-${tag}-${i}`
+        const userId = await userWithPasskeys(store, `${prefix}@acme.test`, 2, false, prefix)
+        const results = await Promise.allSettled([
+          removeKeeping(one)(userId, `${prefix}-1`, BOTH),
+          removeKeeping(two)(userId, `${prefix}-2`, BOTH),
+        ])
+        onlyConflicts(results)
+        const ok = results.filter((r) => r.status === 'fulfilled' && r.value === 'ok').length
+        expect(ok).toBeLessThanOrEqual(1)
+        expect(await store.listPasskeys(userId)).toHaveLength(2 - ok)
+      }
+    })
+
+    it('race: six instances removing six passkeys of one passwordless user leave at least one', async () => {
+      const takers = Array.from({ length: 6 }, () => instanceAt(level))
+      const prefix = `r6-${tag}`
+      const userId = await userWithPasskeys(store, `${prefix}@acme.test`, 6, false, prefix)
+      const results = await Promise.allSettled(
+        takers.map((s, i) => removeKeeping(s)(userId, `${prefix}-${i + 1}`, BOTH)),
+      )
+      onlyConflicts(results)
+      const ok = results.filter((r) => r.status === 'fulfilled' && r.value === 'ok').length
+      expect(ok).toBeLessThanOrEqual(5)
+      expect(await store.listPasskeys(userId)).toHaveLength(6 - ok)
+    })
+
+    it('last owner: a demotion that waits on another one sees its commit (never zero owners)', async () => {
+      const id = `t-lock-${tag}`
+      await teamWithTwoAdmins(id)
+      const other = await db.admin.connect()
+      try {
+        await other.query('BEGIN')
+        await other.query('SELECT 1 FROM teams WHERE id = $1 FOR UPDATE', [id])
+        await other.query(
+          "UPDATE team_members SET role = 'member' WHERE team_id = $1 AND user_id = $2",
+          [id, `${id}-a`],
+        )
+        const pending = instanceAt(level).changeMemberRole(id, `${id}-b`, 'member')
+        await new Promise((r) => setTimeout(r, 200))
+        await other.query('COMMIT')
+        expect(await pending).toBe('last-admin')
+      } finally {
+        other.release()
+      }
+      expect(await admins(id)).toBe(1)
+    })
+
+    it('last owner race: two instances demoting (or removing) each other never leave zero owners', async () => {
+      const [one, two] = [instanceAt(level), instanceAt(level)]
+      for (let i = 0; i < 25; i++) {
+        const id = `t-race-${tag}-${i}`
+        await teamWithTwoAdmins(id)
+        const remove = i % 2 === 0 ? null : 'member'
+        const results = await Promise.allSettled([
+          one.changeMemberRole(id, `${id}-a`, remove),
+          two.changeMemberRole(id, `${id}-b`, remove),
+        ])
+        onlyConflicts(results)
+        const ok = results.filter((r) => r.status === 'fulfilled' && r.value === 'ok').length
+        expect(ok).toBeLessThanOrEqual(1)
+        expect(await admins(id)).toBe(2 - ok)
+      }
+    })
+
+    it('removing a member with tokens keeps the last owner too', async () => {
+      const id = `t-tok-${tag}`
+      await teamWithTwoAdmins(id)
+      const results = await Promise.allSettled([
+        instanceAt(level).removeMemberWithTokens(id, `${id}-a`),
+        instanceAt(level).removeMemberWithTokens(id, `${id}-b`),
+      ])
+      onlyConflicts(results)
+      expect(await admins(id)).toBeGreaterThanOrEqual(1)
+    })
+  },
+)
+
+describe('PostgreSQL store on a real server: operator removals use the same lock (auth#35)', () => {
+  it("an explicit allowLast removal of the last passkey answers 'ok-last'", async () => {
+    const userId = await userWithPasskeys(store, 'op@acme.test', 1, false, 'op')
+    expect(await removeKeeping(instance())(userId, 'op-1', ['password', 'passkey'])).toBe(
+      'last-sign-in-method',
+    )
+    expect(
+      await removeKeeping(instance())(userId, 'op-1', ['password', 'passkey'], { allowLast: true }),
+    ).toBe('ok-last')
+    expect(await store.listPasskeys(userId)).toEqual([])
+  })
+})
+
+describe('PostgreSQL store on a real server: unknown session methods (auth#36)', () => {
+  it("a session row with a newer method reads as 'unknown' with one warning", async () => {
+    const warnings: unknown[] = []
+    const reader = postgresAuthStore(client, { logger: { warn: (_m, c) => void warnings.push(c) } })
+    await store.createSession(session('it-social', 'u-36', 'social'))
+    expect((await reader.findSession('it-social'))?.method).toBe('unknown')
+    expect((await reader.listUserSessions('u-36')).map((x) => x.method)).toEqual(['unknown'])
+    expect(warnings).toEqual([
+      { store: 'postgres', column: 'auth_sessions.method', value: 'social' },
+    ])
+  })
+})
+
 describe('PostgreSQL store on a real server: failure handling', () => {
   it('a failed transaction rolls back and returns its connection to the pool', async () => {
-    const pool = new pg.Pool({ connectionString: db.url(), max: 1 })
+    const pool = testPool({ connectionString: db.url(), max: 1 })
     pools.push(pool)
     const tx = pgPoolClient(pool)
     await expect(
@@ -208,7 +394,7 @@ describe('PostgreSQL store on a real server: failure handling', () => {
   })
 
   it('a database that is down fails the call (closed), never a silent success', async () => {
-    const pool = new pg.Pool({
+    const pool = testPool({
       connectionString: 'postgres://nobody:wrong@127.0.0.1:1/none',
       connectionTimeoutMillis: 2000,
     })
@@ -221,7 +407,7 @@ describe('PostgreSQL store on a real server: failure handling', () => {
 
 describe('the engine end to end on a real server', () => {
   it('signs up, signs in, rotates sessions and limits across instances', async () => {
-    const pool = new pg.Pool({ connectionString: db.url(), max: 4 })
+    const pool = testPool({ connectionString: db.url(), max: 4 })
     pools.push(pool)
     const shared = pgPoolClient(pool)
     const clock = manualClock(START)
@@ -260,5 +446,39 @@ describe('the engine end to end on a real server', () => {
     )
     await one.auth.idle()
     await two.auth.idle()
+  })
+})
+
+describe('test pools (helpers): nothing of ours is open when a database is dropped', () => {
+  // CI 2026-12-20: `pool.end()` resolved before its idle clients' sockets closed, the forced drop
+  // terminated them (57P01), and pools without an `error` listener crashed the run.
+  it('after closePool, a forced drop of the database reaches no client of the pool', async () => {
+    const scratch = await createDatabase()
+    const errors: Error[] = []
+    try {
+      const pool = testPool({ connectionString: scratch.url(), max: 3 })
+      pool.on('error', (error) => void errors.push(error))
+      const clients = await Promise.all([pool.connect(), pool.connect(), pool.connect()])
+      for (const c of clients) c.release()
+      expect(pool.idleCount).toBe(3)
+      await closePool(pool)
+      expect(pool.totalCount).toBe(0)
+      await closePool(pool) // twice is safe
+    } finally {
+      // Terminates whatever is still connected to it (57P01).
+      await scratch.drop()
+    }
+    // Give a late termination message time to arrive: there must be none.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(errors).toEqual([])
+  })
+
+  it('ignoreForcedDrop ignores only the forced-drop termination', () => {
+    expect(() =>
+      ignoreForcedDrop(Object.assign(new Error('terminated'), { code: '57P01' })),
+    ).not.toThrow()
+    expect(() => ignoreForcedDrop(Object.assign(new Error('other'), { code: '08006' }))).toThrow(
+      'other',
+    )
   })
 })

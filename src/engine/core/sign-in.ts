@@ -12,7 +12,7 @@ import type { LoginMethod, SecondFactor } from '../ports/events.ts'
 import type { SessionRecord, UserRecord } from '../ports/store.ts'
 import { parseSecret } from '../tokens/formats.ts'
 import { type AuthDeps, cookieName, emit } from './deps.ts'
-import { startSession } from './sessions.ts'
+import { carriedMethod, epochOf, startSession } from './sessions.ts'
 
 /** The second factors a pending sign-in may use. */
 export type ChallengeMethod = 'totp' | 'recovery-code' | 'passkey'
@@ -78,10 +78,17 @@ export async function completeFirstFactor(
       method,
       remember,
       lifetimeMs: deps.config.sessions.twoFactorPendingMs,
+      credentialsEpoch: epochOf(user),
     })
     return { status: 'two-factor-required', methods: await challengeMethods(deps, user) }
   }
-  await startSession(deps, req, { userId: user.id, state: 'active', method, remember })
+  await startSession(deps, req, {
+    userId: user.id,
+    state: 'active',
+    method,
+    remember,
+    credentialsEpoch: epochOf(user),
+  })
   await emit(deps, req, {
     type: 'login',
     userId: user.id,
@@ -101,8 +108,10 @@ export async function completeSecondFactor(
   await startSession(deps, req, {
     userId: pending.userId,
     state: 'active',
-    method: pending.method,
+    ...carriedMethod(pending),
     remember: pending.remember,
+    // Carried from the pending session: a revocation during the second step leaves it dead.
+    credentialsEpoch: epochOf(pending),
   })
   await emit(deps, req, {
     type: 'login',

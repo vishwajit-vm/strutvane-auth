@@ -49,7 +49,7 @@ const CONFIG_KEYS: readonly (readonly [string, string])[] = [
 
 /**
  * Every environment key the framework's `databaseSettings` reads for the default connection
- * (framework 0.5), plus `APP_ENV` and `APP_KEY`. The provider copies these from the framework's
+ * (framework 0.5.x), plus `APP_ENV` and `APP_KEY`. The provider copies these from the framework's
  * loaded environment (`app.env(name)`: process environment + `.env`), so auth connects with exactly
  * the values the app does; `test/app-database.test.ts` checks the list against the framework.
  */
@@ -71,6 +71,10 @@ export const DATABASE_ENV_KEYS: readonly string[] = [
   'DB_STATEMENT_TIMEOUT_MS',
   'DB_QUERY_CANCEL',
   'DB_MAX_CANCELS',
+  // Framework 0.5.1+: how often PostgreSQL checks for a closed client, and how long a connection
+  // whose statement outlived its caller is held before release.
+  'DB_CLIENT_CHECK_INTERVAL_MS',
+  'DB_RELEASE_CEILING_MS',
   'DB_MIGRATION_URL',
   'DB_MIGRATION_USERNAME',
   'DB_MIGRATION_PASSWORD',

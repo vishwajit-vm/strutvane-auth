@@ -23,7 +23,7 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true })
 })
 
-async function boot(csrfOrigins: readonly string[]) {
+async function boot(csrfOrigins: readonly string[], options: { readonly teams?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'sv-auth-csrf-'))
   dirs.push(root)
   // The app as the skeleton builds it (bootstrap/app.ts), with auth's provider and, when given,
@@ -38,7 +38,9 @@ async function boot(csrfOrigins: readonly string[]) {
       auth: defineConfig(() => ({
         seedAdmin: { ...ADMIN, role: 'admin' },
         trustedOrigins: [SPA],
+        ...(options.teams === true ? { registration: true } : {}),
       })),
+      ...(options.teams === true ? { tenancy: defineConfig(() => ({ enabled: true })) } : {}),
     })
     .withProviders([createAuthProvider()])
     .withRouting({ apiPrefix: '/api' })
@@ -59,7 +61,7 @@ async function boot(csrfOrigins: readonly string[]) {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
     )
-  return { send }
+  return { app, send }
 }
 
 /** The `name=value` pairs of every `Set-Cookie`, as a browser would send them back. */
@@ -109,5 +111,48 @@ describe('auth.trustedOrigins and the framework CSRF origins (framework 0.5)', (
     const { send } = await boot(['https://other.example.com'])
     const signIn = await send('/api/auth/sign-in', { origin: 'https://other.example.com' }, ADMIN)
     expect(signIn.status).toBe(403)
+  })
+})
+
+describe("the invitation page's form is covered by the framework's CSRF token check", () => {
+  // The page's button posts a urlencoded form carrying `_token` (the XSRF-TOKEN cookie's value).
+  // The framework's CSRF check runs before auth's hook and verifies `_token` on every write that
+  // carries the session cookie; the same-origin check in auth is the second guard.
+  test('a form post without _token gets 419; with the page token it reaches auth', async () => {
+    const { app, send } = await boot([], { teams: true })
+    const signIn = await send('/api/auth/login', { origin: APP }, ADMIN)
+    expect(signIn.status).toBe(200)
+    const jar = cookiesOf(signIn)
+    const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
+    const xsrf = decodeURIComponent(jar.get('XSRF-TOKEN') ?? '')
+    expect(xsrf).not.toBe('')
+    const path = '/api/auth/team-invitations/inv_0123456789abcdefghijklmnopqrstuvwxyz'
+    // The page (GET) carries the token in its form.
+    const page = await app.handle(
+      new Request(`${APP}${path}`, { headers: { cookie, accept: 'text/html' } }),
+    )
+    expect(page.status).toBe(200)
+    const field = /name="_token" value="([^"]*)"/.exec(await page.text())?.[1]
+    expect(field).toBe(xsrf)
+    const post = (body: string) =>
+      app.handle(
+        new Request(`${APP}${path}`, {
+          method: 'POST',
+          headers: {
+            cookie,
+            origin: APP,
+            accept: 'text/html',
+            'content-type': 'application/x-www-form-urlencoded',
+          },
+          body,
+        }),
+      )
+    expect((await post('')).status).toBe(419)
+    expect((await post('_token=forged-token-value-1234567890')).status).toBe(419)
+    // With the page's token the framework lets it through: auth answers with its page (an unknown
+    // invitation), not the framework's 419.
+    const accepted = await post(`_token=${encodeURIComponent(xsrf)}`)
+    expect(accepted.status).not.toBe(419)
+    expect(await accepted.text()).toContain('This link or token is invalid or has expired.')
   })
 })

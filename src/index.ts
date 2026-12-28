@@ -82,6 +82,7 @@ export type {
   AuthLogger,
   LoginMethod,
   SecondFactor,
+  SessionMethod,
 } from './engine/ports/events.ts'
 export type { AuthMail, AuthMailer, RemovedCredentials } from './engine/ports/mailer.ts'
 export type * from './engine/ports/store.ts'
@@ -99,7 +100,11 @@ export {
   type TokenAuthentication,
   type TokenView,
 } from './engine/services/tokens.ts'
-export { memoryAuthStore, memoryCounterStore } from './engine/store/memory.ts'
+export {
+  type MemoryAuthStoreOptions,
+  memoryAuthStore,
+  memoryCounterStore,
+} from './engine/store/memory.ts'
 export {
   AUTH_ERRORS,
   FieldNotLoadedError,

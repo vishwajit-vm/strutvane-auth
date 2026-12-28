@@ -1,5 +1,71 @@
 # @strutvane/auth
 
+## 0.5.6
+
+### Patch Changes
+
+- ab92a77: MySQL and MariaDB: a passkey removal or a team role change that the database picks as a deadlock victim is now retried instead of answering 500 (#38).
+  
+  - **What changed.** The two checks that must not be skipped, "the team keeps an owner" (`changeMemberRole`, removing a member) and "the user keeps a way to sign in" (`deletePasskeyKeepingSignIn`), already decided from rows they lock. When two writers lock the same rows in opposite orders, InnoDB rolls one of them back with `ER_LOCK_DEADLOCK` (1213). The check then failed with a server error. Now the whole transaction runs again, as on PostgreSQL since 0.5.5: at most four attempts with a short random pause, every row locked and read again, so the retry decides from what the other writer committed. After the fourth attempt the error is thrown (fail closed: nothing was changed).
+  - **Not retried: a lock wait timeout** (`ER_LOCK_WAIT_TIMEOUT`, 1205). By default InnoDB rolls back only the waiting statement then, not the transaction, and the other writer has held the lock for `innodb_lock_wait_timeout` (50 s by default), so a retry would most likely wait that long again. It fails at once, as before, and changes nothing.
+  - **Call these checks outside your own transaction.** A deadlock rolls back the whole outer transaction, so inside one a retry cannot help: the MySQL store runs the check once and the error goes up. Your app must then stop writing in that transaction and retry the whole of it, on `ER_LOCK_DEADLOCK` (1213) or `ER_SP_DOES_NOT_EXIST` (1305). Until framework#65 is fixed, the second is what surfaces: the framework's savepoint rollback fails after the deadlock. Open transactions with `db.transaction()`, never a raw `BEGIN` under `db.session()`. The store port's TSDoc says so.
+  - Tested on real MySQL 8.4 and MariaDB 11.4 by forcing the deadlock: the check is retried on a one-connection pool, succeeds or refuses from the new rows, and never leaves a team without an owner or a user without a passkey.
+
+## 0.5.5
+
+### Patch Changes
+
+- Removing a passkey keeps a way to sign in (#35), and a session sign-in method this version does not know no longer fails to load (#36).
+  
+  - **Keep a way to sign in (#35).** `DELETE {api}/auth/user/passkeys/:id` is refused with 409 `last_sign_in_method` ("Add another way to sign in before removing this one"), removing nothing, when the passkey is the account's last way to sign in: no password and no other passkey. A password counts only while password sign-in is on. With email links on, every account keeps that way in, so the guard does not apply. A password reset by email is recovery, not a way in.
+  - **Atomic.** The check and the delete are one store operation, `AuthStore.deletePasskeyKeepingSignIn(userId, id, counted, options?)`, under one per-user lock: the user's `users` row, then the user's passkey rows it decides from (`SELECT … FOR UPDATE` on PostgreSQL, MySQL and MariaDB; the write lock on SQLite). Two removals at once can no longer both pass the check and leave zero passkeys.
+  - **Removal checks now lock the rows they read at every isolation level.** On PostgreSQL the passkey check and the existing last-owner check of a team (`changeMemberRole`, removing a member) decide from rows they lock, so they also hold when the database's default isolation is set to REPEATABLE READ or SERIALIZABLE. There, a check that would act on outdated rows is retried a few times and then fails with the database's error (fail closed). Tested on a real PostgreSQL at all three levels. MySQL and MariaDB already decided from locked rows.
+  - **Operators.** New `auth.system.removePasskey({ userId, passkeyId, allowLastSignInMethod? })` answers `'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'`. It goes through the same locked operation either way. By default it keeps a way in; only an explicit `allowLastSignInMethod: true` removes the last one, for a lost or compromised device, and then answers `'ok-last'` so the operator knows to give the user a way back (`node strut auth:user:password`). Deleting a user (`forgetUser`) and a password reset still remove passkeys without the guard, as before (documented as the two deliberate exceptions on the store port).
+  - **Custom stores.** `deletePasskeyKeepingSignIn` is optional on the `AuthStore` port in 0.5.x, so a custom store written for 0.5.4 still compiles. Without it the engine fails closed: every passkey removal a user asks for is refused with `last_sign_in_method`, and the store is named in one warning. An operator's explicit `allowLastSignInMethod: true` still removes (answered `'ok-last'`, as it could not be checked). Implement the method (the store contract in `test/support/store-contract.ts` shows what it must do); a later minor version may make it required.
+  - **Error code.** Over the identity contract (`createAppIdentity`) `last_sign_in_method` answers as `validation_failed`, like `last_admin`: the contract has no conflict code. The engine's own routes answer 409 `last_sign_in_method`.
+  - **Unknown session methods (#36).** A session row whose `method` this version does not know (written by a newer auth, then rolled back) now reads as `'unknown'` instead of throwing, so those sessions keep working instead of failing with a server error. `'unknown'` is never treated as a known method: nothing grants, skips or shortens a check because of it. The SQL stores log one warning per unknown value through the framework logger (never `console`). A session made from it (a second factor completing, impersonation) keeps the stored value, never the literal `'unknown'`, so the newer version reads it again after an upgrade. An unknown session `state` still fails closed.
+  - New store options `{ logger }` on `sqliteAuthStore`, `postgresAuthStore`, `mysqlAuthStore` and `memoryAuthStore` (the app provider passes the framework logger).
+
+  **Type changes** (a patch, but code that matches exhaustively over these may need a new case):
+
+  - `SessionMethod = LoginMethod | 'unknown'` (new): `AuthState.session.method`, `SessionView.method`, `SessionRecord.method` and the `login` event's `method` are now `SessionMethod`. Code that switches over them must handle `'unknown'`.
+  - `AuthErrorCode` gains `'last_sign_in_method'`.
+  - New `SignInCredential`, `PasskeyRemoval`, `PasskeyRemovalOptions`; `SessionRecord.storedMethod?` (optional).
+
+## 0.5.4
+
+### Patch Changes
+
+- b69c1c0: Tenant wildcards and `{ own: true }` grants now reach generated resources in teams apps (acceptance B-02, auth half; RFC-0027).
+  
+  - **The role map reads the framework's resource catalog.** A resource with no policy file used to have no known schema, so inside a team the `owner`'s `'*'` and a member's `'*.view'` never reached it, and `{ own: true }` never matched. On framework 0.5.6+, and only when the app opts in with `generatedResources: 'role-map'` in `config/auth.ts`, the provider reads each such resource's tenant and owner columns from the framework's `ResourceCatalogToken`, lazily, so they apply. Without the opt-in (unset, `'admin-only'`, anything else) auth never reads the catalog, so nothing new opens, not even through `permissions.can()` in hand-written routes. The owner column is inferred by the framework (`owner_id`, else `user_id` referencing `users`): run `node strut permissions` before opting in. A policy's schema and an explicit `schemas` entry still win. New `createPermissionProvider` option `catalog`.
+  - **Fail closed.** The catalog's answer is checked, not trusted:
+    - a description of another resource is ignored, and so is one of an identity, tenancy, audit or framework table or resource type (`users`, `sessions`, `teams`, any `team_*` table, tokens, roles and permissions, the deprecated Better Auth tables), by table name and by type;
+    - a tenant column must be a listed text or uuid column, else the resource counts as platform-wide, so tenant wildcards never reach it;
+    - an owner column must be a listed text, uuid or integer column;
+    - integer ids past 2^31-1, row values of the wrong type and non-UUID actor ids on a uuid owner column never match. They are refused, not answered with a server error.
+  - **Needs `@strutvane/framework` 0.5.6 or newer.** The peer dependency and `strutvane.compat` are now `^0.5.6`: auth imports `ResourceCatalogToken` and the `ResourceCatalog` contract, which 0.5.6 introduced. Upgrade the framework to 0.5.6 together with auth. Where nothing is bound under the token (the framework's v1 runtime), resources without a policy behave exactly as before.
+  - `defineAuthConfig` accepts `generatedResources: 'admin-only' | 'role-map'`. The framework reads it, and auth reads the catalog only when it is exactly `'role-map'`.
+  - Auth's own database connection now also passes `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` from the app's `.env`. The framework has read both since 0.5.1; before, auth dropped them when they were set only in `.env`.
+
+## 0.5.3
+
+### Patch Changes
+
+- Teams and API tokens work end to end in a teams app (acceptance run of 2026-12-15).
+  
+  - **Pending invitations (B-05).** A team's owners can list (`GET {api}/auth/teams/:team/invitations`, never the tokens, expired ones left out) and withdraw (`DELETE {api}/auth/teams/:team/invitations/:id`) pending invitations. Withdrawing is single use and emits `tenant.invitation.revoked`; another team's invitation id answers 404.
+  - **The invitation link works in every app (B-06).** The mail now links to `{api}/auth/team-invitations/<token>`, a page served by auth itself: opening it only shows a page (mail scanners open every link); a signed-in invitee gets one button that accepts. Scripts can `POST` the same URL. `links.invitationPath` in `config/auth.ts` points the mail at a screen of your own instead (a plain path on the app).
+  - **One error shape (B-07).** Every auth answer is now an RFC 9457 problem in the framework's shape: `type` URI, catalog title, `status`, `code`, `instance`, `issues` + `fieldErrors`, and `traceId` when the framework passes the request id. Auth's own codes (`weak_password`, `last_admin`, …) are registered with titles. A problem never echoes an invitation token from the path.
+  - **Team commands are listed in a teams app (B-08).** `node strut list` shows `tenant:create` and `tenant:member:add` when `config/tenancy.ts` says `enabled: true` (read as text, never run).
+  - **Team API details (B-09).** `POST {api}/auth/teams` takes `slug`; the last-owner problem's title says owner (the code stays `last_admin`, a stable code); `auth:user:create` in a teams app says when the new account is in no team yet.
+  - **A first API token from the command line (B-16).** `node strut auth:token:create <email> --name <name> [--ability <pattern>]… [--expires-in-days N] [--team <slug>]` prints a personal access token once (same rules as the settings route), `auth:token:list <email>` lists them (never a secret) and `auth:token:revoke <email> <id>` revokes one. The admin API has `createToken`, `listTokens` and `revokeToken`.
+  - **API tokens can reach one team's data, when bound to it (B-19).** Team access is opt-in per token: `auth:token:create <email> --name <name> --team <slug|id>` (or `createToken({ team })` in the admin API, `auth.system.createToken({ teamId })` in the engine) binds a new token to one team the account belongs to; creating one for a team the account is not in is refused. A bound token acts in that team only (`X-Tenant-Id` is optional; any other team is refused with 403), with the membership's role only, and only through the membership it was bound through (checked on every request). When that membership ends (removed by an owner, left, or `auth.system.removeMember`) the account's tokens bound to that team are deleted with it, in the same transaction; a member added back needs a new token, and an old one stays refused. A token bound to a team never gets platform roles, also if the app later turns teams off. A token cannot manage members or invitations. Tokens are bound only from the command line or the admin API; the settings route still makes unbound ones.
+  - **Upgrading: existing tokens keep their old access.** Every token made before 0.5.3, and every unbound one, reaches no team: with a team named in `X-Tenant-Id` it is refused (403), without one it works outside any team as before. Binding needs the new nullable columns `personal_access_tokens.team_id` and `team_member_seq`: run `node strut auth:migration`, then `node strut migrate` (until then everything else keeps working, and `--team` says which commands to run).
+  - **One tenant header.** `config/tenancy.ts` can name the tenant header (`header`, default `X-Tenant-Id`); the header resolver and a token's team both read that one name. A value that is not a plain header name (letters, digits and `-`), or that names a header HTTP, proxies or the framework already use (`Authorization`, `Cookie`, `Host`, `X-Forwarded-*`, `Content-*`, …), stops the boot with the fix.
+  - **Engine-only token attributes.** `tokenAbilities` and `tokenTeam` on an actor are always set by the engine: an app's `actorAttributes` can no longer set them, on token or session actors (native engine and the deprecated Better Auth adapter).
+  - Token names refuse control characters and bidirectional overrides. Auth's own logs never print an invitation token from the path; the README says how to keep it out of proxy logs.
+
 ## 0.5.2
 
 ### Patch Changes

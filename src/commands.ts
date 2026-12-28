@@ -16,77 +16,59 @@
  * - `auth:user:password <email> [--password-env VAR]`: set an existing account's password (the
  *   first admin whose one-time password was never shown). Asked twice, hidden, in a terminal;
  *   from an environment variable otherwise; never a flag. Signs every device out.
+ * - `auth:token:create <email> --name [--ability P]... [--expires-in-days N]`,
+ *   `auth:token:list <email>`, `auth:token:revoke <email> <id>`: personal access tokens from the
+ *   server (B-16). The new token is printed once and never logged.
  * - `tenant:create --name --slug --owner <email>` and
- *   `tenant:member:add --tenant <slug|id> --email --role`: team commands. They are hidden from
- *   `node strut list`, and in an app with teams off they refuse to run (exit 3) and say how to
- *   turn teams on (N-17). Why not register them only when teams are on: the CLI loads this
- *   module's commands once, before any app config is read, and lists them without asking the
- *   package, so the one thing a command can say up front is a fixed `hidden` flag.
+ *   `tenant:member:add --tenant <slug|id> --email --role`: team commands. `node strut list`
+ *   shows them only in an app with teams on (B-08: `hidden` is a getter that reads the
+ *   plain-data `config/tenancy.ts` synchronously, because the CLI reads it before any app config
+ *   is loaded), and in an app with teams off they refuse to run (exit 3) and say how to turn
+ *   teams on (N-17).
+ * - `auth:recover`: account recovery from the server's terminal (RFC-0030 §5): list admins,
+ *   reset a password, create an admin, reset second factors, sign a user out everywhere, each
+ *   with an audit record. See recover-command.ts.
  *
  * Exit codes follow the CLI: 0 success, 2 usage, 3 validation, 4 conflict, 5 database, 130 a
  * prompt cancelled with Ctrl+C.
  *
  * @module
  */
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import {
+  type IdentityAdmin,
   IdentityAdminError,
   IdentitySetupError,
   loadAuthProject,
   openIdentityAdmin,
 } from './admin.ts'
 import { passwordMessage } from './command-messages.ts'
-import { canPromptHidden, PromptAborted, type PromptTerminal, readHidden } from './hidden-prompt.ts'
+import {
+  ALLOW_ROOT_FLAG,
+  type AuthCommand,
+  type AuthCommandContext,
+  guarded,
+  newPassword,
+  processTerminal,
+  refuse,
+  refuseRoot,
+  str,
+  usage,
+} from './command-support.ts'
+import type { PromptTerminal } from './hidden-prompt.ts'
 import { createAppIdentity, RATE_LIMIT_TABLE } from './identity/app-identity.ts'
+import { bootAppPorts, type CommandPorts } from './identity/app-ports.ts'
 import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { ensureAuthConfig, PROVIDERS_FILE, registerAuthProvider } from './install.ts'
 import { copyAuthMigrations } from './migrations.ts'
+import { passwordSource } from './password-source.ts'
 import { rateLimitTableSql } from './postgres/rate-limit-store.ts'
-import { tenancyOn, tenancySettings } from './tenancy-settings.ts'
+import { printable } from './printable.ts'
+import { createRecoverCommand } from './recover-command.ts'
+import { tenancyEnabledInSource, tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
-/** The parts of the CLI's command context these commands use. */
-export interface AuthCommandContext {
-  readonly flags: Readonly<Record<string, string | boolean | string[] | undefined>>
-  /** Positional arguments, for commands that declare `args`. */
-  readonly args?: Readonly<Record<string, string | string[] | undefined>>
-  /** `interactive` is `false` with `--no-interactive`: never prompt then. */
-  readonly globals?: { readonly interactive?: boolean }
-  requireProject(): { readonly root: string }
-  readonly out: {
-    line(text?: string): void
-    success(text: string): void
-    info(text: string): void
-    warn(text: string): void
-  }
-}
-
-/** A contributed command, in the CLI's shape. */
-export interface AuthCommand {
-  readonly name: string
-  readonly description: string
-  readonly details?: string
-  readonly args?: Readonly<
-    Record<string, { readonly description?: string; readonly required?: boolean }>
-  >
-  readonly flags?: Readonly<
-    Record<
-      string,
-      {
-        readonly type: 'boolean' | 'string'
-        readonly description?: string
-        /** A string flag that may be given more than once (the CLI hands over a list). */
-        readonly multiple?: boolean
-      }
-    >
-  >
-  readonly examples?: readonly string[]
-  /** Left out of `node strut list` (still runnable, still in `node strut help <name>`). */
-  readonly hidden?: boolean
-  run(
-    ctx: AuthCommandContext,
-  ): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>
-}
+export type { AuthCommand, AuthCommandContext } from './command-support.ts'
 
 const BREAKPOINT = '--> statement-breakpoint'
 
@@ -96,9 +78,6 @@ const list = (v: unknown): string[] =>
     .filter((x): x is string => typeof x === 'string')
     .map((x) => x.trim())
     .filter((x) => x !== '')
-
-const str = (v: unknown): string | undefined =>
-  typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
 
 /** `20261114083000` for a Date (UTC), the framework's migration name prefix. */
 export function migrationStamp(date: Date): string {
@@ -134,42 +113,6 @@ export function toMigrationFile(
     statements.join(`;\n${BREAKPOINT}\n`) + ';',
     '',
   ].join('\n')
-}
-
-/** Turn an expected failure into a message and an exit code. */
-async function guarded(
-  ctx: AuthCommandContext,
-  run: () => Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined>,
-): Promise<{ readonly exitCode?: number; readonly data?: unknown } | undefined> {
-  try {
-    return await run()
-  } catch (error) {
-    if (error instanceof IdentityAdminError) {
-      ctx.out.warn(error.message)
-      return { exitCode: error.code === 'email_unavailable' ? 4 : 3 }
-    }
-    if (error instanceof IdentitySetupError) {
-      ctx.out.warn(error.message)
-      return { exitCode: 3 }
-    }
-    if (error instanceof PromptAborted) {
-      ctx.out.warn(passwordMessage('prompt_aborted'))
-      return { exitCode: 130 }
-    }
-    const code = (error as { code?: unknown }).code
-    if (typeof code === 'string' && /^(?:ECONNREFUSED|ENOTFOUND|28P01|3D000|57P03)$/.test(code)) {
-      ctx.out.warn(
-        `Cannot reach the database (${code}). Check DB_* in .env and that it is running.`,
-      )
-      return { exitCode: 5 }
-    }
-    throw error
-  }
-}
-
-const usage = (ctx: AuthCommandContext, message: string) => {
-  ctx.out.warn(message)
-  return { exitCode: 2 }
 }
 
 /**
@@ -297,9 +240,6 @@ const installCommand: AuthCommand = {
   },
 }
 
-/** The real terminal, looked up only when a prompt is needed (never at import). */
-const processTerminal = (): PromptTerminal => ({ input: process.stdin, output: process.stderr })
-
 /** The name an account gets when `--name` is left out: the part of the email before the @. */
 export function defaultNameFor(email: string): string {
   const local = email.slice(0, email.lastIndexOf('@')).trim()
@@ -333,7 +273,7 @@ export function createUserCreateCommand(
     description:
       'Create an account (password asked in the terminal or read from an environment variable)',
     details:
-      'Creates an account with the sign-up password rules. --role gives it a role from config/auth.ts (repeat it for several); --verified marks the email as confirmed, so email verification does not hold its first sign-in. The password is never a flag: in a terminal you are asked for it twice (nothing is shown); in scripts pass --password-env with the NAME of an environment variable that holds it. Exit codes: 2 usage, 3 refused (weak password, unknown role), 4 the email already has an account, 5 database unreachable, 130 cancelled.',
+      'Creates an account with the sign-up password rules. --role gives it a role from config/auth.ts (repeat it for several); --verified marks the email as confirmed, so email verification does not hold its first sign-in. The password is never a flag: in a terminal you are asked for it twice (nothing is shown); in scripts pass --password-env with the NAME of an environment variable that holds it. A --password-env NAME that a .env file also defines is refused (the value could come from that file). As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (weak password, unknown role), 4 the email already has an account, 5 database unreachable, 130 cancelled.',
     flags: {
       email: { type: 'string', description: 'Email address' },
       name: { type: 'string', description: 'Display name (default: the part before the @)' },
@@ -351,26 +291,27 @@ export function createUserCreateCommand(
         description:
           'Name of the environment variable holding the password (never pass it as a flag)',
       },
+      ...ALLOW_ROOT_FLAG,
     },
     examples: [
       'node strut auth:user:create --email ada@example.com --role admin --verified',
       'node strut auth:user:create --email ci@example.com --name "CI bot" --password-env CI_PASSWORD',
     ],
     async run(ctx) {
+      const asRoot = refuseRoot(ctx, 'auth:user:create')
+      if (asRoot) return asRoot
       const email = str(ctx.flags['email'])
       if (!email) return usage(ctx, passwordMessage('create_usage'))
       const name = str(ctx.flags['name']) ?? defaultNameFor(email)
       const roles = list(ctx.flags['role'])
       const verified = ctx.flags['verified'] === true
-      const envName = str(ctx.flags['password-env'])
-      let password: string | undefined
-      if (envName !== undefined) {
-        password = process.env[envName]
-        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
-      }
-      const io = password === undefined ? terminal() : undefined
-      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
-        return usage(ctx, passwordMessage('source_missing'))
+      const source = await passwordSource({
+        envName: str(ctx.flags['password-env']),
+        interactive: ctx.globals?.interactive !== false,
+        terminal,
+        projectRoot: () => ctx.requireProject().root,
+      })
+      if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
         const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
         try {
@@ -381,21 +322,11 @@ export function createUserCreateCommand(
               'email_unavailable',
               passwordMessage('create_taken', { email }),
             )
-          let secret = password
-          if (secret === undefined && io) {
-            const first = await readHidden(passwordMessage('create_prompt_password', { email }), io)
-            if (first === '') {
-              ctx.out.warn(passwordMessage('prompt_empty'))
-              return { exitCode: 3 }
-            }
-            const again = await readHidden(passwordMessage('prompt_repeat'), io)
-            if (again !== first) {
-              ctx.out.warn(passwordMessage('prompt_mismatch'))
-              return { exitCode: 3 }
-            }
-            secret = first
-          }
-          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const secret = await newPassword(
+            source,
+            passwordMessage('create_prompt_password', { email }),
+          )
+          if (typeof secret !== 'string') return refuse(ctx, secret, 3)
           const user = await idp.createUser({ email, name, password: secret, roles, verified })
           ctx.out.success(
             passwordMessage('create_done', {
@@ -406,6 +337,10 @@ export function createUserCreateCommand(
           )
           if (user.emailVerification && !user.verified)
             ctx.out.warn(passwordMessage('create_unverified', { email: user.email }))
+          // A teams app: say so when the new account is in no team (B-09), since it then sees no
+          // team data at all. A personal team (teams.personal) counts.
+          if (!user.inTeam && (await teamsEnabled(ctx.requireProject().root)))
+            ctx.out.info(passwordMessage('create_no_team', { email: user.email }))
           if (user.roles.length === 0 && user.availableRoles.length > 0)
             ctx.out.info(
               passwordMessage('create_no_role', {
@@ -442,13 +377,15 @@ export function createUserCreateCommand(
  */
 export function createUserPasswordCommand(
   terminal: () => PromptTerminal = processTerminal,
+  options: UserPasswordCommandOptions = {},
 ): AuthCommand {
+  const appPortsFor = options.appPorts ?? bootAppPorts
   return {
     name: 'auth:user:password',
     description:
       'Set the password of an existing account (asked in the terminal, or from an environment variable)',
     details:
-      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
+      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. The app is booted for its mailer and event bus: the owner is mailed that the password changed, and the listeners of the app see the events (when the app has no mailer, the command says so). A --password-env NAME that a .env file also defines is refused (the value could come from that file). As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
     args: {
       email: { description: 'Email address of the account (or --email)' },
     },
@@ -462,25 +399,39 @@ export function createUserPasswordCommand(
         description:
           'Name of the environment variable holding the password (never pass the password itself as a flag)',
       },
+      ...ALLOW_ROOT_FLAG,
     },
     examples: [
       'node strut auth:user:password admin@example.com',
       'node strut auth:user:password admin@example.com --password-env ADMIN_PASSWORD',
     ],
     async run(ctx) {
+      const asRoot = refuseRoot(ctx, 'auth:user:password')
+      if (asRoot) return asRoot
       const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
       if (!email) return usage(ctx, passwordMessage('usage'))
-      const envName = str(ctx.flags['password-env'])
-      let password: string | undefined
-      if (envName !== undefined) {
-        password = process.env[envName]
-        if (!password) return usage(ctx, passwordMessage('env_empty', { name: envName }))
-      }
-      const io = password === undefined ? terminal() : undefined
-      if (io && (ctx.globals?.interactive === false || !canPromptHidden(io.input)))
-        return usage(ctx, passwordMessage('source_missing'))
+      const source = await passwordSource({
+        envName: str(ctx.flags['password-env']),
+        interactive: ctx.globals?.interactive !== false,
+        terminal,
+        projectRoot: () => ctx.requireProject().root,
+      })
+      if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
-        const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+        const root = ctx.requireProject().root
+        const app = await appPortsFor(root)
+        const ports = app.ports
+        let idp: IdentityAdmin
+        try {
+          idp = await openIdentityAdmin({
+            root,
+            ...(ports?.mails ? { mailer: ports.mailer } : {}),
+            ...(ports ? { events: ports.events } : {}),
+          })
+        } catch (error) {
+          await app.close()
+          throw error
+        }
         try {
           // Look the account up before asking: never make someone type a password for nothing.
           const found = await idp.engine.findUserAsSystem({ email })
@@ -489,21 +440,8 @@ export function createUserPasswordCommand(
               'validation_failed',
               passwordMessage('not_found', { email }),
             )
-          let secret = password
-          if (secret === undefined && io) {
-            const first = await readHidden(passwordMessage('prompt_password', { email }), io)
-            if (first === '') {
-              ctx.out.warn(passwordMessage('prompt_empty'))
-              return { exitCode: 3 }
-            }
-            const again = await readHidden(passwordMessage('prompt_repeat'), io)
-            if (again !== first) {
-              ctx.out.warn(passwordMessage('prompt_mismatch'))
-              return { exitCode: 3 }
-            }
-            secret = first
-          }
-          if (secret === undefined) return usage(ctx, passwordMessage('source_missing'))
+          const secret = await newPassword(source, passwordMessage('prompt_password', { email }))
+          if (typeof secret !== 'string') return refuse(ctx, secret, 3)
           const result = await idp.setPassword({ email, password: secret })
           ctx.out.success(
             passwordMessage('done', {
@@ -512,6 +450,8 @@ export function createUserPasswordCommand(
               tokens: result.tokensRevoked,
             }),
           )
+          if (app.reason !== undefined)
+            ctx.out.info(passwordMessage('recover_not_notified', { reason: printable(app.reason) }))
           return {
             data: {
               id: result.userId,
@@ -521,16 +461,59 @@ export function createUserPasswordCommand(
             },
           }
         } finally {
+          // The engine's mail first (it may use the app's mailer), then the app.
           await idp.close()
+          await app.close()
         }
       })
     },
   }
 }
 
+/** Options for {@link createUserPasswordCommand}. */
+export interface UserPasswordCommandOptions {
+  /** The app's mailer and event sink. Default: boot the app ({@link bootAppPorts}). */
+  readonly appPorts?: (root: string) => Promise<CommandPorts>
+}
+
 /** What the team commands add to `node strut help <name>`. */
 const TEAMS_ONLY_DETAILS =
-  'Teams only: with teams off (features.teams in config/auth.ts and enabled in config/tenancy.ts) the command refuses to run, changes nothing, and says how to turn teams on. Hidden from node strut list for the same reason.'
+  'Teams only: with teams off (features.teams in config/auth.ts and enabled in config/tenancy.ts) the command refuses to run, changes nothing, and says how to turn teams on. Listed by node strut list only in an app with teams on. As root it refuses unless --allow-root (files it writes would belong to root).'
+
+/**
+ * The project folder `node strut` runs in: the nearest folder (from the working directory up)
+ * with a `config/` folder and a `package.json`. `undefined` outside a project.
+ */
+function projectFolder(from: string = process.cwd()): string | undefined {
+  let dir = from
+  for (;;) {
+    if (existsSync(join(dir, 'config')) && existsSync(join(dir, 'package.json'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
+/**
+ * Is tenancy on in the project `node strut` runs in, read SYNCHRONOUSLY from the plain-data
+ * `config/tenancy.ts` (the file the installer writes and `node strut migrate` reads)? Used only to
+ * decide whether `node strut list` shows the team commands (B-08): the CLI reads a command's
+ * `hidden` flag synchronously, before any app config is loaded. The file is read as text, never
+ * run ({@link tenancyEnabledInSource}); anything it cannot read counts as off (the commands stay
+ * hidden, and still run and check teams properly when called by name).
+ *
+ * @example
+ * tenancyListed('/srv/acme') // true when config/tenancy.ts says enabled: true
+ */
+export function tenancyListed(root: string | undefined = projectFolder()): boolean {
+  if (root === undefined) return false
+  const file = join(root, 'config', 'tenancy.ts')
+  try {
+    return existsSync(file) && tenancyEnabledInSource(readFileSync(file, 'utf8'))
+  } catch {
+    return false
+  }
+}
 
 /**
  * Are teams on in the app at `root`? The engine's own rule (`resolveFeatures`): tenancy on in
@@ -564,13 +547,19 @@ const tenantCreateCommand: AuthCommand = {
   name: 'tenant:create',
   description: 'Create a tenant (workspace) owned by an existing account (teams only)',
   details: TEAMS_ONLY_DETAILS,
-  hidden: true,
+  // Listed only where teams are on (B-08); read when `node strut list` asks.
+  get hidden() {
+    return !tenancyListed()
+  },
   flags: {
     name: { type: 'string', description: 'Tenant name' },
     slug: { type: 'string', description: 'URL-safe unique id, e.g. acme' },
     owner: { type: 'string', description: 'Email of the owner (must have an account)' },
+    ...ALLOW_ROOT_FLAG,
   },
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'tenant:create')
+    if (asRoot) return asRoot
     return guarded(ctx, async () => {
       const refused = await refuseWithoutTeams(ctx, 'tenant:create')
       if (refused) return refused
@@ -598,13 +587,19 @@ const memberAddCommand: AuthCommand = {
   name: 'tenant:member:add',
   description: 'Give an account a role in a tenant (replaces its previous role there; teams only)',
   details: TEAMS_ONLY_DETAILS,
-  hidden: true,
+  // Listed only where teams are on (B-08); read when `node strut list` asks.
+  get hidden() {
+    return !tenancyListed()
+  },
   flags: {
     tenant: { type: 'string', description: 'Tenant slug or id' },
     email: { type: 'string', description: 'Email of the account' },
     role: { type: 'string', description: 'A role from config/auth.ts, e.g. member or viewer' },
+    ...ALLOW_ROOT_FLAG,
   },
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'tenant:member:add')
+    if (asRoot) return asRoot
     return guarded(ctx, async () => {
       const refused = await refuseWithoutTeams(ctx, 'tenant:member:add')
       if (refused) return refused
@@ -628,13 +623,207 @@ const memberAddCommand: AuthCommand = {
   },
 }
 
+/** Epoch milliseconds as a UTC date and time, or `never`. */
+const when = (at: number | null): string =>
+  at === null ? 'never' : new Date(at).toISOString().replace('T', ' ').slice(0, 16)
+
+/**
+ * `auth:token:create <email>`: a personal access token for an existing account (B-16), what
+ * Sanctum's `createToken` from tinker is in Laravel. The operator already runs code next to the
+ * database, so no sign-in, password confirmation or rate limit; the settings route's rules apply
+ * otherwise (name, abilities within `tokens.abilities`, expiry within `tokens.maxExpiryDays`).
+ *
+ * The token is shown ONCE: on stdout on its own line (also with `--quiet`), or as `plainText` in
+ * the `--json` envelope. It is never written to a log, a file or an audit event (only its id is).
+ *
+ * @example
+ * node strut auth:token:create ci@acme.test --name "Nightly export" --ability invoice.view
+ */
+const tokenCreateCommand: AuthCommand = {
+  name: 'auth:token:create',
+  description: 'Create an API token for an account (printed once)',
+  details:
+    'Creates a personal access token for an existing account, with the same rules as creating one in the app: --ability (repeatable) must be a pattern config/auth.ts tokens.abilities allows (default: all of them), --expires-in-days at most tokens.maxExpiryDays (default 365). The token is printed once, on its own line (with --json: data.plainText); store it in a secret manager. In an app with teams a token reaches team data only when it is bound to one team with --team <slug|id> (the account must be a member; the token then acts in that team only, while the account stays a member); without --team it reaches no team. As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (unknown email, API tokens off, invalid value, not a member of --team), 5 database unreachable.',
+  args: { email: { description: 'Email address of the account (or --email)' } },
+  flags: {
+    email: {
+      type: 'string',
+      description: 'Email address of the account (instead of the argument)',
+    },
+    name: { type: 'string', description: 'What the token is for, e.g. "Nightly export"' },
+    ability: {
+      type: 'string',
+      multiple: true,
+      description: 'An ability pattern such as invoice.view or invoice.* (repeat for several)',
+    },
+    'expires-in-days': { type: 'string', description: 'Lifetime in days (default 365)' },
+    team: {
+      type: 'string',
+      description:
+        "Bind the token to one of the account's teams (slug or id): it reaches that team's data only",
+    },
+    ...ALLOW_ROOT_FLAG,
+  },
+  examples: [
+    'node strut auth:token:create ci@example.com --name "CI"',
+    'node strut auth:token:create ci@example.com --name "Acme sync" --team acme',
+    'node strut auth:token:create ci@example.com --name "Reports" --ability invoice.view --expires-in-days 30',
+  ],
+  async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:create')
+    if (asRoot) return asRoot
+    const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
+    const name = str(ctx.flags['name'])
+    if (!email || !name) return usage(ctx, passwordMessage('token_usage'))
+    const days = str(ctx.flags['expires-in-days'])
+    if (days !== undefined && !/^\d{1,6}$/.test(days))
+      return usage(ctx, passwordMessage('token_usage'))
+    const abilities = list(ctx.flags['ability'])
+    const team = str(ctx.flags['team'])
+    return guarded(ctx, async () => {
+      // A bound token is only ever used through tenancy; refuse --team where the app's own rule
+      // (config/tenancy.ts + features.teams) says teams are off, before anything is written.
+      if (team !== undefined && !(await teamsEnabled(ctx.requireProject().root))) {
+        ctx.out.warn(passwordMessage('token_team_teams_off'))
+        return { exitCode: 3 }
+      }
+      const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+      try {
+        const created = await idp.createToken({
+          email,
+          name,
+          ...(abilities.length > 0 ? { abilities } : {}),
+          ...(days !== undefined ? { expiresInDays: Number(days) } : {}),
+          ...(team !== undefined ? { team } : {}),
+        })
+        ctx.out.success(
+          passwordMessage('token_done', {
+            name: created.token.name,
+            id: created.token.id,
+            email: created.email,
+            abilities: created.token.abilities.join(', '),
+            expires: when(created.token.expiresAt),
+          }),
+        )
+        ctx.out.info(passwordMessage('token_once'))
+        // The secret on its own line, so `| tail -n 1` (or copying the line) gets exactly it.
+        if (ctx.out.raw) ctx.out.raw(created.plainText)
+        else ctx.out.line(created.plainText)
+        if (created.team !== null)
+          ctx.out.info(
+            passwordMessage('token_team_bound', {
+              team: created.team.slug ?? created.team.name,
+              id: created.team.id,
+              email: created.email,
+            }),
+          )
+        else if (created.teams && (await teamsEnabled(ctx.requireProject().root)))
+          ctx.out.info(passwordMessage('token_team_hint', { email: created.email }))
+        return {
+          data: {
+            id: created.token.id,
+            userId: created.userId,
+            email: created.email,
+            name: created.token.name,
+            abilities: created.token.abilities,
+            expiresAt: created.token.expiresAt,
+            teamId: created.token.teamId,
+            plainText: created.plainText,
+          },
+        }
+      } finally {
+        await idp.close()
+      }
+    })
+  },
+}
+
+/** `auth:token:list <email>`: an account's tokens (ids, names, abilities, dates; never a secret). */
+const tokenListCommand: AuthCommand = {
+  name: 'auth:token:list',
+  description: "List an account's API tokens (never the tokens themselves)",
+  details:
+    "Shows each token's id, name, abilities, last use and expiry. A token itself is shown only once, when it is created. Revoke one with node strut auth:token:revoke <email> <id>. As root it refuses unless --allow-root (files it writes would belong to root).",
+  args: { email: { description: 'Email address of the account (or --email)' } },
+  flags: {
+    email: {
+      type: 'string',
+      description: 'Email address of the account (instead of the argument)',
+    },
+    ...ALLOW_ROOT_FLAG,
+  },
+  examples: ['node strut auth:token:list ci@example.com'],
+  async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:list')
+    if (asRoot) return asRoot
+    const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
+    if (!email) return usage(ctx, passwordMessage('token_list_usage'))
+    return guarded(ctx, async () => {
+      const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+      try {
+        const tokens = await idp.listTokens({ email })
+        if (tokens.length === 0) ctx.out.info(passwordMessage('token_none', { email }))
+        for (const t of tokens)
+          ctx.out.line(
+            `${t.id}  ${printable(t.name)}  [${t.abilities.join(', ')}]  team ${t.teamId ?? 'none'}  last used ${when(t.lastUsedAt)}  expires ${when(t.expiresAt)}`,
+          )
+        return { data: { email, tokens } }
+      } finally {
+        await idp.close()
+      }
+    })
+  },
+}
+
+/** `auth:token:revoke <email> <id>`: revoke one token; it stops working at once. */
+const tokenRevokeCommand: AuthCommand = {
+  name: 'auth:token:revoke',
+  description: "Revoke one of an account's API tokens",
+  details:
+    "Revokes the token with this id (see node strut auth:token:list). It stops working on the next request. An id that is not one of this account's tokens changes nothing (exit 3). As root it refuses unless --allow-root (files it writes would belong to root).",
+  args: {
+    email: { description: 'Email address of the account (or --email)' },
+    id: { description: 'The token id (or --id)' },
+  },
+  flags: {
+    email: {
+      type: 'string',
+      description: 'Email address of the account (instead of the argument)',
+    },
+    id: { type: 'string', description: 'The token id (instead of the argument)' },
+    ...ALLOW_ROOT_FLAG,
+  },
+  examples: ['node strut auth:token:revoke ci@example.com 0193b6d2-7c41-7a40-9d1e-5b8f2a6c0e11'],
+  async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:revoke')
+    if (asRoot) return asRoot
+    const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
+    const id = str(ctx.args?.['id']) ?? str(ctx.flags['id'])
+    if (!email || !id) return usage(ctx, passwordMessage('token_revoke_usage'))
+    return guarded(ctx, async () => {
+      const idp = await openIdentityAdmin({ root: ctx.requireProject().root })
+      try {
+        await idp.revokeToken({ email, id })
+        ctx.out.success(passwordMessage('token_revoked', { email, id }))
+        return { data: { email, id, revoked: true } }
+      } finally {
+        await idp.close()
+      }
+    })
+  },
+}
+
 /** Every command auth contributes. */
 const commands: readonly AuthCommand[] = Object.freeze([
   installCommand,
   migrationCommand,
   createUserCreateCommand(),
   createUserPasswordCommand(),
+  tokenCreateCommand,
+  tokenListCommand,
+  tokenRevokeCommand,
   tenantCreateCommand,
   memberAddCommand,
+  createRecoverCommand(),
 ])
 export default commands

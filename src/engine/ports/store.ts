@@ -11,17 +11,44 @@
  *   `advanceTotpStep` and `advancePasskeyCounter` must succeed for exactly one of two concurrent
  *   callers (SQL: `DELETE … RETURNING` / a conditional `UPDATE`).
  * - **Guards are atomic.** `changeMemberRole` decides "would this leave the team without an
- *   admin?" in the same statement that writes (a conditional `UPDATE`/`DELETE`, or a row lock),
- *   never as a read followed by a write (CONSISTENCY #117).
+ *   admin?" and `deletePasskeyKeepingSignIn` "does the user keep another way to sign in?" from
+ *   rows they have LOCKED (SQL: `SELECT … FOR UPDATE` on the team or user row, then on every row
+ *   the decision reads; SQLite: the database write lock), never from a plain read followed by a
+ *   write (CONSISTENCY #117, auth#35). Locking reads see the latest commit at every isolation
+ *   level; a plain read under REPEATABLE READ or SERIALIZABLE sees the transaction's older
+ *   snapshot, and two writers could both pass. Where the database reports a serialization
+ *   conflict or picks the guard as a deadlock victim instead (PostgreSQL `40001`/`40P01`,
+ *   MySQL/MariaDB `ER_LOCK_DEADLOCK`, auth#38), the store retries the whole transaction (it is
+ *   idempotent) a few times, then fails closed with the error. Every future operation that takes
+ *   a way to sign in away (unlinking a social account, RFC-0025) must lock the same user row.
+ * - **Call the guards outside an app transaction.** Outside one, the guard owns its transaction
+ *   and retries it. Inside one:
+ *   - the MySQL/MariaDB store runs it once and the error goes up: a deadlock there rolls back the
+ *     WHOLE outer transaction, so a repeat would run outside any transaction, without its locks.
+ *     The app must stop writing in that transaction and retry the whole of it, on
+ *     `ER_LOCK_DEADLOCK` (1213) or, until framework#65 is fixed, `ER_SP_DOES_NOT_EXIST` (1305),
+ *     which is what surfaces today when the framework's savepoint rollback fails after the deadlock;
+ *   - the PostgreSQL store may retry inside the app's savepoint. That is safe: PostgreSQL rolls
+ *     back to the savepoint and keeps the outer transaction and its locks, so the retry still runs
+ *     inside it (under REPEATABLE READ or SERIALIZABLE it usually fails again and the error goes
+ *     up after the last attempt).
+ *   - Open transactions with the connection's `transaction()`, never a raw `BEGIN` (for example
+ *     inside `db.session()`): only transactions it opened are seen by `inTransaction()`.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.
- * - **Unknown enum values fail closed.** A row whose `state` or `method` is not one of the known
- *   values must throw, never map to a default (an unknown state read as `active` signs in a pending
- *   two-factor session).
+ * - **Unknown enum values fail closed.** A row whose `state` (or a one-time `purpose`) is not one
+ *   of the known values must throw, never map to a default (an unknown state read as `active` signs
+ *   in a pending two-factor session).
+ * - **Except a session's `method`** (auth#36): it only says how the user signed in, for the
+ *   sessions list and `state()`, and nothing grants anything because of it. A value this version
+ *   does not know (written by a newer auth, then rolled back) reads as `'unknown'`, never as one of
+ *   the known methods, and the store logs ONE warning per value through the logger it was given
+ *   (never `console`). Throwing would sign out every session a newer version created.
  *
  * @module
  */
+import type { SessionMethod } from './events.ts'
 
 /** A user row. */
 export interface UserRecord {
@@ -39,6 +66,14 @@ export interface UserRecord {
   readonly twoFactorLastStep: number | null
   readonly currentTeamId: string | null
   readonly createdAt: number
+  /**
+   * The credentials epoch (`users.credentials_epoch`, auth 0.5.7): a counter raised every time the
+   * account's credentials are revoked (a password change or reset, a second-factor reset, a
+   * sign-out everywhere). Every session and token carries the epoch it was issued under and works
+   * only while it still matches, so one a request already in flight issues on the old state is
+   * dead on arrival. Absent (`undefined`) reads as 0: a store or database without the column.
+   */
+  readonly credentialsEpoch?: number
 }
 
 /** The fields {@link AuthStore.updateUser} may change. */
@@ -71,16 +106,30 @@ export interface SessionRecord {
   readonly idleMs: number
   readonly remember: boolean
   /** How the user proved who they are at sign-in (shown in the sessions list). */
-  readonly method: 'password' | 'email-link' | 'passkey'
+  readonly method: SessionMethod
+  /**
+   * The text the store read when `method` is `'unknown'` (auth#36): a value a newer auth wrote.
+   * Copies of the session (rotation, a second factor completing, impersonation) carry it, and the
+   * store writes it back instead of the literal `'unknown'`, so the newer version reads its own
+   * value again after a roll-forward. Never shown, never trusted, never compared.
+   */
+  readonly storedMethod?: string
   readonly passwordConfirmedAt: number | null
   /** The admin who is impersonating `userId`, or `null`. */
   readonly impersonatorId: string | null
   readonly ip: string | null
   readonly userAgent: string | null
+  /** The user's credentials epoch when this session was issued (see {@link UserRecord}); absent = 0. */
+  readonly credentialsEpoch?: number
 }
 
-/** The fields {@link AuthStore.updateSession} may change. */
-export type SessionPatch = Partial<Pick<SessionRecord, 'lastSeenAt' | 'passwordConfirmedAt'>>
+/**
+ * The fields {@link AuthStore.updateSession} may change. `credentialsEpoch` re-stamps the one
+ * session a password change keeps (the user's own, which made the change).
+ */
+export type SessionPatch = Partial<
+  Pick<SessionRecord, 'lastSeenAt' | 'passwordConfirmedAt' | 'credentialsEpoch'>
+>
 
 /** What a one-time secret is for. One table serves them all; `purpose` keeps them apart. */
 export type OneTimePurpose =
@@ -119,6 +168,31 @@ export interface PasskeyRecord {
   readonly lastUsedAt: number | null
 }
 
+/**
+ * A stored credential that signs a user in on its own, for the "keep a way to sign in" guard
+ * (auth#35). The service passes the kinds that count under the app's config (a password counts
+ * only with `features.password` on). A new kind (a linked social account, RFC-0025) is added
+ * here, and every store must then say how it counts it: the stores key their checks by this
+ * union, so a store that forgets one does not compile.
+ */
+export type SignInCredential = 'password' | 'passkey'
+
+/**
+ * What {@link AuthStore.deletePasskeyKeepingSignIn} did: `'ok'` removed it and another way in
+ * remains; `'ok-last'` removed it although it was the last counted way in (only with
+ * `allowLast`); `'not-found'` and `'last-sign-in-method'` changed nothing.
+ */
+export type PasskeyRemoval = 'ok' | 'ok-last' | 'not-found' | 'last-sign-in-method'
+
+/** Options for {@link AuthStore.deletePasskeyKeepingSignIn}. */
+export interface PasskeyRemovalOptions {
+  /**
+   * Remove it even when it is the last counted way in (an operator's explicit choice), still
+   * under the same lock, and report that it was (`'ok-last'`).
+   */
+  readonly allowLast?: boolean
+}
+
 /** A personal access token row (Sanctum's `personal_access_tokens`). */
 export interface TokenRecord {
   readonly id: string
@@ -129,6 +203,20 @@ export interface TokenRecord {
   readonly createdAt: number
   readonly lastUsedAt: number | null
   readonly expiresAt: number | null
+  /**
+   * The one team this token may act in (`personal_access_tokens.team_id`, added in 0.5.3), or
+   * `null`/absent: no team at all. Stores write the column only for a bound token, so an app that
+   * has not run the 0.5.3 migration keeps working with unbound tokens.
+   */
+  readonly teamId?: string | null
+  /**
+   * The `team_members.seq` of the membership the token was bound through. The token acts in its
+   * team only while that SAME membership row exists: a member removed and added back gets a new
+   * row (a new seq), so a token bound before the removal never comes back to life.
+   */
+  readonly teamMemberSeq?: number | null
+  /** The user's credentials epoch when this token was issued (see {@link UserRecord}); absent = 0. */
+  readonly credentialsEpoch?: number
 }
 
 /** A team row. */
@@ -149,6 +237,12 @@ export interface MemberRecord {
   readonly teamId: string
   readonly userId: string
   readonly role: string
+  /**
+   * The row's key (`team_members.seq`), set by the store when it reads a membership; a role change
+   * keeps it, a removal and re-add gives a new one. Token team bindings compare it (B-19). A store
+   * that leaves it out makes every team-bound token refuse (fail closed).
+   */
+  readonly seq?: number | undefined
 }
 
 /** A team invitation row; the token is stored as a digest and bound to `email`. */
@@ -184,6 +278,29 @@ export interface AuthStore {
   /** Global roles (Laravel-style `user_roles`; names are defined in code). */
   listUserRoles(userId: string): Promise<readonly string[]>
   setUserRoles(userId: string, roles: readonly string[]): Promise<void>
+  /**
+   * The ids of the users holding the global role `role` (byte-exact match), ordered by id:
+   * `node strut auth:recover` lists the platform admins with it (RFC-0030 §5.4).
+   *
+   * Optional in 0.5.x so a custom store written for an earlier 0.5 still compiles: without it the
+   * admin list is unavailable (the command says so) and nothing else changes.
+   *
+   * @example
+   * const adminIds = await store.listUserIdsWithRole?.('admin')
+   */
+  listUserIdsWithRole?(role: string): Promise<readonly string[]>
+  /**
+   * Raise the user's credentials epoch by one, atomically, and resolve the new value
+   * (`undefined` for an unknown user, or a database without the 0.5.7 column: then sessions and
+   * tokens are checked against 0 as before, and revocation still deletes them).
+   *
+   * Optional in 0.5.x so a custom store written for an earlier 0.5 still compiles; without it
+   * revocation works as in 0.5.6 (rows are deleted, no epoch check).
+   *
+   * @example
+   * const epoch = await store.bumpCredentialsEpoch?.(user.id) // 1
+   */
+  bumpCredentialsEpoch?(userId: string): Promise<number | undefined>
 
   // Sessions
   createSession(session: SessionRecord): Promise<void>
@@ -224,8 +341,43 @@ export interface AuthStore {
     expected: number,
     patch: { readonly counter: number; readonly lastUsedAt: number; readonly backedUp: boolean },
   ): Promise<boolean>
-  /** Delete one of `userId`'s passkeys; false when it does not belong to them. */
+  /**
+   * Delete one of `userId`'s passkeys, unguarded and without the per-user lock; false when it
+   * does not belong to them. Every removal a user or an operator asks for goes through
+   * {@link deletePasskeyKeepingSignIn}. The two deliberate exceptions are the engine's own sweeps,
+   * where "another way in remains" is not the question:
+   * - `removeCredentials` (password reset, first mailbox proof): the owner just proved the mailbox
+   *   and sets a password (or signs in by email link) in the same flow;
+   * - `system.forgetUser`: the account no longer exists.
+   */
   deletePasskey(userId: string, id: string): Promise<boolean>
+  /**
+   * Delete one of `userId`'s passkeys only if the user still has another way to sign in after it:
+   * one of the `counted` credentials other than this passkey (a password, another passkey).
+   * Atomic (auth#35): the check and the delete run under one per-user lock, so two removals at
+   * once (or a removal and any other operation that takes a way in away) cannot both pass it.
+   * Call it outside an app transaction: only there can a deadlock be retried (see the rules above).
+   *
+   * Resolves `'not-found'` when the passkey is not `userId`'s (or the user does not exist), and
+   * `'last-sign-in-method'` when it is their last counted way in; neither changes anything. With
+   * `allowLast` the last one is removed too, under the same lock, as `'ok-last'`.
+   *
+   * Optional in 0.5.x so a custom store written for 0.5.4 still compiles: without it the engine
+   * fails closed and refuses every passkey removal a user asks for (`last_sign_in_method`, with a
+   * warning saying to implement this method). Implement it: a later minor version may make it required.
+   *
+   * @example
+   * ```ts
+   * const outcome = await store.deletePasskeyKeepingSignIn?.(user.id, passkeyId, ['password', 'passkey'])
+   * if (outcome === 'last-sign-in-method') throw new AuthError('last_sign_in_method')
+   * ```
+   */
+  deletePasskeyKeepingSignIn?(
+    userId: string,
+    id: string,
+    counted: readonly SignInCredential[],
+    options?: PasskeyRemovalOptions,
+  ): Promise<PasskeyRemoval>
 
   // Personal access tokens
   addToken(token: TokenRecord): Promise<void>
@@ -235,6 +387,11 @@ export interface AuthStore {
   /** Delete one of `userId`'s tokens; false when it does not belong to them. */
   deleteToken(userId: string, id: string): Promise<boolean>
   deleteUserTokens(userId: string): Promise<number>
+  /**
+   * Delete `userId`'s tokens bound to `teamId` (their membership ended). Resolves to the number
+   * deleted; 0 on a schema without the 0.5.3 token columns (no token can be bound there).
+   */
+  deleteTeamTokens(userId: string, teamId: string): Promise<number>
 
   // Teams
   /**
@@ -253,13 +410,22 @@ export interface AuthStore {
   removeMember(teamId: string, userId: string): Promise<void>
   /**
    * Change a member's role (`null` removes them), atomically refusing when it would leave the team
-   * with no admin.
+   * with no admin. Call it outside an app transaction: only there can a deadlock be retried (see
+   * the rules above).
    */
   changeMemberRole(
     teamId: string,
     userId: string,
     role: string | null,
   ): Promise<'ok' | 'not-found' | 'last-admin'>
+  /**
+   * End a membership: delete the member row AND that user's tokens bound to the team, in ONE
+   * transaction, under the same last-owner guard as `changeMemberRole(teamId, userId, null)`.
+   * `'not-found'` and `'last-admin'` change nothing; a failure part-way changes nothing either
+   * (retry it). On a schema without the 0.5.3 token columns only the member row goes (no token can
+   * be bound there). Call it outside an app transaction, like `changeMemberRole`.
+   */
+  removeMemberWithTokens(teamId: string, userId: string): Promise<'ok' | 'not-found' | 'last-admin'>
   /**
    * Rename a team role on every membership and pending invitation, in one transaction. Idempotent
    * (a second call changes nothing); resolves to the number of rows changed. Used to move teams

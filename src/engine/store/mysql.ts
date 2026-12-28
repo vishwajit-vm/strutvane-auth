@@ -21,6 +21,14 @@
  * - the TOTP step and the passkey counter: a conditional `UPDATE` (one statement);
  * - "another owner remains": a transaction that locks every member row of the team first, so two
  *   owners demoting each other at once are serialised (CONSISTENCY #117);
+ * - "another way to sign in remains" (auth#35): a transaction that locks the user's `users` row
+ *   and their passkey rows (locking reads, which always see the latest commit), so two removals
+ *   of one user's passkeys are serialised;
+ * - both guards run in {@link transactionWithRetry} (auth#38): when InnoDB picks the guard as a
+ *   deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the whole transaction is rolled back), the whole
+ *   transaction runs again (at most four attempts), so the request answers instead of failing
+ *   with a 500. A lock wait timeout (1205) is not retried (see `retry.ts`). Call the guards
+ *   outside an app transaction: inside one they run once and never retry;
  * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked.
  *
  * **Exact comparisons.** A MySQL or MariaDB text column usually has a case- and accent-insensitive
@@ -39,22 +47,49 @@ import { TEAM_OWNER_ROLE } from '../config.ts'
 import type { Clock } from '../ports/clock.ts'
 import { systemClock } from '../ports/clock.ts'
 import type { CounterStore } from '../ports/counter-store.ts'
+import type { AuthLogger } from '../ports/events.ts'
 import type {
   AuthStore,
   InvitationRecord,
   MemberRecord,
   OneTimeRecord,
   PasskeyRecord,
+  PasskeyRemoval,
   SessionRecord,
+  SignInCredential,
   TeamRecord,
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
+import {
+  EPOCH_COLUMN,
+  epochMissingWarning,
+  epochOf,
+  isMissingColumn,
+  isMissingTokenTeamColumn,
+  seqOf,
+  teamIdOf,
+} from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { transactionWithRetry } from './retry.ts'
+import {
+  methodToStore,
+  type SessionMethodReader,
+  sessionMethodFields,
+  sessionMethodReader,
+} from './session-method.ts'
+import { byUserId } from './user-order.ts'
 import { fromTimestamp, userIdFrom, userKey } from './users-table.ts'
 
-/** The part of the framework's `Connection` the store uses (the app's, or one auth opened). */
-export type MysqlConnectionLike = Pick<Connection, 'run' | 'transaction' | 'grammar'>
+/**
+ * The part of the framework's `Connection` the store uses (the app's, or one auth opened).
+ * `inTransaction` tells the guards whether they own their transaction (only then is a deadlock
+ * retried, auth#38).
+ */
+export type MysqlConnectionLike = Pick<
+  Connection,
+  'run' | 'transaction' | 'grammar' | 'inTransaction'
+>
 
 type Row = Readonly<Record<string, unknown>>
 
@@ -107,7 +142,6 @@ function oneOf<T extends string>(row: Row, key: string, allowed: readonly T[]): 
 }
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
-const SESSION_METHODS: readonly SessionRecord['method'][] = ['password', 'email-link', 'passkey']
 
 const toUser = (r: Row): UserRecord => ({
   id: userIdFrom(r['id'], 'id'),
@@ -121,14 +155,16 @@ const toUser = (r: Row): UserRecord => ({
   currentTeamId: strOrNull(r, 'current_team_id'),
   // Rows the app inserted without timestamps have none; the engine only displays it.
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
-const toSession = (r: Row): SessionRecord => ({
+const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => ({
   digest: str(r, 'id'),
   userId: str(r, 'user_id'),
   // Fail closed: mapping "anything else" to 'active' would sign in a pending 2FA session.
   state: oneOf(r, 'state', SESSION_STATES),
-  method: oneOf(r, 'method', SESSION_METHODS),
+  // Display only: an unknown value reads as 'unknown' with one warning (auth#36).
+  ...sessionMethodFields(methodOf, r['method']),
   createdAt: num(r, 'created_at'),
   lastSeenAt: num(r, 'last_activity'),
   expiresAt: num(r, 'expires_at'),
@@ -138,6 +174,7 @@ const toSession = (r: Row): SessionRecord => ({
   impersonatorId: strOrNull(r, 'impersonator_id'),
   ip: strOrNull(r, 'ip_address'),
   userAgent: strOrNull(r, 'user_agent'),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toOneTime = (r: Row): OneTimeRecord => ({
@@ -171,6 +208,9 @@ const toToken = (r: Row): TokenRecord => ({
   createdAt: num(r, 'created_at'),
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
+  teamId: teamIdOf(r['team_id']),
+  teamMemberSeq: seqOf(r['team_member_seq']),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -185,6 +225,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  seq: seqOf(r['seq']) ?? undefined,
 })
 
 const toInvitation = (r: Row): InvitationRecord => ({
@@ -234,6 +275,7 @@ const USER_TIMESTAMPS: ReadonlySet<string> = new Set(['emailVerifiedAt', 'twoFac
 const SESSION_COLUMNS: Readonly<Record<string, string>> = {
   lastSeenAt: 'last_activity',
   passwordConfirmedAt: 'password_confirmed_at',
+  credentialsEpoch: 'credentials_epoch',
 }
 const PASSKEY_COLUMNS: Readonly<Record<string, string>> = {
   name: 'name',
@@ -277,16 +319,31 @@ function isDuplicate(db: MysqlConnectionLike, error: unknown): boolean {
   return false
 }
 
+/** Options for {@link mysqlAuthStore}. */
+export interface MysqlAuthStoreOptions {
+  /**
+   * Where the store reports rows it reads in a safe way instead of throwing (a session `method`
+   * this version does not know, auth#36). The app provider passes the framework's logger.
+   */
+  readonly logger?: AuthLogger
+}
+
 /**
  * An {@link AuthStore} on a MySQL or MariaDB `Connection` of the framework. The tables must
  * exist: the app's migrations create them (`node strut migrate`).
  *
  * @example
  * ```ts
- * const store = mysqlAuthStore(app.make(DatabaseConnectionToken))
+ * const store = mysqlAuthStore(app.make(DatabaseConnectionToken), { logger })
  * ```
  */
-export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
+export function mysqlAuthStore(
+  db: MysqlConnectionLike,
+  options: MysqlAuthStoreOptions = {},
+): AuthStore {
+  const methodOf = sessionMethodReader('mysql', options.logger)
+  const warnEpochMissing = epochMissingWarning(options.logger)
+  const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   const rows = async (fragment: SqlFragment): Promise<readonly Row[]> =>
     (await db.run(fragment)).rows
   const first = async (fragment: SqlFragment): Promise<Row | undefined> => (await rows(fragment))[0]
@@ -307,6 +364,50 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     return row ? toUser(row) : undefined
   }
 
+  /**
+   * The last-owner guarded role change (`role` null removes the member). With `withTokens`, the
+   * removed member's tokens bound to this team are deleted in the SAME transaction: a failure
+   * rolls both back. MySQL/MariaDB undo only the failing statement on an unknown column, so a
+   * schema without the 0.5.3 columns just skips the token delete.
+   *
+   * A deadlock victim is retried as a whole (auth#38): every attempt locks and reads the member
+   * rows again, so a retry decides from what the other transaction committed.
+   */
+  const changeRole = (
+    teamId: string,
+    userId: string,
+    role: string | null,
+    withTokens: boolean,
+  ): Promise<'ok' | 'not-found' | 'last-admin'> =>
+    // Lock every member row of the team first: a concurrent change on the same team waits here,
+    // then sees this one's result, so two owners can't demote each other at once (#117).
+    transactionWithRetry(db, async () => {
+      const members = (
+        await rows(
+          sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
+        )
+      ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
+      const member = members.find((m) => m.userId === userId)
+      if (member === undefined) return 'not-found'
+      const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
+      if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
+        return 'last-admin'
+      const where = all(exact('team_id', teamId), exact('user_id', userId))
+      await run(
+        role === null
+          ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
+          : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
+      )
+      if (withTokens)
+        try {
+          await run(
+            sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+          )
+        } catch (error) {
+          if (!isMissingTokenTeamColumn(error)) throw error
+        }
+      return 'ok'
+    })
   return {
     async createUser(u) {
       // The id is the users table's own (auto-increment): `u.id` is the engine's proposal, used
@@ -377,22 +478,55 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
           )
       })
     },
+    async listUserIdsWithRole(role) {
+      // Only rows whose account still exists: a role row whose user is gone is never listed as an
+      // admin. The role compares byte for byte (exact), like every other lookup here; sorted in
+      // code, not by the column's collation.
+      const found = await rows(
+        sql`SELECT ${id('user_id')} FROM ${id('user_roles')} WHERE ${exact('role', role)} AND ${id('user_id')} IN (SELECT ${id('id')} FROM ${id('users')})`,
+      )
+      return found.map((r) => userIdFrom(r['user_id'], 'user_roles.user_id')).sort(byUserId)
+    },
+    async bumpCredentialsEpoch(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return undefined
+      try {
+        // No RETURNING in MySQL: the UPDATE locks the row until the transaction ends, so the read
+        // after it sees this bump and no other.
+        return await db.transaction(async () => {
+          const changed = await run(
+            sql`UPDATE ${id('users')} SET ${id(EPOCH_COLUMN)} = COALESCE(${id(EPOCH_COLUMN)}, 0) + 1 WHERE ${id('id')} = ${key}`,
+          )
+          if (changed !== 1) return undefined
+          const row = await first(
+            sql`SELECT ${id(EPOCH_COLUMN)} FROM ${id('users')} WHERE ${id('id')} = ${key}`,
+          )
+          return row ? epochOf(row[EPOCH_COLUMN]) : undefined
+        })
+      } catch (error) {
+        if (!isMissingColumn(error, [EPOCH_COLUMN])) throw error
+        warnEpochMissing()
+        return undefined
+      }
+    },
 
     async createSession(s) {
+      // The epoch column only when it is not 0: before the 0.5.7 migration every epoch is 0.
+      const epoch = s.credentialsEpoch ?? 0
       await run(
         sql`INSERT INTO ${id('auth_sessions')} (${id('id')}, ${id('user_id')}, ${id('state')}, ${id('method')},
              ${id('created_at')}, ${id('last_activity')}, ${id('expires_at')}, ${id('idle_ms')}, ${id('remember')},
-             ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')})
-            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${s.method}, ${s.createdAt}, ${s.lastSeenAt},
+             ${id('password_confirmed_at')}, ${id('impersonator_id')}, ${id('ip_address')}, ${id('user_agent')}${epoch > 0 ? sql`, ${id(EPOCH_COLUMN)}` : sql``})
+            VALUES (${s.digest}, ${s.userId}, ${s.state}, ${methodToStore(s)}, ${s.createdAt}, ${s.lastSeenAt},
              ${s.expiresAt}, ${s.idleMs}, ${s.remember ? 1 : 0}, ${s.passwordConfirmedAt},
-             ${s.impersonatorId}, ${s.ip}, ${s.userAgent})`,
+             ${s.impersonatorId}, ${s.ip}, ${s.userAgent}${epoch > 0 ? sql`, ${epoch}` : sql``})`,
       )
     },
     async findSession(digest) {
       const row = await first(
         sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('id', digest)}`,
       )
-      return row ? toSession(row) : undefined
+      return row ? toSessionRow(row) : undefined
     },
     async updateSession(digest, patch) {
       const set = setClause(patch, SESSION_COLUMNS)
@@ -415,7 +549,7 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
         await rows(
           sql`SELECT * FROM ${id('auth_sessions')} WHERE ${exact('user_id', userId)} ORDER BY ${id('seq')}`,
         )
-      ).map(toSession)
+      ).map(toSessionRow)
     },
 
     async putOneTime(r) {
@@ -514,13 +648,50 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
         )) === 1
       )
     },
+    async deletePasskeyKeepingSignIn(userId, passkeyId, counted, options = {}) {
+      const key = userKey(userId)
+      if (key === undefined) return 'not-found'
+      // A deadlock victim is retried as a whole (auth#38); each attempt locks and reads again.
+      return transactionWithRetry(db, async (): Promise<PasskeyRemoval> => {
+        // Lock the user's row, then all their passkey rows: a concurrent removal waits here, and
+        // these LOCKING reads see its commit (a plain read could use an older snapshot under
+        // REPEATABLE READ). Two removals of the last two passkeys cannot both pass (auth#35).
+        const user = await first(
+          sql`SELECT ${id('password')} FROM ${id('users')} WHERE ${id('id')} = ${key} FOR UPDATE`,
+        )
+        if (user === undefined) return 'not-found'
+        const keys = (
+          await rows(
+            sql`SELECT ${id('id')} FROM ${id('passkeys')} WHERE ${exact('user_id', userId)} FOR UPDATE`,
+          )
+        ).map((r) => str(r, 'id'))
+        if (!keys.includes(passkeyId)) return 'not-found'
+        const otherWayIn: Record<SignInCredential, () => boolean> = {
+          password: () => strOrNull(user, 'password') !== null,
+          passkey: () => keys.some((k) => k !== passkeyId),
+        }
+        const last = !counted.some((kind) => otherWayIn[kind]())
+        if (last && options.allowLast !== true) return 'last-sign-in-method'
+        await run(
+          sql`DELETE FROM ${id('passkeys')} WHERE ${all(exact('id', passkeyId), exact('user_id', userId))}`,
+        )
+        return last ? 'ok-last' : 'ok'
+      })
+    },
 
     async addToken(t) {
+      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      const epoch = t.credentialsEpoch ?? 0
+      const teamColumns = t.teamId ? sql`, ${id('team_id')}, ${id('team_member_seq')}` : sql``
+      const teamValues = t.teamId ? sql`, ${t.teamId}, ${t.teamMemberSeq ?? null}` : sql``
+      const epochColumn = epoch > 0 ? sql`, ${id(EPOCH_COLUMN)}` : sql``
+      const epochValue = epoch > 0 ? sql`, ${epoch}` : sql``
       await run(
         sql`INSERT INTO ${id('personal_access_tokens')} (${id('id')}, ${id('user_id')}, ${id('name')}, ${id('token')},
-             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')})
+             ${id('abilities')}, ${id('created_at')}, ${id('last_used_at')}, ${id('expires_at')}${teamColumns}${epochColumn})
             VALUES (${t.id}, ${t.userId}, ${t.name}, ${t.digest}, ${JSON.stringify(t.abilities)}, ${t.createdAt},
-             ${t.lastUsedAt}, ${t.expiresAt})`,
+             ${t.lastUsedAt}, ${t.expiresAt}${teamValues}${epochValue})`,
       )
     },
     async findTokenByDigest(digest) {
@@ -550,6 +721,16 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
     },
     async deleteUserTokens(userId) {
       return run(sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${exact('user_id', userId)}`)
+    },
+    async deleteTeamTokens(userId, teamId) {
+      try {
+        return await run(
+          sql`DELETE FROM ${id('personal_access_tokens')} WHERE ${all(exact('user_id', userId), exact('team_id', teamId))}`,
+        )
+      } catch (error) {
+        if (isMissingTokenTeamColumn(error)) return 0
+        throw error
+      }
     },
 
     async createTeam(team, owner) {
@@ -620,27 +801,10 @@ export function mysqlAuthStore(db: MysqlConnectionLike): AuthStore {
       )
     },
     async changeMemberRole(teamId, userId, role) {
-      // Lock every member row of the team first: a concurrent change on the same team waits here,
-      // then sees this one's result, so two owners can't demote each other at once (#117).
-      return db.transaction(async () => {
-        const members = (
-          await rows(
-            sql`SELECT ${id('user_id')}, ${id('role')} FROM ${id('team_members')} WHERE ${exact('team_id', teamId)} FOR UPDATE`,
-          )
-        ).map((r) => ({ userId: str(r, 'user_id'), role: str(r, 'role') }))
-        const member = members.find((m) => m.userId === userId)
-        if (member === undefined) return 'not-found'
-        const otherOwner = members.some((m) => m.userId !== userId && m.role === TEAM_OWNER_ROLE)
-        if (member.role === TEAM_OWNER_ROLE && role !== TEAM_OWNER_ROLE && !otherOwner)
-          return 'last-admin'
-        const where = all(exact('team_id', teamId), exact('user_id', userId))
-        await run(
-          role === null
-            ? sql`DELETE FROM ${id('team_members')} WHERE ${where}`
-            : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${role} WHERE ${where}`,
-        )
-        return 'ok'
-      })
+      return changeRole(teamId, userId, role, false)
+    },
+    async removeMemberWithTokens(teamId, userId) {
+      return changeRole(teamId, userId, null, true)
     },
     async addInvitation(i) {
       await run(

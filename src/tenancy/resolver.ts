@@ -17,6 +17,7 @@
  */
 import type { Actor, TenantContext, TenantStrategy } from '@strutvane/framework/contracts'
 import { isUuid } from '../policy/schema.ts'
+import { tokenTeamOf } from '../token-abilities.ts'
 
 /** What a resolver receives. */
 export interface TenantResolveInput {
@@ -105,6 +106,51 @@ export function pathResolver(options: {
 }
 
 /**
+ * The tenant header's default name (`X-Tenant-Id`, lowercase as `Headers` reads it): what
+ * {@link headerResolver} and a personal access token's team (identity/native.ts) read unless
+ * `config/tenancy.ts` names another (`header`, through {@link tenantHeaderName}).
+ */
+export const DEFAULT_TENANT_HEADER = 'x-tenant-id'
+
+/** A tenant header name: letters, digits and `-` only, 1 to 64 characters. */
+const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/
+
+/**
+ * Header names that already mean something to HTTP, browsers, proxies or the framework, refused
+ * as the tenant header: credentials (`authorization`, `cookie`, the CSRF headers), routing and
+ * client-address headers proxies set or rewrite (`host`, `forwarded`, `x-forwarded-*`,
+ * `x-real-*`, `cf-*`), request ids, and the connection and body framing headers.
+ */
+const RESERVED_HEADER =
+  /^(?:authorization|proxy-authorization|cookie|host|forwarded|x-forwarded-.*|x-real-.*|cf-.*|x-xsrf-token|x-csrf-token|x-request-id|x-correlation-id|connection|te|upgrade|transfer-encoding|content-.*)$/
+
+/**
+ * The tenant header's name from `config/tenancy.ts` `header`, lowercased: one value for the
+ * provider's {@link headerResolver} and the native engine's token team, so both always read the
+ * same header. Missing means {@link DEFAULT_TENANT_HEADER}. A value that is not a plain header
+ * name (letters, digits and `-`), or that names a header HTTP, proxies or the framework already
+ * use (`Authorization`, `Cookie`, `Host`, `X-Forwarded-*`, `Content-*`, …), stops the boot (fail
+ * closed) instead of silently falling back to the default.
+ *
+ * @example
+ * tenantHeaderName(undefined) // 'x-tenant-id'
+ * tenantHeaderName('X-Team-Id') // 'x-team-id'
+ */
+export function tenantHeaderName(value: unknown): string {
+  if (value === undefined) return DEFAULT_TENANT_HEADER
+  if (typeof value !== 'string' || !HEADER_NAME.test(value))
+    throw new TypeError(
+      `config/tenancy.ts: header must be a header name made of letters, digits and - only (at most 64 characters), such as "X-Tenant-Id"; got ${JSON.stringify(value)}. Fix the value or remove it to use X-Tenant-Id.`,
+    )
+  const name = value.toLowerCase()
+  if (RESERVED_HEADER.test(name))
+    throw new TypeError(
+      `config/tenancy.ts: header "${value}" is already used by HTTP, proxies or the framework (credentials, routing, client address, request ids or body framing), so it cannot name the tenant. Use a header of your own, such as "X-Tenant-Id" or "X-Team-Id".`,
+    )
+  return name
+}
+
+/**
  * `X-Tenant-Id: <uuid>`, **only from trusted callers** (internal services behind your network).
  *
  * The header is trivially forged by browsers and scripts, so `trust` is required and is checked
@@ -117,10 +163,10 @@ export function pathResolver(options: {
  */
 export function headerResolver(options: {
   readonly trust: (input: TenantResolveInput) => boolean
-  /** Header name. Default `x-tenant-id`. */
+  /** Header name. Default `x-tenant-id`. Checked with {@link tenantHeaderName}. */
   readonly header?: string
 }): TenantResolver {
-  const header = (options.header ?? 'x-tenant-id').toLowerCase()
+  const header = tenantHeaderName(options.header)
   return {
     name: 'header',
     resolve: (input) => {
@@ -169,4 +215,15 @@ export async function resolveTenant(
     }
   }
   return { tenant: undefined, resolvedBy: undefined }
+}
+
+/**
+ * The team a personal access token request asked for (`attrs.tokenTeam`, set by the native
+ * engine; B-19). Put it after {@link sessionResolver}: a token that may act in the team already
+ * holds it as `actor.tenantId`; one that may not (unbound, bound to another team, membership gone)
+ * resolves here to a tenant it is not in, so `authenticateRequest` refuses it (403) instead of
+ * running it outside any team.
+ */
+export function tokenTeamResolver(): TenantResolver {
+  return { name: 'token', resolve: ({ actor }) => tokenTeamOf(actor) }
 }

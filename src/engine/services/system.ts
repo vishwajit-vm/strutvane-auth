@@ -10,15 +10,30 @@
  * @module
  */
 import { TEAM_OWNER_ROLE } from '../config.ts'
-import { removeCredentials } from '../core/credentials.ts'
+import { removeCredentials, removedAnything } from '../core/credentials.ts'
 import { type AuthDeps, accountKey, emit, sendMail } from '../core/deps.ts'
+import { epochOf } from '../core/sessions.ts'
+import { removePasskey } from '../core/sign-in-methods.ts'
 import { newId } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { parseEmail } from '../password/email.ts'
 import { assertPasswordAllowed } from '../password/rules.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
-import type { MemberRecord, OneTimePurpose, TeamRecord, UserRecord } from '../ports/store.ts'
+import type {
+  MemberRecord,
+  OneTimePurpose,
+  PasskeyRemoval,
+  TeamRecord,
+  UserRecord,
+} from '../ports/store.ts'
 import { createPersonalTeam, parseTeamName, parseTeamSlug } from './teams.ts'
+import {
+  mintToken,
+  type TokenInput,
+  type TokenTeamBinding,
+  type TokenView,
+  tokenView,
+} from './tokens.ts'
 
 /** The outcome of a membership change: `last-admin` when it would leave a team without an owner. */
 export type MembershipOutcome = 'ok' | 'last-admin' | 'not-found'
@@ -36,6 +51,33 @@ export interface TeamMemberView {
 export type SetPasswordOutcome =
   | { readonly status: 'ok'; readonly user: UserRecord; readonly removed: RemovedCredentials }
   | { readonly status: 'not-found' }
+
+/**
+ * What {@link SystemService.resetSecondFactors} and {@link SystemService.signOutEverywhere} did:
+ * `not-found` for an unknown user (nothing written); `no-way-in` when removing the second factors
+ * would leave the account with no way to sign in (nothing written: set a password first); else
+ * what was removed (names and counts only, never a secret).
+ */
+export type CredentialResetOutcome =
+  | { readonly status: 'ok'; readonly user: UserRecord; readonly removed: RemovedCredentials }
+  | { readonly status: 'not-found' }
+  | { readonly status: 'no-way-in' }
+
+/**
+ * What an operator sees of an account before changing it (`node strut auth:recover`): which
+ * ways in and second factors it holds, as facts and counts only, never a secret or a hash.
+ */
+export interface AccountSecurity {
+  readonly user: UserRecord
+  /** Global roles, sorted. */
+  readonly roles: readonly string[]
+  /** A password is set (whether password sign-in is on is the app's config). */
+  readonly password: boolean
+  /** A confirmed authenticator app (TOTP). */
+  readonly twoFactor: boolean
+  /** Registered passkeys. */
+  readonly passkeys: number
+}
 
 /** Trusted, server-side operations for seeders and commands, never routes. */
 export interface SystemService {
@@ -72,6 +114,51 @@ export interface SystemService {
    */
   setRoles(userId: string, roles: readonly string[]): Promise<void>
   /**
+   * The users holding the global role `role`, ordered by id (`node strut auth:recover` lists the
+   * platform admins with it, RFC-0030 §5.4). `undefined` when the store can't list by role (a
+   * custom store without `listUserIdsWithRole`); a role the app doesn't define holds nobody.
+   *
+   * @example
+   * const admins = await auth.system.usersWithRole('admin')
+   */
+  usersWithRole(role: string): Promise<readonly UserRecord[] | undefined>
+  /**
+   * Remove a user's second factors so they can enroll again (`node strut auth:recover
+   * --reset-2fa`): TOTP secret, recovery codes and every passkey. Because those factors may be in
+   * someone else's hands, it also ends every session and personal access token, outstanding link
+   * and remembered device: the same list a password reset removes (`removeCredentials` with
+   * `secondFactors`, the one helper every recovery path uses). The owner is mailed what was
+   * removed (`credentials-removed`).
+   *
+   * Never leaves an account with no way in: when, after the reset, the account would have neither
+   * a usable password (password sign-in on and a password set) nor email links, it answers
+   * `no-way-in` and changes nothing. Set a password first (`setPassword`), then reset.
+   *
+   * @example
+   * ```ts
+   * await auth.system.setPassword({ userId: ada.id, password: process.env.NEW_PASSWORD })
+   * const outcome = await auth.system.resetSecondFactors(ada.id) // { status: 'ok', removed }
+   * ```
+   */
+  resetSecondFactors(userId: string): Promise<CredentialResetOutcome>
+  /**
+   * The facts an operator needs about an account before changing it: roles, whether a password
+   * is set, whether two-factor is on, how many passkeys (`undefined` for an unknown user).
+   *
+   * @example
+   * const view = await auth.system.accountSecurity(ada.id) // { password: true, twoFactor: true, passkeys: 1, … }
+   */
+  accountSecurity(userId: string): Promise<AccountSecurity | undefined>
+  /**
+   * Sign a user out everywhere (`node strut auth:recover --sign-out`): every session (remembered
+   * ones too), personal access token, outstanding reset and email link and remembered device.
+   * Password, passkeys and TOTP stay. The owner is mailed what was removed when anything was.
+   *
+   * @example
+   * const outcome = await auth.system.signOutEverywhere(ada.id)
+   */
+  signOutEverywhere(userId: string): Promise<CredentialResetOutcome>
+  /**
    * A user's global roles (sorted).
    *
    * @example
@@ -97,6 +184,13 @@ export interface SystemService {
    * const acme = await auth.system.findTeamBySlug('acme')
    */
   findTeamBySlug(slug: unknown): Promise<TeamRecord | undefined>
+  /**
+   * A team by id (`undefined` for an unknown or malformed id).
+   *
+   * @example
+   * const acme = await auth.system.findTeam(teamId)
+   */
+  findTeam(id: unknown): Promise<TeamRecord | undefined>
   /**
    * Add a member or replace their role (idempotent). The role must be a team role of the app.
    * The last-owner guard is atomic: demoting the only owner answers `last-admin` and changes
@@ -140,6 +234,30 @@ export interface SystemService {
    */
   forgetUser(userId: string): Promise<void>
   /**
+   * Remove one of a user's passkeys from the server (support tooling, seeders). Operators get the
+   * same "keep a way to sign in" guard as the user's own settings by default (auth#35):
+   * `last-sign-in-method` (nothing removed) when it is the account's last way in. An operator who
+   * means it passes `allowLastSignInMethod: true` explicitly, for example for a lost or
+   * compromised device: still under the same per-user lock, answered `ok-last` when it was the
+   * last way in, so the operator knows to give the user a way back (`setPassword`, or a password
+   * reset). `ok` when another way in remains, `not-found` when the user holds no passkey with that
+   * id. Emits `passkey.removed` for `ok` and `ok-last` (no actor: the system did it).
+   *
+   * @example
+   * ```ts
+   * const outcome = await auth.system.removePasskey({ userId: ada.id, passkeyId })
+   * if (outcome === 'last-sign-in-method') {
+   *   const forced = await auth.system.removePasskey({ userId: ada.id, passkeyId, allowLastSignInMethod: true })
+   *   // forced === 'ok-last': give Ada a way back, e.g. node strut auth:user:password
+   * }
+   * ```
+   */
+  removePasskey(input: {
+    readonly userId: string
+    readonly passkeyId: string
+    readonly allowLastSignInMethod?: boolean
+  }): Promise<PasskeyRemoval>
+  /**
    * Set a user's password from the server (`node strut auth:user:password`): an operator who can
    * already run code next to the database, for example the developer whose first admin got a
    * one-time password they never saw. No current password and no rate limit (no client is
@@ -164,7 +282,49 @@ export interface SystemService {
     readonly userId: string
     readonly password: unknown
   }): Promise<SetPasswordOutcome>
+  /**
+   * Create a personal access token for a user from the server (`node strut auth:token:create`):
+   * an operator who can already run code next to the database, like Sanctum's `createToken` from
+   * tinker. Same rules as the settings route (name, abilities within `tokens.abilities`, expiry
+   * within `tokens.maxExpiryDays`) but without the session, the password confirmation and the
+   * rate limit (no client is involved; the caller authorises the caller). The plain text is
+   * returned ONCE; only its keyed digest is stored. `not_found` for an unknown user or with
+   * `apiTokens` off.
+   *
+   * `teamId` binds the token to one team the user belongs to NOW (checked here, and again on
+   * every request): only such a token reaches team data, and only that team's. Without it the
+   * token reaches no team. A team the user is not in, an unknown id, or teams off is
+   * `validation_failed` on `team`, the same answer for each.
+   *
+   * @example
+   * ```ts
+   * const { plainText } = await auth.system.createToken({ userId: ada.id, name: 'Nightly export' })
+   * const ci = await auth.system.createToken({ userId: ada.id, name: 'CI', teamId: acme.id })
+   * ```
+   */
+  createToken(
+    input: TokenInput & { readonly userId: string; readonly teamId?: unknown },
+  ): Promise<{ readonly plainText: string; readonly token: TokenView }>
+  /**
+   * A user's tokens as listed in settings (never a secret or digest). `not_found` with
+   * `apiTokens` off.
+   *
+   * @example
+   * const tokens = await auth.system.listTokens(ada.id)
+   */
+  listTokens(userId: string): Promise<readonly TokenView[]>
+  /**
+   * Revoke one of a user's tokens; `false` when the user holds no token with that id (someone
+   * else's token id answers the same). Emits `token.revoked`.
+   *
+   * @example
+   * await auth.system.revokeToken({ userId: ada.id, tokenId })
+   */
+  revokeToken(input: { readonly userId: string; readonly tokenId: string }): Promise<boolean>
 }
+
+/** A team id as the engine writes them (UUID). */
+const TEAM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /** Every one-time purpose (a deleted user keeps none of them). */
 const ONE_TIME_PURPOSES: readonly OneTimePurpose[] = [
@@ -194,6 +354,18 @@ export function systemService(deps: AuthDeps): SystemService {
     await deps.store.setUserRoles(userId, wanted)
     for (const role of wanted)
       if (!before.has(role)) await emit(deps, undefined, { type: 'role.assigned', userId, role })
+  }
+
+  /** A user by id; `undefined` for an unknown or malformed id (nothing is read for it). */
+  const userById = async (userId: unknown): Promise<UserRecord | undefined> =>
+    typeof userId === 'string' && userId.length > 0 && userId.length <= 64
+      ? deps.store.findUserById(userId)
+      : undefined
+
+  /** Tell the owner what an operator removed (only when something was). */
+  const mailRemoved = (user: UserRecord, removed: RemovedCredentials): void => {
+    if (removedAnything(removed))
+      sendMail(deps, { kind: 'credentials-removed', to: user.email, userId: user.id, removed })
   }
 
   return {
@@ -242,6 +414,50 @@ export function systemService(deps: AuthDeps): SystemService {
 
     setRoles,
 
+    async usersWithRole(role) {
+      const ids = await deps.store.listUserIdsWithRole?.(role)
+      if (ids === undefined) return undefined
+      const users: UserRecord[] = []
+      for (const id of ids) {
+        const user = await deps.store.findUserById(id)
+        if (user) users.push(user)
+      }
+      return users
+    },
+
+    async resetSecondFactors(userId) {
+      const user = await userById(userId)
+      if (!user) return { status: 'not-found' }
+      // The ways in that survive the reset: a usable password, or email links (every account
+      // can always get one). Passkeys are being removed, so they don't count.
+      const { features } = deps.config
+      if (!features.emailLink && !(features.password && user.passwordHash !== null))
+        return { status: 'no-way-in' }
+      const removed = await removeCredentials(deps, undefined, user, { secondFactors: true })
+      mailRemoved(user, removed)
+      return { status: 'ok', user, removed }
+    },
+
+    async accountSecurity(userId) {
+      const user = await userById(userId)
+      if (!user) return undefined
+      return Object.freeze({
+        user,
+        roles: Object.freeze([...(await deps.store.listUserRoles(user.id))].sort()),
+        password: user.passwordHash !== null,
+        twoFactor: user.twoFactorConfirmedAt !== null,
+        passkeys: (await deps.store.listPasskeys(user.id)).length,
+      })
+    },
+
+    async signOutEverywhere(userId) {
+      const user = await userById(userId)
+      if (!user) return { status: 'not-found' }
+      const removed = await removeCredentials(deps, undefined, user, { secondFactors: false })
+      mailRemoved(user, removed)
+      return { status: 'ok', user, removed }
+    },
+
     rolesOf: (userId) => deps.store.listUserRoles(userId),
 
     async createTeam(input) {
@@ -263,6 +479,10 @@ export function systemService(deps: AuthDeps): SystemService {
         throw new AuthError('validation_failed', { issues: [{ field: 'slug', code: 'taken' }] })
       await emit(deps, undefined, { type: 'team.created', userId: input.ownerId, teamId: team.id })
       return team
+    },
+
+    async findTeam(id) {
+      return typeof id === 'string' && TEAM_ID.test(id) ? await deps.store.findTeam(id) : undefined
     },
 
     async findTeamBySlug(value) {
@@ -298,7 +518,13 @@ export function systemService(deps: AuthDeps): SystemService {
     },
 
     async removeMember(input) {
-      const outcome = await deps.store.changeMemberRole(input.teamId, input.userId, null)
+      // The membership and its team-bound tokens end together, in one store transaction (B-19):
+      // adding the user back later never revives a token (they are also tied to the membership
+      // row, see native.ts). A failure changes nothing and the caller can retry.
+      const outcome = await deps.store.removeMemberWithTokens(input.teamId, input.userId)
+      // Already gone (removed elsewhere, or by an older version that deleted tokens separately):
+      // finish the cleanup, idempotently.
+      if (outcome === 'not-found') await deps.store.deleteTeamTokens(input.userId, input.teamId)
       if (outcome === 'ok')
         await emit(deps, undefined, {
           type: 'team.member.changed',
@@ -326,6 +552,26 @@ export function systemService(deps: AuthDeps): SystemService {
       await deps.store.setUserRoles(userId, [])
     },
 
+    async removePasskey(input) {
+      if (
+        typeof input.userId !== 'string' ||
+        typeof input.passkeyId !== 'string' ||
+        input.userId.length === 0 ||
+        input.userId.length > 64
+      )
+        return 'not-found'
+      const outcome = await removePasskey(deps, input.userId, input.passkeyId, {
+        allowLast: input.allowLastSignInMethod === true,
+      })
+      if (outcome === 'ok' || outcome === 'ok-last')
+        await emit(deps, undefined, {
+          type: 'passkey.removed',
+          userId: input.userId,
+          passkeyId: input.passkeyId,
+        })
+      return outcome
+    },
+
     async setPassword(input) {
       const password = await assertPasswordAllowed(input.password, {
         min: deps.config.passwords.min,
@@ -340,8 +586,10 @@ export function systemService(deps: AuthDeps): SystemService {
       if (!user) return { status: 'not-found' }
       // Hash before revoking: scrypt is the slow part, and a hashing failure then changes nothing.
       const hash = await deps.hasher.hash(password)
-      const removed = await removeCredentials(deps, undefined, user, { secondFactors: false })
-      await deps.store.updateUser(user.id, { passwordHash: hash })
+      const removed = await removeCredentials(deps, undefined, user, {
+        secondFactors: false,
+        userPatch: { passwordHash: hash },
+      })
       // The lockout guards the OLD password against guessing; the account owner must be able to
       // sign in with the new one now (a password reset lifts it too).
       await deps.lockout.succeed(`login:${accountKey(deps, user.email)}`)
@@ -354,6 +602,43 @@ export function systemService(deps: AuthDeps): SystemService {
         removed,
       })
       return { status: 'ok', user, removed }
+    },
+
+    async createToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      const user =
+        typeof input.userId === 'string' ? await deps.store.findUserById(input.userId) : undefined
+      if (!user) throw new AuthError('not_found')
+      let team: TokenTeamBinding | null = null
+      if (input.teamId !== undefined) {
+        const id = typeof input.teamId === 'string' ? input.teamId.trim().toLowerCase() : ''
+        const member =
+          deps.config.features.teams && TEAM_ID.test(id)
+            ? await deps.store.findMember(id, user.id)
+            : undefined
+        if (!member || !(await deps.store.findTeam(id)))
+          throw new AuthError('validation_failed', {
+            issues: [{ field: 'team', code: 'not_member' }],
+          })
+        team = { teamId: id, memberSeq: member.seq ?? null }
+      }
+      return mintToken(deps, undefined, user.id, input, team, epochOf(user))
+    },
+
+    async listTokens(userId) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      return (await deps.store.listTokens(userId)).map(tokenView)
+    },
+
+    async revokeToken(input) {
+      if (!deps.config.features.apiTokens) throw new AuthError('not_found')
+      if (!(await deps.store.deleteToken(input.userId, input.tokenId))) return false
+      await emit(deps, undefined, {
+        type: 'token.revoked',
+        userId: input.userId,
+        tokenId: input.tokenId,
+      })
+      return true
     },
 
     async listMembers(teamId) {

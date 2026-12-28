@@ -9,14 +9,14 @@
 // keep the password out of the config tree (DB_PASSWORD is read from the environment). Auth read
 // them as plain objects, so it saw no engine and fell back to memory.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { type AddressInfo, createServer, type Socket } from 'node:net'
+import { type AddressInfo, connect, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Application, defineConfig, Env } from '@strutvane/framework'
 import { createApp } from '@strutvane/framework/core'
 import { Connection, sqliteDriver } from '@strutvane/framework/database'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { loadAuthProject, openIdentityAdmin } from '../src/admin.ts'
 import commands, { type AuthCommandContext } from '../src/commands.ts'
 import { createFirstAdmin } from '../src/first-admin.ts'
@@ -35,9 +35,10 @@ import { writeSkeletonConfig } from './support/skeleton-config.ts'
 const APP_KEY = `base64:${Buffer.alloc(32, 7).toString('base64')}`
 const PASSWORD = 'a long enough password'
 
-// Every test here owns DB_* and APP_* (loadAuthProject loads .env into process.env), so a value
-// from the developer's shell or from another test can never decide which database is used.
-const OWNED = /^(?:DB_|APP_)/
+// Every test here owns DB_* and APP_* (loadAuthProject loads .env into process.env), and PG*
+// (node-postgres reads PGSSLMODE, PGHOST, … as defaults), so a value from the developer's shell
+// or from another test can never decide which database is used or how auth connects to it.
+const OWNED = /^(?:DB_|APP_|PG)/
 let saved: Record<string, string | undefined> = {}
 const dirs: string[] = []
 beforeEach(() => {
@@ -98,15 +99,32 @@ const command = (name: string) => {
   return found
 }
 
+/** The real timer, kept before any test fakes timers (the helpers' bounded waits use it). */
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+
+/** PostgreSQL's SSLRequest and GSSENCRequest codes: 8-byte messages a client may send first. */
+const SSL_REQUEST = 80877103
+const GSSENC_REQUEST = 80877104
+
 /**
  * A PostgreSQL server that records who connects: the startup message's `user` and `database`,
  * and the password the client sends when asked for it in cleartext. Then it hangs up, so the
  * boot fails fast; what matters is where auth connected and with which credentials.
+ *
+ * An SSLRequest or GSSENCRequest (sent first by a client set up for TLS, for example through
+ * `PGSSLMODE`) is answered with `N` (not supported), as a real server without TLS does, so it is
+ * never mistaken for the startup message. `credentials()` waits for the first connection that sent
+ * its password, so a test never reads a record that is still being filled.
  */
 async function recordingPostgres() {
   type Seen = { user?: string | undefined; database?: string | undefined; password?: string }
   const seen: Seen[] = []
   const sockets = new Set<Socket>()
+  let complete: ((record: Seen) => void) | undefined
+  const firstComplete = new Promise<Seen>((resolve) => {
+    complete = resolve
+  })
   const server = createServer((socket) => {
     sockets.add(socket)
     socket.on('error', () => undefined)
@@ -114,31 +132,41 @@ async function recordingPostgres() {
     seen.push(record)
     let buffer = Buffer.alloc(0)
     let started = false
+    const readStartup = (): boolean => {
+      if (buffer.length < 8 || buffer.length < buffer.readInt32BE(0)) return false
+      const length = buffer.readInt32BE(0)
+      const code = buffer.readInt32BE(4)
+      if (length === 8 && (code === SSL_REQUEST || code === GSSENC_REQUEST)) {
+        buffer = buffer.subarray(8)
+        socket.write('N')
+        return true
+      }
+      const fields = buffer.subarray(8, length).toString('utf8').split('\0')
+      for (let i = 0; i + 1 < fields.length; i += 2) {
+        if (fields[i] === 'user') record.user = fields[i + 1]
+        if (fields[i] === 'database') record.database = fields[i + 1]
+      }
+      buffer = buffer.subarray(length)
+      started = true
+      // AuthenticationCleartextPassword: the client answers with its password.
+      const ask = Buffer.alloc(9)
+      ask.write('R', 0)
+      ask.writeInt32BE(8, 1)
+      ask.writeInt32BE(3, 5)
+      socket.write(ask)
+      return true
+    }
     socket.on('data', (chunk) => {
       buffer = Buffer.concat([buffer, chunk])
-      if (!started && buffer.length >= 8 && buffer.length >= buffer.readInt32BE(0)) {
-        const length = buffer.readInt32BE(0)
-        const fields = buffer.subarray(8, length).toString('utf8').split('\0')
-        for (let i = 0; i + 1 < fields.length; i += 2) {
-          if (fields[i] === 'user') record.user = fields[i + 1]
-          if (fields[i] === 'database') record.database = fields[i + 1]
-        }
-        buffer = buffer.subarray(length)
-        started = true
-        // AuthenticationCleartextPassword: the client answers with its password.
-        const ask = Buffer.alloc(9)
-        ask.write('R', 0)
-        ask.writeInt32BE(8, 1)
-        ask.writeInt32BE(3, 5)
-        socket.write(ask)
-        return
+      while (!started && readStartup()) {
+        // An SSLRequest may arrive together with the startup message: read both.
       }
-      if (started && buffer.length >= 5 && buffer.toString('utf8', 0, 1) === 'p') {
-        const length = buffer.readInt32BE(1)
-        if (buffer.length < length + 1) return
-        record.password = buffer.toString('utf8', 5, length).replace(/\0$/, '')
-        socket.destroy()
-      }
+      if (!started || buffer.length < 5 || buffer.toString('utf8', 0, 1) !== 'p') return
+      const length = buffer.readInt32BE(1)
+      if (buffer.length < length + 1) return
+      record.password = buffer.toString('utf8', 5, length + 1).replace(/\0$/, '')
+      complete?.(record)
+      socket.destroy()
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -146,12 +174,101 @@ async function recordingPostgres() {
   return {
     port,
     seen,
+    /** The first connection that sent a password, or a clear failure after `withinMs`. */
+    credentials: async (withinMs = 15_000): Promise<Seen> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<never>((_, reject) => {
+        timer = realSetTimeout(
+          () =>
+            reject(
+              new Error(
+                `No client sent a password within ${withinMs} ms; connections seen: ${JSON.stringify(seen)}`,
+              ),
+            ),
+          withinMs,
+        )
+      })
+      try {
+        return await Promise.race([firstComplete, timeout])
+      } finally {
+        realClearTimeout(timer)
+      }
+    },
     close: async () => {
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
     },
   }
 }
+
+/**
+ * Runs `work` with `setTimeout`/`clearTimeout` faked, so node-postgres's connect timeout
+ * (`CONNECT_TIMEOUT_MS`) cannot fire. The recording server runs in this same process: when a
+ * loaded machine stalls the worker for longer than that timeout, the client used to give up
+ * before the server had read its startup message, and the record stayed empty (`{}`). With the
+ * timer faked, only the server's hang-up ends the connection, whatever the wall clock does.
+ */
+async function withoutConnectTimeout<T>(work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    return await work()
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
+describe('the recording PostgreSQL server (test helper)', () => {
+  // A client set up for TLS sends an 8-byte SSLRequest before its startup message. Read as a
+  // startup message it gave an empty record; the server must answer `N` and read the startup next.
+  test('answers an SSLRequest with N, then records the startup message and the password', async () => {
+    const pg = await recordingPostgres()
+    const socket = connect(pg.port, '127.0.0.1')
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve)
+        socket.once('error', reject)
+      })
+      const replies: Buffer[] = []
+      socket.on('data', (chunk: Buffer) => void replies.push(chunk))
+      const sslRequest = Buffer.alloc(8)
+      sslRequest.writeInt32BE(8, 0)
+      sslRequest.writeInt32BE(SSL_REQUEST, 4)
+      const params = Buffer.from('user\0shop_app\0database\0shop\0\0', 'utf8')
+      const startup = Buffer.alloc(8 + params.length)
+      startup.writeInt32BE(8 + params.length, 0)
+      startup.writeInt32BE(196608, 4) // protocol 3.0
+      params.copy(startup, 8)
+      // Both in one write: the server must split them itself.
+      socket.write(Buffer.concat([sslRequest, startup]))
+      await expect.poll(() => Buffer.concat(replies).length).toBeGreaterThanOrEqual(10)
+      expect(Buffer.concat(replies).toString('latin1', 0, 2)).toBe('NR')
+      const secret = Buffer.from('shop-secret-from-env\0', 'utf8')
+      const password = Buffer.alloc(5 + secret.length)
+      password.write('p', 0)
+      password.writeInt32BE(4 + secret.length, 1)
+      secret.copy(password, 5)
+      socket.write(password)
+      expect(await pg.credentials()).toEqual({
+        user: 'shop_app',
+        database: 'shop',
+        password: 'shop-secret-from-env',
+      })
+      expect(pg.seen).toHaveLength(1)
+    } finally {
+      socket.destroy()
+      await pg.close()
+    }
+  })
+
+  test('credentials() fails with what it saw when no client sends a password', async () => {
+    const pg = await recordingPostgres()
+    try {
+      await expect(pg.credentials(50)).rejects.toThrow(/No client sent a password within 50 ms/)
+    } finally {
+      await pg.close()
+    }
+  })
+})
 
 describe('the app database from the skeleton config files (framework defineConfig)', () => {
   test('auth:user:create on a SQLite app persists the account in the app database file', async () => {
@@ -271,10 +388,10 @@ describe('the app database from the skeleton config files (framework defineConfi
       })
       // The recording server hangs up after the password, so the command fails; it must have
       // tried the app's own server, database, role and password (never memory, never defaults).
-      await command('auth:user:create')
-        .run(ctx)
-        .catch(() => undefined)
-      expect(pg.seen[0]).toEqual({
+      await withoutConnectTimeout(() =>
+        Promise.resolve(command('auth:user:create').run(ctx)).catch(() => undefined),
+      )
+      expect(await pg.credentials()).toEqual({
         user: 'shop_app',
         database: 'shop',
         password: 'shop-secret-from-env',
@@ -307,8 +424,8 @@ describe('the app database from the skeleton config files (framework defineConfi
         },
         providers: [createAuthProvider()],
       })
-      await expect(app.boot()).rejects.toThrow()
-      expect(pg.seen[0]).toEqual({
+      await withoutConnectTimeout(() => expect(app.boot()).rejects.toThrow())
+      expect(await pg.credentials()).toEqual({
         user: 'shop_app',
         database: 'shop',
         password: 'shop-secret-from-env',

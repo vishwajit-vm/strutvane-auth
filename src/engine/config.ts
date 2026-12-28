@@ -140,6 +140,16 @@ export interface AuthConfigInput {
     readonly emailLinkMinutes?: number
     readonly verificationMinutes?: number
     readonly invitationDays?: number
+    /**
+     * The path (on `appUrl`) a team invitation mail links to; the token is appended as the last
+     * segment. Default `/team-invitations`, a page your front end serves. The app provider sets it
+     * to the auth API's own accept page (`/api/auth/team-invitations`) unless `config/auth.ts`
+     * sets one, so the link works in every app, with or without `@strutvane/ui`.
+     *
+     * @example
+     * links: { invitationPath: '/join' } // → https://app.example.com/join/<token>
+     */
+    readonly invitationPath?: string
   }
   readonly twoFactor?: {
     /** Recovery codes issued (8–10; default 10). */
@@ -234,6 +244,8 @@ export interface AuthConfig {
     readonly emailLinkMs: number
     readonly verificationMs: number
     readonly invitationMs: number
+    /** See {@link AuthConfigInput} `links.invitationPath` (normalised, no trailing slash). */
+    readonly invitationPath: string
   }
   readonly twoFactor: {
     readonly recoveryCodes: number
@@ -555,6 +567,7 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
         positive('links.verificationMinutes', input.links?.verificationMinutes ?? 60) * MINUTE,
       invitationMs:
         positive('links.invitationDays', input.links?.invitationDays ?? 7) * 24 * 60 * MINUTE,
+      invitationPath: checkLinkPath('links.invitationPath', input.links?.invitationPath),
     },
     twoFactor: {
       recoveryCodes,
@@ -579,6 +592,31 @@ export function defineAuthConfig(input: AuthConfigInput): AuthConfig {
     limits: Object.freeze(limits),
     lockout: { threshold, baseMs: lockoutBaseMs, maxMs: lockoutMaxMs },
   })
+}
+
+/** A path segment list a mailed link may use: `/a/b-c/d_e`, letters, digits, `-`, `_`, `.`. */
+const LINK_PATH = /^(?:\/[A-Za-z0-9._~-]+)+$/
+
+/**
+ * Check a link path from the config (`/team-invitations`). Only a plain absolute path on the
+ * app's own origin: no `//host`, query, fragment, `..` or encoded characters, so a config value
+ * can never turn a mailed link into one that points somewhere else.
+ *
+ * @example
+ * checkLinkPath('links.invitationPath', '/api/auth/team-invitations/') // '/api/auth/team-invitations'
+ */
+function checkLinkPath(name: string, value: string | undefined): string {
+  if (value === undefined) return '/team-invitations'
+  const path = typeof value === 'string' ? value.replace(/\/+$/, '') : value
+  if (
+    typeof path !== 'string' ||
+    !LINK_PATH.test(path) ||
+    path.split('/').some((segment) => segment === '.' || segment === '..')
+  )
+    throw new TypeError(
+      `auth config: ${name} must be an absolute path on the app such as /team-invitations (got ${JSON.stringify(value)})`,
+    )
+  return path
 }
 
 /** True when `ability` is a well-formed ability pattern. */

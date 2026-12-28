@@ -116,6 +116,11 @@ export interface AppIdentityOptions {
   readonly environment?: string | undefined
   /** `APP_KEY`. Default: `process.env.APP_KEY`. Required for a persistent store. */
   readonly appKey?: string | undefined
+  /**
+   * The tenant header a token request names its team in (`config/tenancy.ts` `header`), the same
+   * one the provider's tenancy header resolver reads. Default `X-Tenant-Id`.
+   */
+  readonly tenantHeader?: string | undefined
   readonly logger: Pick<Logger, 'warn' | 'error'>
   /** Engine settings derived from `config/auth.ts` (features, passwords, sessions…). */
   readonly engineConfig?: NativeEngineOptions['config']
@@ -337,6 +342,7 @@ export async function createAppIdentity(options: AppIdentityOptions): Promise<Ap
       baseURL: options.appUrl,
       ...(options.engineConfig ? { config: options.engineConfig } : {}),
       ...(auth.trustedProxies ? { trustedProxies: auth.trustedProxies } : {}),
+      ...(options.tenantHeader !== undefined ? { tenantHeader: options.tenantHeader } : {}),
       deliverPasswordReset: options.deliverPasswordReset,
       ...(options.mailer ? { mailer: options.mailer } : {}),
       ...(options.events ? { events: options.events } : {}),
@@ -449,7 +455,7 @@ async function mysqlIdentity(
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
     const { mysqlAuthStore, mysqlCounterStore } = await import('../engine/store/mysql.ts')
-    const store = mysqlAuthStore(connection)
+    const store = mysqlAuthStore(connection, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: mysqlCounterStore(connection) })
     return { engine, native: engine, driver: 'database', dialect: 'mysql', tablesMissing, close }
@@ -528,7 +534,7 @@ async function postgresIdentity(
     }
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
-    const store = postgresAuthStore(client)
+    const store = postgresAuthStore(client, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: postgresCounterStore(client) })
     return {
@@ -575,7 +581,7 @@ async function sqliteIdentity(
     if (options.verifyTables !== false && (await tablesMissing()))
       throw new IdentitySetupError(MIGRATIONS_HINT)
     const { sqliteAuthStore, sqliteCounterStore } = await import('../engine/store/sqlite.ts')
-    const store = sqliteAuthStore(db)
+    const store = sqliteAuthStore(db, { logger: options.logger })
     if (!(await tablesMissing())) await upgradeTeamRoles(store, options.logger)
     const engine = native({ appKey, store, counters: sqliteCounterStore(db) })
     return {

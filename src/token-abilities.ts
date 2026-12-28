@@ -27,3 +27,52 @@ export function tokenAbilitiesOf(actor: Actor | null): readonly string[] | undef
   const value: unknown = actor.attrs[TOKEN_ABILITIES_ATTR]
   return Array.isArray(value) && value.every((a) => typeof a === 'string') ? value : []
 }
+
+/**
+ * The `Actor.attrs` key that holds the team a token request asks to act in (B-19): the
+ * `X-Tenant-Id` header when it is a team id, else the team the token is bound to. Set by the
+ * native engine on every token actor that asks for a team. When the actor does NOT hold that team
+ * (`actor.tenantId` unset: the token is unbound, bound to another team, or its user left the team),
+ * {@link tokenTeamOf} still names it, so tenant resolution resolves it and the request is refused
+ * (403) instead of silently running outside any team.
+ */
+export const TOKEN_TEAM_ATTR = 'tokenTeam'
+
+/**
+ * The team a token actor asked for, or `undefined` (not a token actor, or it asked for none).
+ *
+ * @example
+ * tokenTeamOf(actor) // '0193…' for `X-Tenant-Id: 0193…`
+ */
+export function tokenTeamOf(actor: Actor | null): string | undefined {
+  // Only token actors count: the native engine sets both keys on them, and strips both from what
+  // an app's `actorAttributes` returns (see {@link withoutTokenAttributes}).
+  if (
+    actor === null ||
+    actor.type !== 'user' ||
+    !Object.hasOwn(actor.attrs, TOKEN_ABILITIES_ATTR) ||
+    !Object.hasOwn(actor.attrs, TOKEN_TEAM_ATTR)
+  )
+    return undefined
+  const value: unknown = actor.attrs[TOKEN_TEAM_ATTR]
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * An app's extra actor attributes without the keys only the engine may set on a token actor
+ * (`tokenAbilities`, `tokenTeam`): an app's `actorAttributes` can never make a session look like a
+ * token, or point a token at a team.
+ *
+ * @example
+ * withoutTokenAttributes({ plan: 'pro', tokenTeam: 'x' }) // { plan: 'pro' }
+ */
+export function withoutTokenAttributes(
+  attrs: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  // Object.fromEntries defines own properties, so a `__proto__` key stays a plain key (no setter).
+  return Object.fromEntries(
+    Object.entries(attrs).filter(
+      ([key]) => key !== TOKEN_ABILITIES_ATTR && key !== TOKEN_TEAM_ATTR,
+    ),
+  )
+}

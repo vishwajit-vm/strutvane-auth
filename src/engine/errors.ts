@@ -31,6 +31,7 @@ export const AUTH_ERROR_STATUS: {
   readonly password_confirmation_required: 423
   readonly conflict: 409
   readonly last_admin: 409
+  readonly last_sign_in_method: 409
   readonly internal_error: 500
 } = Object.freeze({
   validation_failed: 422,
@@ -52,6 +53,8 @@ export const AUTH_ERROR_STATUS: {
   password_confirmation_required: 423,
   conflict: 409,
   last_admin: 409,
+  // Removing this credential would leave the account no way to sign in (auth#35).
+  last_sign_in_method: 409,
   internal_error: 500,
 } as const)
 
@@ -80,6 +83,8 @@ export const AUTH_MESSAGES: Readonly<Record<AuthErrorCode, string>> = Object.fre
   password_confirmation_required: 'Confirm your password to continue.',
   conflict: 'This conflicts with the current state.',
   last_admin: 'A team needs at least one owner.',
+  last_sign_in_method:
+    'This passkey is your only way to sign in. Add a password or another passkey first, then remove this one.',
   internal_error: 'Something went wrong.',
 })
 
@@ -101,6 +106,7 @@ export const AUTH_ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.free
   check_unavailable: 'The password could not be checked right now. Try again later.',
   not_allowed: 'This value is not allowed.',
   mismatch: 'This value does not match.',
+  not_member: 'The account is not a member of this team.',
 })
 
 /** What a service passes when it reports a field problem: the dotted field name and a code. */

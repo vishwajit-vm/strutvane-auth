@@ -40,6 +40,7 @@ import { organization } from 'better-auth/plugins/organization'
 import type { Pool } from 'pg'
 import { resolveClientIp, trustedProxies } from '../http/client-ip.ts'
 import { isUuid } from '../policy/schema.ts'
+import { withoutTokenAttributes } from '../token-abilities.ts'
 import {
   type ActorAttributes,
   type Authentication,
@@ -386,7 +387,11 @@ export function createBetterAuthEngine(options: BetterAuthEngineOptions): Better
     const extra = options.actorAttributes
       ? await options.actorAttributes({ userId: user.id, tenantId: activeTenant })
       : {}
-    const attrs = Object.freeze({ ...extra, emailVerified: user.emailVerified === true })
+    // The token keys are the native engine's alone: an app's attributes never set them here either.
+    const attrs = Object.freeze({
+      ...withoutTokenAttributes(extra),
+      emailVerified: user.emailVerified === true,
+    })
     const base = { id: user.id, type: 'user' as const, attrs }
     return Object.freeze(
       activeTenant && roles

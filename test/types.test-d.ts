@@ -122,8 +122,10 @@ describe('defineAuthConfig', () => {
       trustedOrigins: ['https://app.example.com'],
       trustedProxies: [],
       seedAdmin: { email: undefined, password: undefined, role: 'admin' },
+      generatedResources: 'role-map',
     })
     expectTypeOf(config.newModelDefaults).toEqualTypeOf<'inherit-role-patterns'>()
+    expectTypeOf(config.generatedResources).toEqualTypeOf<'role-map'>()
   })
 
   it('rejects unknown keys and wrong value shapes', () => {
@@ -131,6 +133,8 @@ describe('defineAuthConfig', () => {
     defineAuthConfig({ rolse: {} })
     // @ts-expect-error newModelDefaults is a closed set
     defineAuthConfig({ newModelDefaults: 'open' })
+    // @ts-expect-error generatedResources is 'admin-only' | 'role-map' (the framework's two answers)
+    defineAuthConfig({ generatedResources: 'everyone' })
     // @ts-expect-error a role is { permissions: [...] }, not a bare list
     defineAuthConfig({ roles: { admin: ['*'] } })
     // @ts-expect-error scope is 'any' | 'global' | 'tenant'

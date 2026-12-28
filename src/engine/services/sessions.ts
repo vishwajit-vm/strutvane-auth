@@ -19,7 +19,7 @@ import {
 } from '../core/sessions.ts'
 import { AuthError } from '../errors.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
-import type { LoginMethod } from '../ports/events.ts'
+import type { SessionMethod } from '../ports/events.ts'
 
 /** A session as listed in settings. */
 export interface SessionView {
@@ -29,7 +29,8 @@ export interface SessionView {
   readonly impersonated: boolean
   /** "Signed in by an administrator" for impersonation sessions, else `null`. */
   readonly label: string | null
-  readonly method: LoginMethod
+  /** How it signed in; `'unknown'` for a value this version does not know (auth#36). */
+  readonly method: SessionMethod
   readonly createdAt: number
   readonly lastSeenAt: number
   readonly ip: string | null

@@ -9,7 +9,12 @@
  * @module
  */
 import { expect, it } from 'vitest'
-import type { AuthStore, UserRecord } from '../../src/engine/ports/store.ts'
+import type {
+  AuthStore,
+  PasskeyRecord,
+  SessionRecord,
+  UserRecord,
+} from '../../src/engine/ports/store.ts'
 import { isUserId } from '../../src/engine/tokens/formats.ts'
 import { START } from '../engine/helpers/harness.ts'
 
@@ -28,6 +33,70 @@ export const user = (id: string, email: string): UserRecord => ({
   twoFactorLastStep: null,
   currentTeamId: null,
   createdAt: START,
+})
+
+/**
+ * The store's guarded passkey removal (optional on the port in 0.5.x; every built-in store has
+ * it, and the contract requires it).
+ */
+export function removeKeeping(s: AuthStore): NonNullable<AuthStore['deletePasskeyKeepingSignIn']> {
+  const remove = s.deletePasskeyKeepingSignIn
+  if (remove === undefined) throw new Error('this store has no deletePasskeyKeepingSignIn')
+  return remove.bind(s)
+}
+
+/** A passkey row for `userId` (ids and credential ids derived from `id`). */
+export const passkey = (userId: string, id: string): PasskeyRecord => ({
+  id,
+  userId,
+  name: id,
+  credentialId: `cred-${id}`,
+  publicKey: 'k',
+  counter: 0,
+  transports: [],
+  backedUp: false,
+  createdAt: START,
+  lastUsedAt: null,
+})
+
+let proposals = 0
+/** A fresh user id proposal (the memory store keeps it; SQL stores use their own key). */
+const nextUuid = (): string =>
+  `00000000-0000-4000-8000-${(++proposals).toString(16).padStart(12, '0')}`
+
+/** A user with `count` passkeys (`<prefix>-1` …) and, when `password`, a password hash. */
+export async function userWithPasskeys(
+  s: AuthStore,
+  email: string,
+  count: number,
+  password: boolean,
+  prefix = 'pk',
+): Promise<string> {
+  const created = await s.createUser({
+    ...user(nextUuid(), email),
+    passwordHash: password ? '$scrypt$fake' : null,
+  })
+  const id = created?.id ?? ''
+  for (let i = 1; i <= count; i++) await s.addPasskey(passkey(id, `${prefix}-${i}`))
+  return id
+}
+
+/** An active session row with `method`. */
+export const session = (digest: string, userId: string, method: string): SessionRecord => ({
+  digest,
+  userId,
+  state: 'active',
+  createdAt: START,
+  lastSeenAt: START,
+  expiresAt: START + 60_000,
+  idleMs: 60_000,
+  remember: false,
+  // A value this version may not know (written by a newer auth): the cast is the point.
+  method: method as SessionRecord['method'],
+  passwordConfirmedAt: null,
+  impersonatorId: null,
+  ip: null,
+  userAgent: null,
 })
 
 /** Register the contract's tests in the current `describe`. */
@@ -80,6 +149,59 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.listUserRoles(id)).toEqual(['admin', 'member'])
     await s.setUserRoles(id, [])
     expect(await s.listUserRoles(id)).toEqual([])
+  })
+
+  it('0.5.7: the credentials epoch counts up per user and round-trips on sessions and tokens', async () => {
+    const s = await make()
+    const ada = (await s.createUser(user('u1', 'ada@b.io')))?.id ?? ''
+    const bea = (await s.createUser(user('u2', 'bea@b.io')))?.id ?? ''
+    expect((await s.findUserById(ada))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(1)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(2)
+    expect((await s.findUserById(ada))?.credentialsEpoch).toBe(2)
+    expect((await s.findUserById(bea))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.('999999')).toBeUndefined()
+    await s.createSession({ ...session('d'.repeat(64), ada, 'password'), credentialsEpoch: 2 })
+    await s.createSession(session('e'.repeat(64), bea, 'password'))
+    expect((await s.findSession('d'.repeat(64)))?.credentialsEpoch).toBe(2)
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch ?? 0).toBe(0)
+    await s.updateSession('e'.repeat(64), { credentialsEpoch: 5 })
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch).toBe(5)
+    await s.addToken({
+      id: '00000000-0000-4000-8000-0000000000e1',
+      userId: ada,
+      name: 'CI',
+      digest: 'f'.repeat(64),
+      abilities: ['*'],
+      createdAt: START,
+      lastUsedAt: null,
+      expiresAt: null,
+      credentialsEpoch: 2,
+    })
+    expect((await s.findTokenByDigest('f'.repeat(64)))?.credentialsEpoch).toBe(2)
+  })
+
+  it('RFC-0030: listUserIdsWithRole lists the holders of a role, byte-exact, ordered by id', async () => {
+    const s = await make()
+    const ids: string[] = []
+    for (const [n, roles] of [
+      [1, ['admin']],
+      [2, ['member']],
+      [3, ['admin', 'member']],
+      [4, ['Admin']],
+      [5, ['admin ']],
+    ] as const) {
+      const id = (await s.createUser(user(`u${n}`, `u${n}@b.io`)))?.id ?? ''
+      await s.setUserRoles(id, roles)
+      ids.push(id)
+    }
+    const admins = (await s.listUserIdsWithRole?.('admin')) ?? []
+    expect([...admins].sort()).toEqual([ids[0], ids[2]].sort())
+    // Ordered the stores' way: shorter ids first, then byte-wise (numeric ids sort as numbers).
+    expect(admins).toEqual(
+      [...admins].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0)),
+    )
+    expect(await s.listUserIdsWithRole?.('nobody')).toEqual([])
   })
 
   it('a passkey with a 1024-character credential id (the WebAuthn maximum) is stored and found', async () => {
@@ -151,6 +273,120 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     })
     expect(await s.deletePasskey('u2', 'p1')).toBe(false)
     expect(await s.deletePasskey('u1', 'p1')).toBe(true)
+  })
+
+  it('B-19: a token bound to a team keeps its team; an unbound one reads as no team', async () => {
+    const s = await make()
+    const base = {
+      userId: 'u1',
+      name: 'x',
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+    } as const
+    await s.addToken({ ...base, id: 't-free', digest: 'd-free' })
+    await s.addToken({ ...base, id: 't-null', digest: 'd-null', teamId: null })
+    await s.addToken({
+      ...base,
+      id: 't-team',
+      digest: 'd-team',
+      teamId: UUID_1,
+      teamMemberSeq: 42,
+    })
+    expect((await s.findTokenByDigest('d-team'))?.teamMemberSeq).toBe(42)
+    expect((await s.findTokenByDigest('d-free'))?.teamMemberSeq ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-free'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-null'))?.teamId ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-team'))?.teamId).toBe(UUID_1)
+    const listed = await s.listTokens('u1')
+    expect(Object.fromEntries(listed.map((t) => [t.id, t.teamId ?? null]))).toEqual({
+      't-free': null,
+      't-null': null,
+      't-team': UUID_1,
+    })
+  })
+
+  it('B-19: removeMemberWithTokens ends a membership and its team-bound tokens together', async () => {
+    const s = await make()
+    const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
+    await s.createTeam(
+      { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 },
+      { teamId: UUID_1, userId: 'u1', role: 'owner' },
+    )
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const token = (id: string, userId: string, teamId?: string) => ({
+      id,
+      userId,
+      name: id,
+      digest: `d-${id}`,
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+    })
+    await s.addToken(token('a', 'u2', UUID_1))
+    await s.addToken(token('b', 'u2', OTHER_TEAM))
+    await s.addToken(token('c', 'u2'))
+    await s.addToken(token('d', 'u1', UUID_1))
+    const ids = async (userId: string) => (await s.listTokens(userId)).map((t) => t.id).sort()
+    // The last owner cannot go: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u1')).toBe('last-admin')
+    expect(await s.findMember(UUID_1, 'u1')).toBeDefined()
+    expect(await ids('u1')).toEqual(['d'])
+    // Not a member: nothing changes.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u3')).toBe('not-found')
+    // The member goes with their tokens bound to this team only.
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    expect(await s.findMember(UUID_1, 'u2')).toBeUndefined()
+    expect(await ids('u2')).toEqual(['b', 'c'])
+    expect(await ids('u1')).toEqual(['d'])
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('not-found')
+  })
+
+  it("B-19: deleteTeamTokens deletes only that user's tokens bound to that team", async () => {
+    const s = await make()
+    const token = (id: string, userId: string, teamId?: string) => ({
+      id,
+      userId,
+      name: id,
+      digest: `d-${id}`,
+      abilities: ['*'],
+      createdAt: 1,
+      lastUsedAt: null,
+      expiresAt: null,
+      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+    })
+    const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
+    await s.addToken(token('a', 'u1', UUID_1))
+    await s.addToken(token('b', 'u1', OTHER_TEAM))
+    await s.addToken(token('c', 'u1'))
+    await s.addToken(token('d', 'u2', UUID_1))
+    expect(await s.deleteTeamTokens('u1', UUID_1)).toBe(1)
+    expect(await s.deleteTeamTokens('u1', UUID_1)).toBe(0)
+    expect((await s.listTokens('u1')).map((t) => t.id).sort()).toEqual(['b', 'c'])
+    expect((await s.listTokens('u2')).map((t) => t.id)).toEqual(['d'])
+  })
+
+  it('B-19: a membership keeps its seq through role changes; removed and added back, it gets a new one', async () => {
+    const s = await make()
+    const team = { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 }
+    await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const first = (await s.findMember(UUID_1, 'u2'))?.seq
+    expect(typeof first).toBe('number')
+    expect((await s.findMember(UUID_1, 'u1'))?.seq).not.toBe(first)
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'viewer' })
+    expect(await s.changeMemberRole(UUID_1, 'u2', 'owner')).toBe('ok')
+    expect((await s.findMember(UUID_1, 'u2'))?.seq).toBe(first)
+    expect((await s.listMembers(UUID_1)).find((m) => m.userId === 'u2')?.seq).toBe(first)
+    expect((await s.listUserTeams('u2'))[0]?.seq).toBe(first)
+    await s.removeMember(UUID_1, 'u2')
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const again = (await s.findMember(UUID_1, 'u2'))?.seq
+    expect(typeof again).toBe('number')
+    expect(again).not.toBe(first)
   })
 
   it('team slugs are unique: a taken slug creates nothing and resolves false', async () => {
@@ -252,5 +488,72 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.changeMemberRole('tm', 'u2', null)).toBe('last-admin')
     expect(await s.changeMemberRole('tm', 'u1', null)).toBe('ok')
     expect((await s.listMembers('tm')).map((m) => m.userId)).toEqual(['u2'])
+  })
+
+  it('auth#35: a passkey is removed only while another counted way to sign in remains', async () => {
+    const s = await make()
+    // Passwordless, two passkeys: the first goes, the last is refused and stays.
+    const ada = await userWithPasskeys(s, 'ada@acme.test', 2, false, 'ada')
+    expect(await removeKeeping(s)(ada, 'ada-1', ['password', 'passkey'])).toBe('ok')
+    expect(await removeKeeping(s)(ada, 'ada-2', ['password', 'passkey'])).toBe(
+      'last-sign-in-method',
+    )
+    expect((await s.listPasskeys(ada)).map((p) => p.id)).toEqual(['ada-2'])
+    // Gone already, someone else's, or an id that cannot be a user: not found, nothing changes.
+    expect(await removeKeeping(s)(ada, 'ada-1', ['passkey'])).toBe('not-found')
+    const bob = await userWithPasskeys(s, 'bob@acme.test', 2, true, 'bob')
+    expect(await removeKeeping(s)(bob, 'ada-2', ['password', 'passkey'])).toBe('not-found')
+    expect(await removeKeeping(s)('not-a-user', 'ada-2', ['passkey'])).toBe('not-found')
+    expect((await s.listPasskeys(ada)).map((p) => p.id)).toEqual(['ada-2'])
+    // A password counts when it is counted: Bob can remove both passkeys.
+    expect(await removeKeeping(s)(bob, 'bob-1', ['password', 'passkey'])).toBe('ok')
+    expect(await removeKeeping(s)(bob, 'bob-2', ['password', 'passkey'])).toBe('ok')
+    expect(await s.listPasskeys(bob)).toEqual([])
+  })
+
+  it('auth#35: a password that is not counted (password sign-in off) is no way in', async () => {
+    const s = await make()
+    const cy = await userWithPasskeys(s, 'cy@acme.test', 1, true, 'cy')
+    expect(await removeKeeping(s)(cy, 'cy-1', ['passkey'])).toBe('last-sign-in-method')
+    expect(await removeKeeping(s)(cy, 'cy-1', [])).toBe('last-sign-in-method')
+    expect((await s.listPasskeys(cy)).map((p) => p.id)).toEqual(['cy-1'])
+    expect(await removeKeeping(s)(cy, 'cy-1', ['password'])).toBe('ok')
+  })
+
+  it("auth#35: allowLast removes the last way in under the same lock and says so ('ok-last')", async () => {
+    const s = await make()
+    const dee = await userWithPasskeys(s, 'dee@acme.test', 2, false, 'dee')
+    const remove = removeKeeping(s)
+    expect(await remove(dee, 'dee-1', ['password', 'passkey'], { allowLast: true })).toBe('ok')
+    expect(await remove(dee, 'dee-2', ['password', 'passkey'], { allowLast: true })).toBe('ok-last')
+    expect(await s.listPasskeys(dee)).toEqual([])
+    expect(await remove(dee, 'dee-2', ['passkey'], { allowLast: true })).toBe('not-found')
+  })
+
+  it("auth#36: a session method this version does not know reads as 'unknown', never throws", async () => {
+    const s = await make()
+    await s.createSession(session('d-social', 'u1', 'social'))
+    await s.createSession(session('d-pass', 'u1', 'passkey'))
+    expect((await s.findSession('d-social'))?.method).toBe('unknown')
+    expect((await s.findSession('d-pass'))?.method).toBe('passkey')
+    const listed = await s.listUserSessions('u1')
+    expect(listed.map((x) => x.method).sort()).toEqual(['passkey', 'unknown'])
+  })
+
+  it('auth#36: a copy of a session read as unknown writes the stored value back, never the literal', async () => {
+    const s = await make()
+    await s.createSession(session('d-newer', 'u1', 'social'))
+    const read = await s.findSession('d-newer')
+    expect(read).toMatchObject({ method: 'unknown', storedMethod: 'social' })
+    if (read === undefined) throw new Error('expected the session')
+    // What rotation, a second factor and impersonation do: a new row from the record read.
+    await s.createSession({ ...read, digest: 'd-copy' })
+    expect(await s.findSession('d-copy')).toMatchObject({
+      method: 'unknown',
+      storedMethod: 'social',
+    })
+    // A known method carries no stored text.
+    await s.createSession(session('d-known', 'u1', 'password'))
+    expect((await s.findSession('d-known'))?.storedMethod).toBeUndefined()
   })
 }

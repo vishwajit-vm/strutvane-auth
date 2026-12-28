@@ -38,6 +38,15 @@ export interface AuthMiddlewareOptions {
   readonly engine: Pick<IdentityEngine, 'authenticate'>
   /** Refuse anonymous requests with 401. Default `false` (handlers see `actor: null`). */
   readonly requireAuth?: boolean
+  /**
+   * Renders a refusal (401, 403, `tenant_required`) as the response. Default: core's `toProblem`
+   * ({@link problemResponse}). The app provider passes the framework-shaped renderer, so these
+   * answers match every other API error (`instance`, catalog titles, `traceId`).
+   *
+   * @example
+   * authenticateRequest(request, { engine, renderProblem: (error, headers) => myProblem(error, headers) })
+   */
+  readonly renderProblem?: (error: StrutvaneError, headers: Headers) => Response
   readonly tenancy?: {
     /** Tried in order; the first valid UUID wins. */
     readonly resolvers: readonly TenantResolver[]
@@ -96,6 +105,7 @@ export async function authenticateRequest(
   request: Request,
   options: AuthMiddlewareOptions,
 ): Promise<AuthOutcome> {
+  const refuse = options.renderProblem ?? problemResponse
   let actor: Actor | null = null
   let headers = new Headers()
   try {
@@ -108,7 +118,7 @@ export async function authenticateRequest(
   }
   // Checked before tenant resolution, so an anonymous caller learns nothing about tenants.
   if (options.requireAuth && !actor)
-    return { ok: false, response: problemResponse(new UnauthenticatedError(), headers) }
+    return { ok: false, response: refuse(new UnauthenticatedError(), headers) }
 
   let tenant: TenantContext | undefined
   if (options.tenancy) {
@@ -131,12 +141,12 @@ export async function authenticateRequest(
       const trustedService =
         actor.type === 'service' && actor.tenantId === undefined && resolved.resolvedBy === 'header'
       if (!member && !trustedService)
-        return { ok: false, response: problemResponse(new ForbiddenError(), headers) }
+        return { ok: false, response: refuse(new ForbiddenError(), headers) }
     }
     if (!tenant && options.tenancy.required) {
       return {
         ok: false,
-        response: problemResponse(new StrutvaneError('tenant_required', { status: 400 }), headers),
+        response: refuse(new StrutvaneError('tenant_required', { status: 400 }), headers),
       }
     }
   }

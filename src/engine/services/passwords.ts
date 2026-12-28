@@ -18,6 +18,7 @@ import {
   type ActiveSession,
   assertNotImpersonating,
   endSession,
+  epochOf,
   requireActive,
   requireRecentConfirmation,
   rotateSession,
@@ -232,6 +233,7 @@ export function passwordService(deps: AuthDeps): PasswordService {
         state: 'active',
         method: 'password',
         remember: false,
+        credentialsEpoch: epochOf(created),
       })
       await emit(deps, req, {
         type: 'login',
@@ -341,8 +343,9 @@ export function passwordService(deps: AuthDeps): PasswordService {
       const removed = await removeCredentials(deps, req, user, {
         keepSession: active.session.digest,
         secondFactors: !firstPassword && !deps.config.passwords.keepSecondFactorsOnChange,
+        userPatch: { passwordHash: hash },
       })
-      await deps.store.updateUser(user.id, { passwordHash: hash })
+      // The kept session was re-stamped with the new credentials epoch; the rotation copies it.
       await rotateSession(deps, req, active.session)
       await emit(deps, req, { type: 'password.changed', userId: user.id, via: 'settings' })
       sendMail(deps, {

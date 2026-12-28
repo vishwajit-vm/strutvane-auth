@@ -82,6 +82,34 @@ describe.each(STORES)('personal access tokens (%s store)', (store) => {
     expect(all.token.abilities).toEqual(['post.*', 'comment.view'])
   })
 
+  it('attack: a token name cannot carry terminal escapes, control characters or bidi overrides', async () => {
+    const h = harness({ store, config })
+    const b = await h.signedIn((await h.user()).email)
+    await h.auth.passwords.confirm(b.req, { password: PASSWORD })
+    for (const name of [
+      '\u001b]52;c;aGk=\u0007',
+      '\u001b[2K\rfake row',
+      'line\nbreak',
+      'tab\there',
+      'nul\u0000',
+      'c1\u009b31m',
+      'rtl\u202eexe.pdf',
+      'iso\u2066x\u2069',
+    ]) {
+      const err = await rejectsWith(
+        () => h.auth.tokens.create(b.req, { name }),
+        'validation_failed',
+      )
+      expect((err as unknown as { issues: { field: string }[] }).issues[0]?.field, name).toBe(
+        'name',
+      )
+    }
+    // Ordinary text, accents and emoji stay fine.
+    const ok = await h.auth.tokens.create(b.req, { name: 'Café export 📦 (nightly)' })
+    expect(ok.token.name).toBe('Café export 📦 (nightly)')
+    expect(await h.auth.tokens.list(b.req)).toHaveLength(1)
+  })
+
   it("revoke stops a token at once; another user's token id is not_found", async () => {
     const h = harness({ store, config })
     await h.user('ada@acme.test')

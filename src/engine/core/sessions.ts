@@ -8,6 +8,10 @@
  * - **Idle timeout** (no request for `idleMs`) and **absolute timeout** (`expiresAt`). Rotation keeps
  *   `expiresAt`, so rotating can never extend a session's life; only a fresh sign-in does.
  * - A `two-factor` session (password accepted, second factor pending) is a GUEST to every guard.
+ * - **The credentials epoch** (auth 0.5.7): a session records the user's epoch it was issued
+ *   under (taken from the user row the sign-in decided on, or carried from the session it
+ *   continues) and is a guest once the user's epoch has moved on. Revoking credentials raises the
+ *   epoch, so a session a request already in flight creates on the old state is dead on arrival.
  *
  * @module
  */
@@ -15,7 +19,7 @@ import { randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { normalizeIp } from '../limits/ip.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
-import type { LoginMethod } from '../ports/events.ts'
+import type { SessionMethod } from '../ports/events.ts'
 import type { SessionRecord, SessionState, UserRecord } from '../ports/store.ts'
 import { parseSecret } from '../tokens/formats.ts'
 import { type AuthDeps, cookieName } from './deps.ts'
@@ -77,15 +81,40 @@ export async function readSession(
   return session
 }
 
+/**
+ * A session's method for a NEW session that continues it (a second factor completing,
+ * impersonation): the method and, when it is `'unknown'`, the stored text a newer auth wrote, so
+ * the new row keeps that value instead of the literal `'unknown'` (auth#36).
+ *
+ * @example
+ * await startSession(deps, req, { userId, state: 'active', ...carriedMethod(pending), remember, credentialsEpoch: epochOf(pending) })
+ */
+export function carriedMethod(
+  session: Pick<SessionRecord, 'method' | 'storedMethod'>,
+): Pick<StartSessionInput, 'method' | 'storedMethod'> {
+  return session.method === 'unknown' && session.storedMethod !== undefined
+    ? { method: session.method, storedMethod: session.storedMethod }
+    : { method: session.method }
+}
+
 /** What {@link startSession} needs. */
 export interface StartSessionInput {
   readonly userId: string
   readonly state: SessionState
-  readonly method: LoginMethod
+  /** A sign-in's own method, or a session's carried over (impersonation, a second factor). */
+  readonly method: SessionMethod
+  /** The stored text of a carried-over `'unknown'` method (see {@link carriedMethod}). */
+  readonly storedMethod?: string
   readonly remember: boolean
   readonly impersonatorId?: string | null
   /** Override the absolute lifetime (pending 2FA, impersonation). */
   readonly lifetimeMs?: number
+  /**
+   * The user's credentials epoch the sign-in decided on: from the user row it checked the
+   * password (or passkey, or link) against, or carried from the session it continues. Never read
+   * afresh here: a fresh read would let a sign-in that started before a revocation outlive it.
+   */
+  readonly credentialsEpoch: number
 }
 
 function writeCookie(deps: AuthDeps, req: AuthRequest, raw: string, session: SessionRecord): void {
@@ -125,10 +154,14 @@ export async function startSession(
     idleMs: input.remember ? sessions.rememberMs : Math.min(sessions.idleMs, lifetime),
     remember: input.remember,
     method: input.method,
+    ...(input.method === 'unknown' && input.storedMethod !== undefined
+      ? { storedMethod: input.storedMethod }
+      : {}),
     passwordConfirmedAt: null,
     impersonatorId: input.impersonatorId ?? null,
     ip: normalizeIp(req.ip) ?? null,
     userAgent: req.userAgent?.slice(0, 255) ?? null,
+    credentialsEpoch: input.credentialsEpoch,
   }
   await deps.store.createSession(session)
   writeCookie(deps, req, raw, session)
@@ -137,18 +170,26 @@ export async function startSession(
 
 /**
  * Give the current session a new id (privilege change). Everything else, including the absolute
- * expiry and the password-confirmation time, carries over.
+ * expiry and the password-confirmation time, carries over. The credentials epoch is the STORED
+ * row's: a password change re-stamps the session it keeps, and a session revoked meanwhile is
+ * gone, so the rotation fails (`unauthenticated`) instead of bringing it back.
  */
 export async function rotateSession(
   deps: AuthDeps,
   req: AuthRequest,
   current: SessionRecord,
 ): Promise<SessionRecord> {
+  const stored = await deps.store.findSession(current.digest)
+  if (!stored) {
+    req.cookies.clear(sessionCookie(deps))
+    throw new AuthError('unauthenticated')
+  }
   const raw = randomSecret()
   const next: SessionRecord = {
     ...current,
     digest: deps.keys.digest('session', raw),
     lastSeenAt: deps.clock.now(),
+    credentialsEpoch: epochOf(stored),
   }
   await deps.store.createSession(next)
   await deps.store.deleteSession(current.digest)
@@ -175,7 +216,11 @@ export async function activeSession(
   const session = await readSession(deps, req)
   if (session?.state !== 'active') return undefined
   const user = await deps.store.findUserById(session.userId)
-  if (!user || !(await impersonationStillAllowed(deps, session))) {
+  if (
+    !user ||
+    epochOf(session) !== epochOf(user) ||
+    !(await impersonationStillAllowed(deps, session))
+  ) {
     // Fail closed: the row is deleted, so a replayed copy of the cookie gets nothing either.
     await deps.store.deleteSession(session.digest)
     req.cookies.clear(sessionCookie(deps))
@@ -187,6 +232,16 @@ export async function activeSession(
     return { session: { ...session, lastSeenAt: now }, user }
   }
   return { session, user }
+}
+
+/**
+ * A row's credentials epoch: absent (a store or database without the 0.5.7 column) is 0.
+ *
+ * @example
+ * epochOf(user) === epochOf(session) // the session was issued under the user's current epoch
+ */
+export function epochOf(row: { readonly credentialsEpoch?: number }): number {
+  return row.credentialsEpoch ?? 0
 }
 
 /** Like {@link activeSession} but throws `unauthenticated` for guests. */

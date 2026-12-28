@@ -12,4 +12,8 @@
  *
  * @module
  */
-export { sqliteAuthStore, sqliteCounterStore } from './engine/store/sqlite.ts'
+export {
+  type SqliteAuthStoreOptions,
+  sqliteAuthStore,
+  sqliteCounterStore,
+} from './engine/store/sqlite.ts'
