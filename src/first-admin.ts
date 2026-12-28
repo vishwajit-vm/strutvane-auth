@@ -203,6 +203,9 @@ export async function createFirstAdmin(
     )
   }
 
+  // Not retried on a deadlock, unlike the MySQL store's transactions (auth#40): this runs once,
+  // from a seeder the developer starts, serialised by the guard row; a deadlock rolls everything
+  // back (nothing is created) and the fix is to run `db:seed` again.
   const userId = await db.transaction(async () => {
     if (dialect === 'postgres')
       // Readers go on; a second first-admin run waits here until this one commits, then sees it.

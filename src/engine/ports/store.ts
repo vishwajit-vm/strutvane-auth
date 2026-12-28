@@ -34,6 +34,13 @@
  *     up after the last attempt).
  *   - Open transactions with the connection's `transaction()`, never a raw `BEGIN` (for example
  *     inside `db.session()`): only transactions it opened are seen by `inTransaction()`.
+ * - **Other multi-statement writes retry too** (MySQL/MariaDB, auth#40): `consumeOneTime`,
+ *   `consumeInvitation`, `setUserRoles`, `replaceRecoveryCodes`, `createTeam`, `renameTeamRole`
+ *   and the shared counter's `increment` also run as one transaction that InnoDB can pick as a
+ *   deadlock victim. Each one only writes its own rows and decides from what it reads inside the
+ *   attempt, so the store retries it as a whole like the guards, with the same limits and the same
+ *   rule: outside an app transaction only. `bumpCredentialsEpoch` (one row lock, so not a victim
+ *   on its own) runs in the same helper, so every MySQL store transaction follows one rule.
  * - **Emails arrive normalized** (`normalizeEmail`); compare them byte for byte (MySQL: a binary
  *   collation, review F-08).
  * - Times are epoch milliseconds.
