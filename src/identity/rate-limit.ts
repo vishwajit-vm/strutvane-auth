@@ -104,8 +104,7 @@ export function memoryRateLimitStore(options: MemoryRateLimitOptions = {}): Rate
 
 /** The result of a limiter check. */
 export type RateLimitResult =
-  | { readonly limited: false }
-  | { readonly limited: true; readonly retryAfterSeconds: number }
+  { readonly limited: false } | { readonly limited: true; readonly retryAfterSeconds: number }
 
 /**
  * A check against several (key, rule) pairs, counted IN ORDER: the first key over its limit

@@ -61,8 +61,7 @@ export interface RegisterInput {
  * mail instead).
  */
 export type RegisterResult =
-  | { readonly status: 'verification-sent' }
-  | { readonly status: 'signed-in' }
+  { readonly status: 'verification-sent' } | { readonly status: 'signed-in' }
 
 /** Email + password operations. */
 export interface PasswordService {

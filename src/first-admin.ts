@@ -34,10 +34,7 @@ import { commonPasswordCheck, passwordLength } from './engine/password/rules.ts'
 
 /** Why {@link createFirstAdmin} refused. Stable, lowercase `snake_case` (decision #68). */
 export type FirstAdminErrorCode =
-  | 'first_admin_exists'
-  | 'email_taken'
-  | 'validation_failed'
-  | 'auth_tables_missing'
+  'first_admin_exists' | 'email_taken' | 'validation_failed' | 'auth_tables_missing'
 
 /** A refusal of {@link createFirstAdmin}: nothing was written. `code` is stable; match on it. */
 export class FirstAdminError extends Error {
