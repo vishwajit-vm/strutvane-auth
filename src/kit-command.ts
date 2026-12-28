@@ -31,7 +31,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { loadAuthProject, openIdentityAdmin } from './admin.ts'
+import { type IdentityAdmin, loadAuthProject, openIdentityAdmin } from './admin.ts'
 import {
   ALLOW_ROOT_FLAG,
   type AuthCommand,
@@ -42,6 +42,7 @@ import {
 import type { AuthConfig } from './config.ts'
 import type { WaysIn } from './engine/ports/store.ts'
 import { canPromptHidden, type PromptTerminal, readVisible } from './hidden-prompt.ts'
+import { bootAppPorts, type CommandPorts } from './identity/app-ports.ts'
 import { resolveFeatures, resolveScreens } from './identity/engine-config.ts'
 import { kitMessage } from './kit-messages.ts'
 import { featuresBlock, readKitSource, writeKitSource } from './kit-source.ts'
@@ -92,7 +93,6 @@ const ways = (f: KitFeatures): WaysIn => ({
   emailLink: f.emailLink,
 })
 
-/** The real terminal, looked up only when a prompt is needed. */
 /** Replace a file atomically: write beside it, then rename over it (never a half-written file). */
 function replaceFile(file: string, content: string): void {
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
@@ -169,7 +169,10 @@ async function confirmed(
  * await command.run(ctx)
  * ```
  */
-export function createKitCommand(terminal: () => PromptTerminal = processTerminal): AuthCommand {
+export function createKitCommand(
+  terminal: () => PromptTerminal = processTerminal,
+  appPortsFor: (root: string) => Promise<CommandPorts> = bootAppPorts,
+): AuthCommand {
   return {
     name: 'auth:kit',
     description: 'Show the auth kit, or switch to another (api, headless, basic, full)',
@@ -263,7 +266,7 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         return already
       }
       if (!edit.changed) {
-        const swept = await downgrade(ctx, root, cfg, current, plan, terminal, false)
+        const swept = await downgrade(ctx, root, cfg, current, plan, terminal, false, appPortsFor)
         if (swept.outcome !== undefined) return swept.outcome
         return { data: { ...already.data, revokedTokens: swept.revoked } }
       }
@@ -280,7 +283,7 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
 
       let revokedTokens = 0
       if (counts) {
-        const result = await downgrade(ctx, root, cfg, current, plan, terminal, true)
+        const result = await downgrade(ctx, root, cfg, current, plan, terminal, true, appPortsFor)
         if (result.outcome !== undefined) return result.outcome
         revokedTokens = result.revoked
       } else if (plan.disabled.length > 0) {
@@ -358,13 +361,30 @@ async function downgrade(
   plan: ReturnType<typeof planKitSwitch>,
   terminal: () => PromptTerminal,
   changing: boolean,
+  appPortsFor: (root: string) => Promise<CommandPorts>,
 ): Promise<{ readonly outcome?: Outcome; readonly revoked: number }> {
   // Counts from a fresh in-memory store are all zero whatever the real database holds, which
   // would wave through a downgrade that strands accounts. So memory is accepted only when the
   // app asks for it (`session.driver: 'memory'`); otherwise openIdentityAdmin refuses and says
   // how to configure the database.
-  const idp = await openIdentityAdmin({ root, allowMemory: cfg.session?.driver === 'memory' })
+  // Tokens are revoked only when the target kit has API tokens off. Then the app is booted for its
+  // event bus first, so every `token.revoked` reaches its listeners and audit sink, as a
+  // revocation in the app would (best effort: a boot that fails is said, not fatal).
+  const app = plan.features.apiTokens ? undefined : await appPortsFor(root)
+  let idp: IdentityAdmin
   try {
+    idp = await openIdentityAdmin({
+      root,
+      allowMemory: cfg.session?.driver === 'memory',
+      ...(app?.ports ? { events: app.ports.events } : {}),
+    })
+  } catch (error) {
+    await app?.close()
+    throw error
+  }
+  try {
+    const where = await idp.target()
+    ctx.out.info(kitMessage('target', where))
     const impact = await idp.kitImpact({ before: ways(current), after: ways(plan.features) })
     if (impact === undefined) {
       ctx.out.warn(kitMessage('impact_unavailable'))
@@ -422,10 +442,13 @@ async function downgrade(
         return { outcome: { exitCode: 3 }, revoked: 0 }
       }
       if (revoked > 0) ctx.out.success(kitMessage('revoked', { count: revoked }))
+      if (revoked > 0 && !app?.ports)
+        ctx.out.info(kitMessage('not_notified', { reason: app?.reason ?? 'the app did not boot' }))
       return { revoked }
     }
     return { revoked: 0 }
   } finally {
     await idp.close()
+    await app?.close()
   }
 }

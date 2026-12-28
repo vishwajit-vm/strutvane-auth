@@ -352,6 +352,14 @@ export interface IdentityAdmin {
    */
   revokeAllTokens(): Promise<number | undefined>
   /**
+   * The database this admin changes, without secrets, and `APP_ENV` (`production` when unset), for
+   * a command to name before it asks to confirm a change (`auth:kit`, `auth:recover`).
+   *
+   * @example
+   * await idp.target() // { database: 'sqlite database/database.sqlite', environment: 'local' }
+   */
+  target(): Promise<{ readonly database: string; readonly environment: string }>
+  /**
    * The account-recovery operations (`node strut auth:recover`, RFC-0030 §5): list admins and
    * team owners, look at an account, reset its second factors, sign it out everywhere. The
    * database it changes is named in `target` (no secrets), for the operator to confirm. Native
@@ -448,6 +456,12 @@ export async function openIdentityAdmin(
     if (!found) throw new IdentityAdminError('validation_failed', `no tenant with slug ${tenant}`)
     return found.tenantId
   }
+  /** The database and `APP_ENV` a change goes to, named before a command asks to confirm. */
+  const whereTo = async () =>
+    Object.freeze({
+      database: await describeTarget(project, identity.driver),
+      environment: project.environment ?? 'production',
+    })
   return {
     engine,
     driver: identity.driver,
@@ -664,12 +678,14 @@ export async function openIdentityAdmin(
     async revokeAllTokens() {
       return identity.native?.auth.kitSwitch.revokeAllTokens()
     },
+    target: whereTo,
     async recovery() {
       const native = identity.native
       if (!native) throw new IdentitySetupError(passwordMessage('recover_native_only'))
+      const where = await whereTo()
       return createRecoveryAdmin(native, {
-        target: await describeTarget(project, identity.driver),
-        environment: project.environment ?? 'production',
+        target: where.database,
+        environment: where.environment,
         // The admin engine has teams on for seeders; recovery follows the app's own switch, as
         // the team commands do (N-17).
         teams: resolveFeatures(project.auth, {
@@ -701,8 +717,8 @@ export async function openIdentityAdmin(
 
 /**
  * The database an admin operation changes, without secrets (the framework's `describeDatabase`:
- * engine, user, host, port, database, TLS), so `auth:recover` can name it before it asks to
- * confirm. A setting that can't be described says so instead of failing the command.
+ * engine, user, host, port, database, TLS), so `auth:recover` and `auth:kit` can name it before
+ * they ask to confirm. A setting that can't be described says so instead of failing the command.
  */
 async function describeTarget(
   project: AuthProject,

@@ -38,6 +38,8 @@ export type KitCommandMessage =
   | 'impact_passkeys'
   | 'impact_tokens'
   | 'impact_none'
+  | 'target'
+  | 'not_notified'
   | 'kept_data'
   | 'purge_two_factor'
   | 'purge_passkeys'
@@ -97,8 +99,10 @@ export const KIT_COMMAND_MESSAGES: Readonly<Record<KitCommandMessage, string>> =
   impact_tokens:
     '{count} live API token(s) will be revoked. They are credentials, not user data: left in place they would work again the day API tokens are turned back on.',
   impact_none: 'Nothing stored is affected.',
+  target: 'Database: {database} (APP_ENV={environment})',
+  not_notified: "The app's listeners did not get the token revocations ({reason}).",
   kept_data:
-    'Nothing is deleted from the database. To remove what stays stored, do it yourself after a backup:',
+    'Nothing is deleted from the database. For one account, node strut auth:recover --email <email> --reset-2fa removes its two-factor and passkeys through the app (events, audit record, mail). To remove everything that stays stored, do it yourself after a backup (no events, no audit record):',
   purge_two_factor:
     '  two-factor: UPDATE users SET two_factor_secret = NULL, two_factor_confirmed_at = NULL, two_factor_last_step = NULL; DELETE FROM two_factor_recovery_codes;',
   purge_passkeys: '  passkeys:   DELETE FROM passkeys;',

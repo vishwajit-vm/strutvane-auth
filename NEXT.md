@@ -33,8 +33,8 @@ Fixed on this branch, each with a test:
 - an edit made while the prompt waited is never overwritten;
 - the passkeys hint names the derived relying party and says to pin it in production.
 
-Left: no audit record of a kit switch or of the mass token revoke yet (waits for the shared audit
-helper of feat/auth-recover); a stored-rpId check at boot.
+Left: no audit-file record of a kit switch or of the mass token revoke yet (see "Left" below); a
+stored-rpId check at boot.
 
 ## Verified (targeted runs only, through capped.cmd; full gate is GitHub CI)
 
@@ -55,6 +55,11 @@ rule and the `--password-env` `.env` check.
 - `admin.ts` has both `kitImpact` / `revokeAllTokens` and `recovery()`; `close()` waits for mail
   (from main).
 - `provider.ts` keeps `featuresReport`; the event sink now comes from `identity/app-ports.ts`.
+- After the merge review: a downgrade prints the target database and `APP_ENV` (`IdentityAdmin.target()`,
+  shared with `auth:recover`) before the impact and the confirm; the bulk token revoke boots the
+  app's ports (`bootAppPorts`) so `token.revoked` events reach the app's listeners, and says so
+  when the app could not be booted; the purge SQL hint points to `auth:recover --reset-2fa` for a
+  per-account reset with events and an audit record.
 
 ## Left (and why)
 

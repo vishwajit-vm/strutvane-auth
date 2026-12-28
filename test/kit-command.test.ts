@@ -20,7 +20,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openIdentityAdmin } from '../src/admin.ts'
 import commands, { type AuthCommandContext } from '../src/commands.ts'
+import type { AuthEvent } from '../src/engine/ports/events.ts'
 import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
+import type { CommandPorts } from '../src/identity/app-ports.ts'
 import { authConfigSource } from '../src/install.ts'
 import { createKitCommand, writtenFeatures } from '../src/kit-command.ts'
 import { readKitSource } from '../src/kit-source.ts'
@@ -329,6 +331,63 @@ describe('auth:kit downgrade fails closed', () => {
     expect(got.exitCode, got.text()).toBe(0)
     expect(got.data).toMatchObject({ revokedTokens: 2 })
     expect(count(root, 'personal_access_tokens')).toBe(0)
+  })
+
+  it("names the database first, and the revocations reach the app's listeners", async () => {
+    const root = await app('full')
+    const idp = await openIdentityAdmin({ root })
+    try {
+      await idp.createToken({ email: ADA, name: 'CI' })
+      await idp.createToken({ email: ADA, name: 'Sync' })
+    } finally {
+      await idp.close()
+    }
+    const events: AuthEvent[] = []
+    let closed = 0
+    const appPorts = async (): Promise<CommandPorts> => ({
+      ports: {
+        mailer: { send: async () => undefined },
+        events: { emit: (event) => void events.push(event) },
+        mails: true,
+      },
+      close: async () => {
+        closed++
+      },
+    })
+    const copy = mkdtempSync(join(tmpdir(), 'sv-auth-kit-run-'))
+    dirs.push(copy)
+    cpSync(root, copy, { recursive: true })
+    const c = cli(copy, 'basic', { confirm: true })
+    const got = await createKitCommand(undefined, appPorts).run(c.ctx)
+    expect(got?.exitCode ?? 0, c.lines.join('\n')).toBe(0)
+    const text = c.lines.join('\n')
+    expect(text).toMatch(/Database: sqlite:.*\(APP_ENV=local\)/)
+    expect(text.indexOf('Database:')).toBeLessThan(text.indexOf('live API token'))
+    expect(events.filter((e) => e.type === 'token.revoked')).toHaveLength(2)
+    expect(text).not.toMatch(/did not get the token revocations/)
+    expect(closed).toBe(1)
+  })
+
+  it('says when the app could not be booted for its listeners', async () => {
+    const root = await app('full')
+    const idp = await openIdentityAdmin({ root })
+    try {
+      await idp.createToken({ email: ADA, name: 'CI' })
+    } finally {
+      await idp.close()
+    }
+    const copy = mkdtempSync(join(tmpdir(), 'sv-auth-kit-run-'))
+    dirs.push(copy)
+    cpSync(root, copy, { recursive: true })
+    const c = cli(copy, 'basic', { confirm: true })
+    const got = await createKitCommand(undefined, async () => ({
+      reason: 'the app did not boot (test)',
+      close: async () => undefined,
+    })).run(c.ctx)
+    expect(got?.data).toMatchObject({ revokedTokens: 1 })
+    expect(c.lines.join('\n')).toMatch(
+      /did not get the token revocations \(the app did not boot \(test\)\)/,
+    )
   })
 
   it('refuses when an account would be left with no way in (passkey only, passkeys off)', async () => {
