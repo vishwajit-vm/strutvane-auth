@@ -49,7 +49,10 @@ Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two 
 - 2026-12-28 gate, first round (before the epoch test fix): `npm run ci` 3× green, 1,639 passed /
   2 skipped each; integration 190 passed, 2 failed (the first epoch test, both engines: no
   deadlock, `attempts` 1 instead of 2). Test rewritten as above.
-- 2026-12-28 gate, second round (final tree): integration 192/192 passed (all auth#40 tests on both engines); `npm run ci` green, green, then one load timeout in `test/app-database.test.ts` (untouched; 14/14 when run alone). A clean 3× follows.
+- 2026-12-28 gate, second round (final tree): integration 192/192 passed (all auth#40 tests on both engines); `npm run ci` green, green, then one load timeout in `test/app-database.test.ts` (untouched; 14/14 when run alone).
+- 2026-12-29 00:01–00:16 IST, on c69d453 (the committed final tree): `npm run ci` 3× in a row
+  green, 91 files, 1,639 passed / 2 skipped each *(agent-reported)*. Integration on the same tree:
+  the 192/192 run above.
 
 ## Next
 
