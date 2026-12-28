@@ -24,6 +24,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { createScryptHasher } from '../../src/engine/password/hasher.ts'
 import { createFirstAdmin, FirstAdminError } from '../../src/first-admin.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
+import { containerLabels, removeContainerSync, trackContainer } from '../support/docker-hygiene.ts'
 
 const hasher = createScryptHasher({ params: { logN: 14, r: 8, p: 1 } })
 const RUNS = 8
@@ -72,22 +73,24 @@ describe.each(ENGINES)('createFirstAdmin on $label (real parallel connections)',
     name: `sv-auth-it-fa-${engine.image.split(':')[0]}-${randomBytes(4).toString('hex')}`,
     uri: '',
   }
+  let untrack = (): void => undefined
+  /** Remove the container and its volumes (`docker rm -fv`); never fails. */
   const remove = (): void => {
-    try {
-      docker('rm', '-f', server.name)
-    } catch {
-      // already gone
-    }
+    removeContainerSync(server.name)
+    untrack()
   }
 
   beforeAll(async () => {
     const password = randomBytes(12).toString('hex')
+    // Tracked before `docker run`: a run that times out half-way may still have created it.
+    untrack = trackContainer(server.name)
     docker(
       'run',
       '--rm',
       '-d',
       '--name',
       server.name,
+      ...containerLabels(),
       '-e',
       `${engine.env}=${password}`,
       '-e',
