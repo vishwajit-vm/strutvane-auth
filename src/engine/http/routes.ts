@@ -307,16 +307,23 @@ function routes(
       feature: 'twoFactor',
       handle: ({ req }) => auth.twoFactor.regenerateRecoveryCodes(req),
     },
-    { method: 'GET', path: '/user/sessions', handle: ({ req }) => auth.sessions.list(req) },
+    {
+      method: 'GET',
+      path: '/user/sessions',
+      feature: 'browserSessions',
+      handle: ({ req }) => auth.sessions.list(req),
+    },
     {
       method: 'DELETE',
       path: '/user/sessions/:handle',
+      feature: 'browserSessions',
       handle: async ({ req, params }) =>
         await auth.sessions.revoke(req, { handle: params['handle'] }),
     },
     {
       method: 'DELETE',
       path: '/user/other-sessions',
+      feature: 'browserSessions',
       handle: async ({ req }) => ({ revoked: await auth.sessions.revokeOthers(req) }),
     },
     {

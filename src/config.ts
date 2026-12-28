@@ -50,10 +50,15 @@ export interface AuthConfig {
    * The sign-in features (installer questions 5-12, names from CONSISTENCY #25 and #107):
    * `password`, `registration`, `emailVerification`, `passwordReset` (follows `password`),
    * `passwordConfirmation`, `twoFactor`, `passkeys`, `emailLink`, `apiTokens`, `teams`,
-   * `impersonation`. Everything optional is off unless set here. `registration` here and the
-   * top-level `registration` both open public sign-up; either one `true` is enough.
+   * `impersonation`, `browserSessions` (on unless `false`). Everything optional is off unless set
+   * here. `registration` here and the top-level `registration` both open public sign-up; either
+   * one `true` is enough.
+   *
+   * `screens` (on unless `false`) is not an engine switch: it only tells `@strutvane/ui` (through
+   * `GET {api}/auth/features`) whether to show sign-in screens; the `api` and `headless` kits turn
+   * it off. `node strut auth:kit <kit>` rewrites this block (RFC-0030).
    */
-  readonly features?: AuthFeaturesInput
+  readonly features?: AuthFeaturesInput & { readonly screens?: boolean }
   /** Password length bounds (default 12–256, NIST: no composition rules). */
   readonly passwords?: AuthConfigInput['passwords']
   /** Session timeouts: idle, absolute, remember me, password confirmation, pending 2FA. */
@@ -64,7 +69,10 @@ export interface AuthConfig {
   readonly twoFactor?: AuthConfigInput['twoFactor']
   /** Personal access tokens: allowed abilities, expiry, prefix. */
   readonly tokens?: AuthConfigInput['tokens']
-  /** WebAuthn relying party (`rpId`, `rpName`, `origins`); required with `features.passkeys`. */
+  /**
+   * WebAuthn relying party (`rpId`, `rpName`, `origins`). Optional: with `features.passkeys` on
+   * and no block, it is `APP_URL`'s host and origin, derived at boot.
+   */
   readonly passkeys?: AuthConfigInput['passkeys']
   /** Rate limits (sliding windows) for each flow. */
   readonly limits?: AuthConfigInput['limits']

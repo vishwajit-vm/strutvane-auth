@@ -7,7 +7,11 @@ import { createAuthHandler } from '../../src/engine/http/routes.ts'
 import { harness, PASSWORD, rejectsWith } from './helpers/harness.ts'
 
 const APP = 'http://localhost:3000'
-const ALL_OFF: AuthFeaturesInput = { password: false, passwordConfirmation: false }
+const ALL_OFF: AuthFeaturesInput = {
+  password: false,
+  passwordConfirmation: false,
+  browserSessions: false,
+}
 
 /** Every feature-owned route (method, path with sample params). */
 const FEATURE_ROUTES: Record<keyof AuthFeatures, readonly (readonly [string, string])[]> = {
@@ -66,6 +70,12 @@ const FEATURE_ROUTES: Record<keyof AuthFeatures, readonly (readonly [string, str
   impersonation: [
     ['POST', '/impersonate/x'],
     ['DELETE', '/impersonate'],
+  ],
+  // RFC-0030: Jetstream's "browser sessions" page; on by default.
+  browserSessions: [
+    ['GET', '/user/sessions'],
+    ['DELETE', '/user/sessions/x'],
+    ['DELETE', '/user/other-sessions'],
   ],
 }
 

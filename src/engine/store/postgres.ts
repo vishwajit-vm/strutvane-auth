@@ -54,8 +54,17 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
-import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
+import {
+  EPOCH_COLUMN,
+  epochMissingWarning,
+  epochOf,
+  isMissingColumn,
+  isMissingTokenTeamColumn,
+  seqOf,
+  teamIdOf,
+} from './columns.ts'
 import { credentialKey } from './credential-key.ts'
+import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
 import { retryOnConflict } from './retry.ts'
 import {
   methodToStore,
@@ -272,6 +281,7 @@ const toUser = (r: PostgresRow): UserRecord => ({
   currentTeamId: strOrNull(r, 'current_team_id'),
   // Rows the app inserted without timestamps have none; the engine only displays it.
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toSession = (r: PostgresRow, methodOf: SessionMethodReader): SessionRecord => ({
@@ -290,6 +300,7 @@ const toSession = (r: PostgresRow, methodOf: SessionMethodReader): SessionRecord
   impersonatorId: strOrNull(r, 'impersonator_id'),
   ip: strOrNull(r, 'ip_address'),
   userAgent: strOrNull(r, 'user_agent'),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toOneTime = (r: PostgresRow): OneTimeRecord => ({
@@ -325,6 +336,7 @@ const toToken = (r: PostgresRow): TokenRecord => ({
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
   teamMemberSeq: seqOf(r['team_member_seq']),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toTeam = (r: PostgresRow): TeamRecord => ({
@@ -379,6 +391,7 @@ function userPatch(patch: object): Record<string, unknown> {
 const SESSION_COLUMNS: Readonly<Record<string, string>> = {
   lastSeenAt: 'last_activity',
   passwordConfirmedAt: 'password_confirmed_at',
+  credentialsEpoch: 'credentials_epoch',
 }
 const PASSKEY_COLUMNS: Readonly<Record<string, string>> = {
   name: 'name',
@@ -427,6 +440,7 @@ export function postgresAuthStore(
   options: PostgresAuthStoreOptions = {},
 ): AuthStore {
   const methodOf = sessionMethodReader('postgres', options.logger)
+  const warnEpochMissing = epochMissingWarning(options.logger)
   const toSessionRow = (r: PostgresRow): SessionRecord => toSession(r, methodOf)
   const one = async (sql: string, values: readonly unknown[]): Promise<PostgresRow | undefined> =>
     (await db.query(sql, values)).rows[0]
@@ -566,12 +580,39 @@ export function postgresAuthStore(
           await tx.query('INSERT INTO user_roles (user_id, role) VALUES ($1, $2)', [key, role])
       })
     },
+    async listUserIdsWithRole(role) {
+      // Joined to users: a role row whose account is gone is never listed as an admin.
+      return (
+        await all(
+          'SELECT r.user_id FROM user_roles r JOIN users u ON u.id = r.user_id WHERE r.role = $1 ORDER BY r.user_id',
+          [role],
+        )
+      ).map((r) => userIdFrom(r['user_id'], 'user_roles.user_id'))
+    },
+    async bumpCredentialsEpoch(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return undefined
+      try {
+        // One statement: the row lock serialises concurrent bumps, each sees the other's value.
+        const row = await one(
+          'UPDATE users SET credentials_epoch = COALESCE(credentials_epoch, 0) + 1 WHERE id = $1 RETURNING credentials_epoch',
+          [key],
+        )
+        return row ? epochOf(row[EPOCH_COLUMN]) : undefined
+      } catch (error) {
+        if (!isMissingColumn(error, [EPOCH_COLUMN])) throw error
+        warnEpochMissing()
+        return undefined
+      }
+    },
 
     async createSession(s) {
+      // The epoch column only when it is not 0: before the 0.5.7 migration every epoch is 0.
+      const epoch = s.credentialsEpoch ?? 0
       await db.query(
         `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at,
-           idle_ms, remember, password_confirmed_at, impersonator_id, ip_address, user_agent)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+           idle_ms, remember, password_confirmed_at, impersonator_id, ip_address, user_agent${epoch > 0 ? ', credentials_epoch' : ''})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13${epoch > 0 ? ', $14' : ''})`,
         [
           s.digest,
           s.userId,
@@ -586,6 +627,7 @@ export function postgresAuthStore(
           s.impersonatorId,
           s.ip,
           s.userAgent,
+          ...(epoch > 0 ? [epoch] : []),
         ],
       )
     },
@@ -762,7 +804,17 @@ export function postgresAuthStore(
     },
 
     async addToken(t) {
-      const values = [
+      const columns = [
+        'id',
+        'user_id',
+        'name',
+        'token',
+        'abilities',
+        'created_at',
+        'last_used_at',
+        'expires_at',
+      ]
+      const values: unknown[] = [
         t.id,
         t.userId,
         t.name,
@@ -772,21 +824,21 @@ export function postgresAuthStore(
         t.lastUsedAt,
         t.expiresAt,
       ]
-      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
-      if (t.teamId)
-        await db.query(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
-             last_used_at, expires_at, team_id, team_member_seq)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)`,
-          [...values, t.teamId, t.teamMemberSeq ?? null],
-        )
-      else
-        await db.query(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at,
-             last_used_at, expires_at)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)`,
-          values,
-        )
+      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      if (t.teamId) {
+        columns.push('team_id', 'team_member_seq')
+        values.push(t.teamId, t.teamMemberSeq ?? null)
+      }
+      if ((t.credentialsEpoch ?? 0) > 0) {
+        columns.push(EPOCH_COLUMN)
+        values.push(t.credentialsEpoch ?? 0)
+      }
+      const params = columns.map((c, i) => (c === 'abilities' ? `$${i + 1}::jsonb` : `$${i + 1}`))
+      await db.query(
+        `INSERT INTO personal_access_tokens (${columns.join(', ')}) VALUES (${params.join(', ')})`,
+        values,
+      )
     },
     async findTokenByDigest(digest) {
       const row = await one('SELECT * FROM personal_access_tokens WHERE token = $1', [digest])
@@ -813,6 +865,19 @@ export function postgresAuthStore(
     },
     async deleteUserTokens(userId) {
       return count('DELETE FROM personal_access_tokens WHERE user_id = $1 RETURNING 1', [userId])
+    },
+    async listAllTokens() {
+      return (
+        await all('SELECT id, user_id FROM personal_access_tokens ORDER BY created_at', [])
+      ).map((r) => ({ id: String(r['id']), userId: String(r['user_id']) }))
+    },
+    async credentialImpact(input) {
+      return credentialImpactFrom(
+        await one(
+          credentialImpactSql(input, { userIdText: 'CAST(u.id AS TEXT)', placeholder: '$1' }),
+          [input.now],
+        ),
+      )
     },
     async deleteTeamTokens(userId, teamId) {
       // Not inside a transaction, so a missing column fails this statement only.

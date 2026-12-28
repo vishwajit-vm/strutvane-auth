@@ -24,8 +24,11 @@ import type {
   TeamRecord,
   TokenRecord,
   UserRecord,
+  WaysIn,
 } from '../ports/store.ts'
+import { wayIn } from './impact.ts'
 import { sessionMethodReader } from './session-method.ts'
+import { byUserId } from './user-order.ts'
 
 /** Options for {@link memoryAuthStore}. */
 export interface MemoryAuthStoreOptions {
@@ -116,6 +119,19 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
     },
     async setUserRoles(userId, list) {
       roles.set(userId, [...new Set(list)])
+    },
+    async listUserIdsWithRole(role) {
+      return [...roles.entries()]
+        .filter(([userId, list]) => list.includes(role) && users.has(userId))
+        .map(([userId]) => userId)
+        .sort(byUserId)
+    },
+    async bumpCredentialsEpoch(userId) {
+      const u = users.get(userId)
+      if (!u) return undefined
+      const credentialsEpoch = (u.credentialsEpoch ?? 0) + 1
+      users.set(userId, { ...u, credentialsEpoch })
+      return credentialsEpoch
     },
 
     async createSession(session) {
@@ -250,6 +266,38 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
           n++
         }
       return n
+    },
+    async listAllTokens() {
+      return [...tokens.values()].map((t) => ({ id: t.id, userId: t.userId }))
+    },
+    async credentialImpact({ before, after, now }) {
+      const withPasskey = new Set([...passkeys.values()].map((p) => p.userId))
+      const way = (ways: WaysIn, user: UserRecord): boolean =>
+        wayIn(
+          ways,
+          {
+            password: user.passwordHash !== null,
+            passkey: withPasskey.has(user.id),
+            always: true,
+            never: false,
+          },
+          (terms) => terms.some(Boolean),
+        )
+      let twoFactorUsers = 0
+      let strandedUsers = 0
+      for (const user of users.values()) {
+        if (user.twoFactorConfirmedAt !== null && user.twoFactorSecret !== null) twoFactorUsers++
+        if (way(before, user) && !way(after, user)) strandedUsers++
+      }
+      return {
+        twoFactorUsers,
+        passkeyUsers: withPasskey.size,
+        strandedUsers,
+        liveTokens: [...tokens.values()].filter((t) => t.expiresAt === null || t.expiresAt > now)
+          .length,
+        teams: teams.size,
+        teamMembers: members.size,
+      }
     },
 
     async createTeam(team, owner) {

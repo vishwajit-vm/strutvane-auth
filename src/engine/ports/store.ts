@@ -72,6 +72,14 @@ export interface UserRecord {
   readonly twoFactorLastStep: number | null
   readonly currentTeamId: string | null
   readonly createdAt: number
+  /**
+   * The credentials epoch (`users.credentials_epoch`, auth 0.5.7): a counter raised every time the
+   * account's credentials are revoked (a password change or reset, a second-factor reset, a
+   * sign-out everywhere). Every session and token carries the epoch it was issued under and works
+   * only while it still matches, so one a request already in flight issues on the old state is
+   * dead on arrival. Absent (`undefined`) reads as 0: a store or database without the column.
+   */
+  readonly credentialsEpoch?: number
 }
 
 /** The fields {@link AuthStore.updateUser} may change. */
@@ -117,10 +125,17 @@ export interface SessionRecord {
   readonly impersonatorId: string | null
   readonly ip: string | null
   readonly userAgent: string | null
+  /** The user's credentials epoch when this session was issued (see {@link UserRecord}); absent = 0. */
+  readonly credentialsEpoch?: number
 }
 
-/** The fields {@link AuthStore.updateSession} may change. */
-export type SessionPatch = Partial<Pick<SessionRecord, 'lastSeenAt' | 'passwordConfirmedAt'>>
+/**
+ * The fields {@link AuthStore.updateSession} may change. `credentialsEpoch` re-stamps the one
+ * session a password change keeps (the user's own, which made the change).
+ */
+export type SessionPatch = Partial<
+  Pick<SessionRecord, 'lastSeenAt' | 'passwordConfirmedAt' | 'credentialsEpoch'>
+>
 
 /** What a one-time secret is for. One table serves them all; `purpose` keeps them apart. */
 export type OneTimePurpose =
@@ -206,6 +221,8 @@ export interface TokenRecord {
    * row (a new seq), so a token bound before the removal never comes back to life.
    */
   readonly teamMemberSeq?: number | null
+  /** The user's credentials epoch when this token was issued (see {@link UserRecord}); absent = 0. */
+  readonly credentialsEpoch?: number
 }
 
 /** A team row. */
@@ -246,6 +263,43 @@ export interface InvitationRecord {
   readonly expiresAt: number
 }
 
+/** A token's id and owner (no secret, no digest). */
+export interface TokenOwner {
+  readonly id: string
+  readonly userId: string
+}
+
+/** The ways in that count for {@link CredentialImpactInput} (the engine's switches). */
+export interface WaysIn {
+  readonly password: boolean
+  readonly passkeys: boolean
+  /** On: every account can sign in by a link to its email, so nobody is ever left without a way. */
+  readonly emailLink: boolean
+}
+
+/** What a feature change is measured against. */
+export interface CredentialImpactInput {
+  /** The switches now, and after the change. */
+  readonly before: WaysIn
+  readonly after: WaysIn
+  /** Tokens that expire at or before this instant (epoch ms) are not counted as live. */
+  readonly now: number
+}
+
+/** Counts only: what turning features off would affect. */
+export interface CredentialImpact {
+  /** Users with a confirmed authenticator app (TOTP). */
+  readonly twoFactorUsers: number
+  /** Users with at least one passkey. */
+  readonly passkeyUsers: number
+  /** Users who can sign in with `before` and could not with `after`. */
+  readonly strandedUsers: number
+  /** Personal access tokens that have not expired. */
+  readonly liveTokens: number
+  readonly teams: number
+  readonly teamMembers: number
+}
+
 /**
  * The storage port. See the module comment for the rules.
  *
@@ -267,6 +321,29 @@ export interface AuthStore {
   /** Global roles (Laravel-style `user_roles`; names are defined in code). */
   listUserRoles(userId: string): Promise<readonly string[]>
   setUserRoles(userId: string, roles: readonly string[]): Promise<void>
+  /**
+   * The ids of the users holding the global role `role` (byte-exact match), ordered by id:
+   * `node strut auth:recover` lists the platform admins with it (RFC-0030 §5.4).
+   *
+   * Optional in 0.5.x so a custom store written for an earlier 0.5 still compiles: without it the
+   * admin list is unavailable (the command says so) and nothing else changes.
+   *
+   * @example
+   * const adminIds = await store.listUserIdsWithRole?.('admin')
+   */
+  listUserIdsWithRole?(role: string): Promise<readonly string[]>
+  /**
+   * Raise the user's credentials epoch by one, atomically, and resolve the new value
+   * (`undefined` for an unknown user, or a database without the 0.5.7 column: then sessions and
+   * tokens are checked against 0 as before, and revocation still deletes them).
+   *
+   * Optional in 0.5.x so a custom store written for an earlier 0.5 still compiles; without it
+   * revocation works as in 0.5.6 (rows are deleted, no epoch check).
+   *
+   * @example
+   * const epoch = await store.bumpCredentialsEpoch?.(user.id) // 1
+   */
+  bumpCredentialsEpoch?(userId: string): Promise<number | undefined>
 
   // Sessions
   createSession(session: SessionRecord): Promise<void>
@@ -358,6 +435,20 @@ export interface AuthStore {
    * deleted; 0 on a schema without the 0.5.3 token columns (no token can be bound there).
    */
   deleteTeamTokens(userId: string, teamId: string): Promise<number>
+  /**
+   * Every token's id and owner, so `node strut auth:kit` can revoke them all one by one (with a
+   * `token.revoked` event each) when `apiTokens` goes off (RFC-0030 §2.2). Optional: without it
+   * that downgrade is refused.
+   */
+  listAllTokens?(): Promise<readonly TokenOwner[]>
+
+  // Kit switches (RFC-0030 §2.2)
+  /**
+   * Counts of what turning features off would affect, for `node strut auth:kit`: never an email,
+   * a secret or an id, only numbers. Optional: a store without it makes every downgrade that
+   * needs these counts refuse (fail closed).
+   */
+  credentialImpact?(input: CredentialImpactInput): Promise<CredentialImpact>
 
   // Teams
   /**

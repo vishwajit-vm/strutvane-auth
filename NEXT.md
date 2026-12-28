@@ -1,4 +1,4 @@
-# fix/mysql-retry-40: MySQL/MariaDB store retries every deadlock victim (2026-12-23)
+# fix/mysql-retry-40: MySQL/MariaDB store retries every deadlock victim (2026-12-23, finished 2026-12-28)
 
 Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two guards).
 
@@ -11,7 +11,11 @@ Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two 
   - `setUserRoles`, `replaceRecoveryCodes`: delete, then insert the given set;
   - `createTeam`: team + owner rows; a retry that hits a taken key still answers `false`;
   - `renameTeamRole`: both `UPDATE`s, counted on the successful attempt only;
-  - `mysqlCounterStore().increment`: `INSERT … ON DUPLICATE KEY UPDATE` + read.
+  - `mysqlCounterStore().increment`: `INSERT … ON DUPLICATE KEY UPDATE` + read;
+  - `bumpCredentialsEpoch` (added on main in 0.5.7, wrapped after merging main on 2026-12-28):
+    `UPDATE` (+1) + read. It holds one row lock, so on its own it never closes a lock cycle (shown
+    on the real servers, below); it runs in the helper anyway so every MySQL store transaction
+    follows one rule.
 - **Why each is safe to restart** (module notes of `mysql.ts`): no side effect before commit (no
   event, log or mail inside), and every decision comes from the arguments or rows read inside the
   attempt; a deadlock rolls back the whole attempt, so nothing is applied twice.
@@ -19,40 +23,34 @@ Closes auth#40, the follow-up to auth#38 / PR #39 (0.5.6, which retried the two 
   says why (one-off seeder run, serialised by its guard row; a deadlock changes nothing).
 - Docs: `retry.ts` module note, `ports/store.ts` rules, CLAUDE.md status, changeset (patch).
 - **Tests:**
-  - `test/engine/mysql-retry.test.ts` (unit, scripted connection): per transaction, a deadlock on
-    a later statement of attempt 1 → attempt 2 re-runs every statement from the start and the
-    result comes from attempt 2; fail closed after 4; runs once inside an app transaction; 1205
-    not retried; `createTeam` retry hitting a duplicate → `false`.
+  - `test/engine/mysql-retry.test.ts` (unit, scripted connection): per transaction (now 8 cases
+    including `bumpCredentialsEpoch`), a deadlock on a later statement of attempt 1 → attempt 2
+    re-runs every statement from the start and the result comes from attempt 2; fail closed after
+    4; runs once inside an app transaction; 1205 not retried; `createTeam` retry hitting a
+    duplicate → `false`.
   - `test/integration/mysql-identity.test.ts` (MySQL 8.4 + MariaDB 11.4): one forced-deadlock test
-    per transaction (`forcedDeadlock` helper on top of #39's `heavyTransaction`,
+    per multi-lock transaction (`forcedDeadlock` on top of #39's `heavyTransaction`,
     `waitForLockWait`, `openSingle`, `counting`), each with the other writer ending in ROLLBACK and
-    in COMMIT, asserting 2 attempts and the state the retry decided from. One-row transactions
-    (`take`, counter) lock the unique index entry first, then the row: the other writer holds the
-    row by `seq`, then asks for the index entry. Multi-statement ones: the store holds one row and
-    waits for one the other writer holds, which then asks for the store's row.
+    in COMMIT, asserting 2 attempts and the state the retry decided from.
+  - `bumpCredentialsEpoch` has no forced-deadlock test: the first attempt at one (the other writer
+    holds a shared lock, the store waits for the exclusive one, the other writer upgrades) ran
+    once with no deadlock on both servers (2026-12-28 integration run: `attempts` was 1). Its
+    integration test now asserts that (1 attempt, the bump lands on what the other writer left)
+    and that 12 parallel bumps on 6 connections each read a distinct epoch.
 
-## Results (this session, 2026-12-23)
+## Merge of origin/main (2026-12-28, main at 2ca1122 = auth 0.5.7)
 
-- `biome check .` and `tsc --noEmit`: clean.
-- Gate run 1 (`npm run ci`, 02:34 IST): 1,383 passed, 7 failed, all in files this branch does not
-  touch and all load-induced (6 × "Test timed out in 30000/90000ms", 1 `expect.poll` timeout in
-  `app-database.test.ts`); CPU was at 100% with ~48 node processes from other agents' gates. The
-  new `test/engine/mysql-retry.test.ts` passed in it. Not yet green: re-run on a quiet machine.
-- The first commit is therefore labelled `wip:`; the PR's CI is the first clean run.
-- Gate run 2 (02:52 IST): 1,376 passed, 14 failed, again only "Test timed out" in untouched files
-  (CPU 89–100%). Stopped there (one gate at a time, stop on the first failure).
-- **PR #41 CI on 9f637d4 (GitHub runners):** `integration` passed, 8 files, 182 tests (168 before +
-  the 14 new: 7 auth#40 tests × MySQL 8.4 and MariaDB 11.4); `repeat (tests 3x)` passed;
-  `verify` passed on ubuntu node 24/26, windows node 24/26, macos node 24; `security` and
-  `package-check` passed; macos node 26 was still pending at 02:57 IST.
+- Conflicts: `CLAUDE.md` (kept this branch's #40 sentence and main's two new bullets: auth kits,
+  credentials epoch) and `NEXT.md` (this file, rewritten). Everything else merged cleanly.
 
-## Not verified locally
+## Results
 
-- Docker Desktop on this laptop answered 500 / timed out during the whole session, so the new
-  integration tests ran only in CI (green on both engines, above).
-- The local gate was never green 3× (only load timeouts in untouched files): the coordinator
-  re-runs it on a quiet machine before merging.
+- 2026-12-23 (before the merge): see PR #41 history; local gates were load-killed, CI green.
+- 2026-12-28 gate, first round (before the epoch test fix): `npm run ci` 3× green, 1,639 passed /
+  2 skipped each; integration 190 passed, 2 failed (the first epoch test, both engines: no
+  deadlock, `attempts` 1 instead of 2). Test rewritten as above.
+- 2026-12-28 gate, second round (final tree): integration 192/192 passed (all auth#40 tests on both engines); `npm run ci` green, green, then one load timeout in `test/app-database.test.ts` (untouched; 14/14 when run alone). A clean 3× follows.
 
 ## Next
 
-- CI green on the PR (verify on Linux/Windows/macOS and `integration`), coordinator gate 3×, merge.
+- Coordinator gate 3× and PR CI, then merge (auth releases on merge to `main`).

@@ -22,16 +22,27 @@
  * server (`node strut auth:user:password`) signs every device out, but keeps second factors: the
  * new password is known to the operator too, so the second factor still has to stand behind it.
  *
- * Order: everything is revoked before the caller writes the new password (the store has no
- * transactions, so a failure part-way leaves fewer credentials, never a new password next to an
- * old session: fail closed). Every removed passkey emits `passkey.removed`, a cleared TOTP emits
- * `two-factor.disabled`, every token `token.revoked`. The caller mails the owner the returned list.
+ * Order: everything is revoked, then the new password state (`userPatch`) is written, then the
+ * credentials epoch goes up (auth 0.5.7). The store has no transactions, so a failure part-way
+ * leaves fewer credentials, never a new password next to an old session (fail closed). The epoch
+ * comes LAST: every session and token carries the epoch it was issued under and works only while
+ * it matches the user's, so one that a request already in flight issues on the OLD state (a
+ * sign-in that checked the old password, a token minted from a session being revoked) is dead
+ * once the epoch moves, whenever its row was written. The kept session is re-stamped.
+ *
+ * Removing second factors also ends pending enrollments: a half-set-up TOTP secret is cleared
+ * and outstanding passkey registration challenges are deleted. An enrollment request already past
+ * those deletes is taken back by the enrollment itself (core/enrollment.ts), because its session
+ * was deleted first.
+ *
+ * Every removed passkey emits `passkey.removed`, a cleared TOTP emits `two-factor.disabled`,
+ * every token `token.revoked`. The caller mails the owner the returned list.
  *
  * @module
  */
 import type { AuthRequest } from '../ports/cookies.ts'
 import type { RemovedCredentials } from '../ports/mailer.ts'
-import type { UserRecord } from '../ports/store.ts'
+import type { UserPatch, UserRecord } from '../ports/store.ts'
 import { type AuthDeps, emit } from './deps.ts'
 import { deviceCookie } from './sign-in.ts'
 
@@ -41,6 +52,8 @@ export interface RemoveCredentialsOptions {
   readonly keepSession?: string
   /** Also delete passkeys and clear TOTP and recovery codes. */
   readonly secondFactors: boolean
+  /** The new password state (a new hash, or none), written after the revocations. */
+  readonly userPatch?: UserPatch
 }
 
 /** Nothing removed: the starting point of a {@link RemovedCredentials} list. */
@@ -67,13 +80,16 @@ export function removedAnything(removed: RemovedCredentials): boolean {
 
 /**
  * Revoke `user`'s sessions, personal access tokens, outstanding reset and email links and
- * remembered devices, and (with `secondFactors`) passkeys, TOTP and recovery codes. Emits the audit
- * events and resolves what was removed. The password itself is the caller's to change, last.
+ * remembered devices, and (with `secondFactors`) passkeys, TOTP and recovery codes; then write
+ * `userPatch` (the new password) and raise the credentials epoch. Emits the audit events and
+ * resolves what was removed.
  *
  * @example
  * ```ts
- * const removed = await removeCredentials(deps, req, user, { secondFactors: true })
- * await deps.store.updateUser(user.id, { passwordHash: hash })
+ * const removed = await removeCredentials(deps, req, user, {
+ *   secondFactors: true,
+ *   userPatch: { passwordHash: hash },
+ * })
  * ```
  */
 export async function removeCredentials(
@@ -112,7 +128,13 @@ export async function removeCredentials(
       twoFactorLastStep: null,
     })
     await deps.store.replaceRecoveryCodes(user.id, [])
+    // A passkey enrollment someone started (its registration challenge) ends here too. One that
+    // finishes after this point is taken back by the enrollment itself (core/enrollment.ts): its
+    // session was deleted above, before any second factor was touched.
+    await deps.store.deleteUserOneTime(user.id, 'webauthn-registration')
   }
+  if (options.userPatch) await deps.store.updateUser(user.id, options.userPatch)
+  await retireIssuedCredentials(deps, user.id, options.keepSession)
 
   if (sessions > 0)
     await emit(deps, req, { type: 'session.revoked', userId: user.id, count: sessions })
@@ -130,4 +152,21 @@ export async function removeCredentials(
     personalAccessTokens: Object.freeze(tokens.map((t) => t.name)),
     sessions,
   })
+}
+
+/**
+ * Raise the user's credentials epoch, so every session and token issued under the old one stops
+ * working (also one written after the deletes above by a request already in flight), and
+ * re-stamp `keepSession` (the user's own session, which made the change) with the new epoch.
+ * A store without `bumpCredentialsEpoch`, or a database without the 0.5.7 column, leaves the
+ * epoch alone: revocation then relies on the deletes alone, as before.
+ */
+async function retireIssuedCredentials(
+  deps: AuthDeps,
+  userId: string,
+  keepSession: string | undefined,
+): Promise<void> {
+  const epoch = await deps.store.bumpCredentialsEpoch?.(userId)
+  if (epoch !== undefined && keepSession !== undefined)
+    await deps.store.updateSession(keepSession, { credentialsEpoch: epoch })
 }

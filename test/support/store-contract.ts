@@ -14,6 +14,7 @@ import type {
   PasskeyRecord,
   SessionRecord,
   UserRecord,
+  WaysIn,
 } from '../../src/engine/ports/store.ts'
 import { isUserId } from '../../src/engine/tokens/formats.ts'
 import { START } from '../engine/helpers/harness.ts'
@@ -149,6 +150,59 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect(await s.listUserRoles(id)).toEqual(['admin', 'member'])
     await s.setUserRoles(id, [])
     expect(await s.listUserRoles(id)).toEqual([])
+  })
+
+  it('0.5.7: the credentials epoch counts up per user and round-trips on sessions and tokens', async () => {
+    const s = await make()
+    const ada = (await s.createUser(user('u1', 'ada@b.io')))?.id ?? ''
+    const bea = (await s.createUser(user('u2', 'bea@b.io')))?.id ?? ''
+    expect((await s.findUserById(ada))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(1)
+    expect(await s.bumpCredentialsEpoch?.(ada)).toBe(2)
+    expect((await s.findUserById(ada))?.credentialsEpoch).toBe(2)
+    expect((await s.findUserById(bea))?.credentialsEpoch ?? 0).toBe(0)
+    expect(await s.bumpCredentialsEpoch?.('999999')).toBeUndefined()
+    await s.createSession({ ...session('d'.repeat(64), ada, 'password'), credentialsEpoch: 2 })
+    await s.createSession(session('e'.repeat(64), bea, 'password'))
+    expect((await s.findSession('d'.repeat(64)))?.credentialsEpoch).toBe(2)
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch ?? 0).toBe(0)
+    await s.updateSession('e'.repeat(64), { credentialsEpoch: 5 })
+    expect((await s.findSession('e'.repeat(64)))?.credentialsEpoch).toBe(5)
+    await s.addToken({
+      id: '00000000-0000-4000-8000-0000000000e1',
+      userId: ada,
+      name: 'CI',
+      digest: 'f'.repeat(64),
+      abilities: ['*'],
+      createdAt: START,
+      lastUsedAt: null,
+      expiresAt: null,
+      credentialsEpoch: 2,
+    })
+    expect((await s.findTokenByDigest('f'.repeat(64)))?.credentialsEpoch).toBe(2)
+  })
+
+  it('RFC-0030: listUserIdsWithRole lists the holders of a role, byte-exact, ordered by id', async () => {
+    const s = await make()
+    const ids: string[] = []
+    for (const [n, roles] of [
+      [1, ['admin']],
+      [2, ['member']],
+      [3, ['admin', 'member']],
+      [4, ['Admin']],
+      [5, ['admin ']],
+    ] as const) {
+      const id = (await s.createUser(user(`u${n}`, `u${n}@b.io`)))?.id ?? ''
+      await s.setUserRoles(id, roles)
+      ids.push(id)
+    }
+    const admins = (await s.listUserIdsWithRole?.('admin')) ?? []
+    expect([...admins].sort()).toEqual([ids[0], ids[2]].sort())
+    // Ordered the stores' way: shorter ids first, then byte-wise (numeric ids sort as numbers).
+    expect(admins).toEqual(
+      [...admins].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0)),
+    )
+    expect(await s.listUserIdsWithRole?.('nobody')).toEqual([])
   })
 
   it('a passkey with a 1024-character credential id (the WebAuthn maximum) is stored and found', async () => {
@@ -502,5 +556,94 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     // A known method carries no stored text.
     await s.createSession(session('d-known', 'u1', 'password'))
     expect((await s.findSession('d-known'))?.storedMethod).toBeUndefined()
+  })
+  it('RFC-0030: credentialImpact counts what a downgrade affects, numbers only', async () => {
+    const s = await make()
+    const impact = (before: WaysIn, after: WaysIn) => {
+      if (s.credentialImpact === undefined) throw new Error('this store has no credentialImpact')
+      return s.credentialImpact({ before, after, now: 1_000 })
+    }
+    const ways = (password: boolean, passkeys: boolean, emailLink = false): WaysIn => ({
+      password,
+      passkeys,
+      emailLink,
+    })
+    // Empty database: every count is zero.
+    expect(await impact(ways(true, true), ways(true, false))).toEqual({
+      twoFactorUsers: 0,
+      passkeyUsers: 0,
+      strandedUsers: 0,
+      liveTokens: 0,
+      teams: 0,
+      teamMembers: 0,
+    })
+    // Ada: password + 1 passkey. Bo: passkey only. Cy: password only, with confirmed 2FA.
+    const ada = await userWithPasskeys(s, 'ada@acme.test', 1, true, 'ada')
+    const bo = await userWithPasskeys(s, 'bo@acme.test', 2, false, 'bo')
+    expect(bo).toMatch(/^\d+$|^[0-9a-f-]{36}$/)
+    const cy = await userWithPasskeys(s, 'cy@acme.test', 0, true, 'cy')
+    await s.updateUser(cy, { twoFactorSecret: 'enc', twoFactorConfirmedAt: 5 })
+    // A secret without confirmation is an enrolment that never finished: not counted.
+    await s.updateUser(ada, { twoFactorSecret: 'enc' })
+    const token = (id: string, userId: string, expiresAt: number | null) =>
+      s.addToken({
+        id,
+        userId,
+        name: id,
+        digest: `d-${id}`,
+        abilities: ['*'],
+        createdAt: 1,
+        lastUsedAt: null,
+        expiresAt,
+      })
+    await token('t-live', ada, null)
+    await token('t-later', bo, 2_000)
+    await token('t-expired', cy, 1_000)
+    await s.createTeam(
+      { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 },
+      { teamId: UUID_1, userId: ada, role: 'owner' },
+    )
+    const off = await impact(ways(true, true), ways(true, false))
+    expect(off).toEqual({
+      twoFactorUsers: 1,
+      passkeyUsers: 2,
+      // Turning passkeys off strands Bo (no password); Ada and Cy keep their password.
+      strandedUsers: 1,
+      liveTokens: 2,
+      teams: 1,
+      teamMembers: 1,
+    })
+    // Turning passwords off strands Cy only (Ada and Bo keep a passkey).
+    expect((await impact(ways(true, true), ways(false, true))).strandedUsers).toBe(1)
+    // Email links on afterwards: nobody is ever stranded.
+    expect((await impact(ways(true, true), ways(false, false, true))).strandedUsers).toBe(0)
+    // Nobody who had no way in before counts as stranded by the switch.
+    expect((await impact(ways(false, false), ways(false, false))).strandedUsers).toBe(0)
+    expect((await impact(ways(false, true), ways(false, false))).strandedUsers).toBe(2)
+  })
+
+  it('RFC-0030: listAllTokens lists every token by id and owner, no secret', async () => {
+    const s = await make()
+    if (s.listAllTokens === undefined) throw new Error('this store has no listAllTokens')
+    expect(await s.listAllTokens()).toEqual([])
+    for (const [id, userId] of [
+      ['t1', 'u1'],
+      ['t2', 'u2'],
+    ] as const)
+      await s.addToken({
+        id,
+        userId,
+        name: id,
+        digest: `d-${id}`,
+        abilities: ['*'],
+        createdAt: 1,
+        lastUsedAt: null,
+        expiresAt: null,
+      })
+    const listed = await s.listAllTokens()
+    expect([...listed].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: 't1', userId: 'u1' },
+      { id: 't2', userId: 'u2' },
+    ])
   })
 }

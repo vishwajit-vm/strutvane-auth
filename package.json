@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/auth",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "Enterprise authentication and authorization for TypeScript apps: policies compiled to SQL, multi-tenancy with Postgres RLS, hardened identity adapters, audit events and framework-agnostic middleware.",
   "keywords": [
     "strutvane",
@@ -70,6 +70,10 @@
     "./commands": {
       "types": "./dist/commands.d.mts",
       "default": "./dist/commands.mjs"
+    },
+    "./kits": {
+      "types": "./dist/kits.d.mts",
+      "default": "./dist/kits.mjs"
     },
     "./package.json": "./package.json"
   },
