@@ -1,4 +1,4 @@
-# feat/auth-kits: auth kits for @strutvane/auth (RFC-0030, hub PR #78)
+# feat/auth-kits: auth kits for @strutvane/auth (RFC-0030, accepted: decision #150, hub#78)
 
 Kits are presets of the `config/auth.ts` switches: `api` (Sanctum), `headless` (Fortify),
 `basic` (Breeze), `full` (Jetstream, default). Auth reads only the switches, never the kit name.
@@ -42,6 +42,20 @@ helper of feat/auth-recover); a stored-rpId check at boot.
   PGlite), features endpoint 4, kit-switch (3 stores), hidden-prompt, provider-v2, v2-decisions,
   feature-defaults and the other affected files: all passed (agent-reported).
 
+## Merged with main (auth#44, `auth:recover`, 83bb33f), 2026-12-28
+
+Both features stay complete. auth#44 brought `auth:recover`, the credentials epoch, enrollment
+revocation (`core/enrollment.ts`), the shared command plumbing (`command-support.ts`), the root
+rule and the `--password-env` `.env` check.
+- `auth:kit` uses the same root rule (`refuseRoot`, `ALLOW_ROOT_FLAG`): it opens the database on a
+  downgrade.
+- One copy of each helper: `guardedCommand` moved into `command-support.ts` next to `guarded`;
+  `kit-command.ts` uses the shared `processTerminal`, and its `AuthCommand` types now come from
+  `command-support.ts`.
+- `admin.ts` has both `kitImpact` / `revokeAllTokens` and `recovery()`; `close()` waits for mail
+  (from main).
+- `provider.ts` keeps `featuresReport`; the event sink now comes from `identity/app-ports.ts`.
+
 ## Left (and why)
 
 - Teams follow tenancy: `config/tenancy.ts` turns teams on; `auth:kit` cannot change tenancy
@@ -49,8 +63,9 @@ helper of feat/auth-recover); a stored-rpId check at boot.
 - Upgrades copy missing migrations and print `node strut migrate`: add-on commands cannot call
   other CLI commands, and running migrations here would duplicate migrate's production guard.
 - ui gating of screens: ui must read `GET /auth/features` (strutvane-ui change).
-- The audit record of an `auth:kit` run (RFC-0030 §2.1 step 5): waits for `auth:recover`'s
-  audit helper (feat/auth-recover) so both share one.
+- The audit record of an `auth:kit` run (RFC-0030 §2.1 step 5): `auth:recover`'s writer
+  (`recover-audit.ts`) is now on main, but its record shape is recovery-specific. Generalising
+  it so both commands share one writer is a follow-up.
 - A top-level `registration: true` is not edited: `auth:kit` refuses and says to remove it.
 - A token created between `revokeAllTokens` and the file write survives (the app is still on
   the old kit then); a second `auth:kit` run revokes nothing new because the switch is off. Restart
@@ -59,5 +74,16 @@ helper of feat/auth-recover); a stored-rpId check at boot.
 ## Next
 
 - CI on the PR (Linux, Windows, macOS); fix anything the full suite finds.
-- After RFC-0030 is accepted: the installer (create-strutvane `feat/auth-choice`) consumes
-  `@strutvane/auth/kits` once this is released.
+- The coordinator gates this branch 3x, then versions both changesets (auth-recover and the
+  kits) into one auth release. Do not run `changeset version` here.
+- The installer (create-strutvane `feat/auth-choice`) consumes `@strutvane/auth/kits` once this
+  is released.
+
+## How to verify
+
+```
+npm ci && npm run ci
+npx vitest run test/kit-command.test.ts test/kits.test.ts test/kit-source.test.ts test/command-guards.test.ts test/recover-command.test.ts test/engine/enrollment-revocation.test.ts
+```
+
+`npm run test:integration` needs Docker (PostgreSQL 18, MySQL 8.4, MariaDB 11.4).

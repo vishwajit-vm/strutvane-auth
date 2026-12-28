@@ -67,7 +67,6 @@ import {
   type Application,
   defineProvider,
   ErrorRegistryToken,
-  EventBusToken,
   HooksToken,
   LoggerToken,
   MessagesToken,
@@ -79,9 +78,7 @@ import {
 import { assertAuthConfigLoaded, projectRoot, tenancySettings } from './app-config.ts'
 import type { AuthConfig } from './config.ts'
 import { createAuthHandler } from './engine/http/routes.ts'
-import type { AuthMailer } from './engine/ports/mailer.ts'
 import { AUTH_ERRORS } from './errors.ts'
-import { domainEventSink } from './events.ts'
 import { featuresReport } from './features-report.ts'
 import { registerFieldRules } from './field-rules.ts'
 import { isBearerRequest } from './http/bearer.ts'
@@ -94,6 +91,7 @@ import {
   type AppIdentity,
   createAppIdentity,
 } from './identity/app-identity.ts'
+import { identityPorts } from './identity/app-ports.ts'
 import type { IdentityEngine, IdentityResult } from './identity/engine.ts'
 import { engineConfigFrom, resolveFeatures, resolveScreens } from './identity/engine-config.ts'
 import type { NativeIdentityEngine } from './identity/native.ts'
@@ -110,7 +108,6 @@ import {
   tokenTeamResolver,
 } from './tenancy/resolver.ts'
 import { tokenAbilitiesOf } from './token-abilities.ts'
-import { AuthMailerToken } from './tokens.ts'
 import { registerUserDeletion } from './user-deletion.ts'
 
 /**
@@ -505,18 +502,8 @@ export function createAuthProvider(): Provider {
       // the boot here, with the fix, rather than at the first request).
       const tenantHeader = tenantHeaderName(tenancy?.header)
       const testing = section<{ env?: string }>(app, 'app')?.env === 'testing'
-      const mailer: AuthMailer = app.container.has(AuthMailerToken)
-        ? app.make(AuthMailerToken)
-        : {
-            // Never log the mail itself: it carries a secret link.
-            send: async (mail) =>
-              logger.warn(
-                'auth: a mail was not sent because no mailer is bound (AuthMailerToken)',
-                {
-                  kind: mail.kind,
-                },
-              ),
-          }
+      // The same mailer and event sink the operator commands use (identity/app-ports.ts).
+      const { mailer, events } = identityPorts(app, logger)
       const trustedOrigins = new Set<string>()
       for (const o of [appUrl, ...(cfg.trustedOrigins ?? [])]) {
         const origin = originOf(o)
@@ -550,7 +537,7 @@ export function createAuthProvider(): Provider {
           `${apiBase(section(app, 'api'))}/auth/team-invitations`,
         ),
         mailer,
-        events: domainEventSink(app.make(EventBusToken), logger),
+        events,
         defaultRoles,
         deliverPasswordReset: async () => undefined,
         // The deprecated adapter has no stored global roles: v1's rule, bound to the account id.

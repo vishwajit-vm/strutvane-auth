@@ -32,7 +32,13 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { loadAuthProject, openIdentityAdmin } from './admin.ts'
-import type { AuthCommand, AuthCommandContext } from './commands.ts'
+import {
+  ALLOW_ROOT_FLAG,
+  type AuthCommand,
+  type AuthCommandContext,
+  processTerminal,
+  refuseRoot,
+} from './command-support.ts'
 import type { AuthConfig } from './config.ts'
 import type { WaysIn } from './engine/ports/store.ts'
 import { canPromptHidden, type PromptTerminal, readVisible } from './hidden-prompt.ts'
@@ -87,8 +93,6 @@ const ways = (f: KitFeatures): WaysIn => ({
 })
 
 /** The real terminal, looked up only when a prompt is needed. */
-const processTerminal = (): PromptTerminal => ({ input: process.stdin, output: process.stderr })
-
 /** Replace a file atomically: write beside it, then rename over it (never a half-written file). */
 function replaceFile(file: string, content: string): void {
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
@@ -170,7 +174,7 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
     name: 'auth:kit',
     description: 'Show the auth kit, or switch to another (api, headless, basic, full)',
     details:
-      'Kits are presets of the sign-in features in config/auth.ts: api (Sanctum: tokens and SPA sessions), headless (Fortify: every backend route, no screens), basic (Breeze: sign-in, reset, email verification, optional sign-up) and full (Jetstream: adds two-factor, passkeys, API tokens, browser sessions, optional teams). With no kit it shows the current one. Switching up writes the switches and copies any missing migration. Switching down counts what is affected first, refuses when teams exist or an account would lose its only way in, revokes API tokens when they turn off, never deletes other data, and needs --confirm (or a typed confirmation in a terminal). --pretend shows the plan only. Exit codes: 2 unknown kit, 3 refused or not confirmed, 5 database unreachable, 130 cancelled.',
+      'Kits are presets of the sign-in features in config/auth.ts: api (Sanctum: tokens and SPA sessions), headless (Fortify: every backend route, no screens), basic (Breeze: sign-in, reset, email verification, optional sign-up) and full (Jetstream: adds two-factor, passkeys, API tokens, browser sessions, optional teams). With no kit it shows the current one. Switching up writes the switches and copies any missing migration. Switching down counts what is affected first, refuses when teams exist or an account would lose its only way in, revokes API tokens when they turn off, never deletes other data, and needs --confirm (or a typed confirmation in a terminal). --pretend shows the plan only. As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 unknown kit, 3 refused or not confirmed, 5 database unreachable, 130 cancelled.',
     args: { kit: { description: `One of: ${AUTH_KIT_NAMES.join(', ')} (omit to show)` } },
     flags: {
       pretend: { type: 'boolean', description: 'Show what would change; change nothing' },
@@ -182,6 +186,7 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
         type: 'boolean',
         description: 'Also reset switches you changed away from the kit you started from',
       },
+      ...ALLOW_ROOT_FLAG,
     },
     examples: [
       'node strut auth:kit',
@@ -190,6 +195,9 @@ export function createKitCommand(terminal: () => PromptTerminal = processTermina
       'node strut auth:kit basic --confirm',
     ],
     async run(ctx) {
+      // It opens the app's database on a downgrade: the same root rule as the other commands.
+      const asRoot = refuseRoot(ctx, 'auth:kit')
+      if (asRoot) return asRoot
       const root = ctx.requireProject().root
       const requested = ctx.args?.['kit']
       if (requested !== undefined && !isAuthKitName(requested)) {

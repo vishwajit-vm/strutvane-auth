@@ -19,6 +19,7 @@ import { isAbility } from '../config.ts'
 import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
 import {
   assertNotImpersonating,
+  epochOf,
   requireActive,
   requireRecentConfirmation,
 } from '../core/sessions.ts'
@@ -169,17 +170,20 @@ export interface TokenInput {
  * `tokens.maxExpiryDays`). Emits `token.created`. The plain text is returned once and never
  * stored. `team` (already checked by the caller: a membership the user holds now) binds the token
  * to that one team and that membership row; the settings route never passes one, so tokens made
- * there reach no team.
+ * there reach no team. `credentialsEpoch` is the epoch the token is issued under (the session's
+ * for the settings route, the user row's for the operator): it works only while that is the
+ * user's current epoch.
  *
  * @example
- * const { plainText } = await mintToken(deps, undefined, user.id, { name: 'CI' })
+ * const { plainText } = await mintToken(deps, undefined, user.id, { name: 'CI' }, null, epochOf(user))
  */
 export async function mintToken(
   deps: AuthDeps,
   req: AuthRequest | undefined,
   userId: string,
   input: TokenInput,
-  team: TokenTeamBinding | null = null,
+  team: TokenTeamBinding | null,
+  credentialsEpoch: number,
 ): Promise<{ readonly plainText: string; readonly token: TokenView }> {
   const { tokens } = deps.config
   if (
@@ -220,6 +224,7 @@ export async function mintToken(
     lastUsedAt: null,
     expiresAt: now + lifetime,
     ...(team !== null ? { teamId: team.teamId, teamMemberSeq: team.memberSeq } : {}),
+    credentialsEpoch,
   }
   await deps.store.addToken(record)
   await emit(deps, req, { type: 'token.created', userId, tokenId: record.id })
@@ -258,7 +263,9 @@ export function tokenService(deps: AuthDeps): TokenService {
       // A token is a long-lived credential that outlives the session: minting one needs a recent
       // password confirmation, like every other new way into the account (step-up).
       requireRecentConfirmation(deps, active)
-      return mintToken(deps, req, active.user.id, input)
+      // Issued under the SESSION's epoch, not a fresh read: a token minted by a request on a
+      // session being revoked is retired with it.
+      return mintToken(deps, req, active.user.id, input, null, epochOf(active.session))
     },
 
     async list(req) {
@@ -285,7 +292,8 @@ export function tokenService(deps: AuthDeps): TokenService {
       const now = deps.clock.now()
       if (!record || (record.expiresAt !== null && record.expiresAt <= now)) return undefined
       const user = await deps.store.findUserById(record.userId)
-      if (!user) return undefined
+      // A token issued under an earlier credentials epoch was revoked with it (auth 0.5.7).
+      if (!user || epochOf(record) !== epochOf(user)) return undefined
       if (record.lastUsedAt === null || now - record.lastUsedAt >= TOUCH_EVERY_MS)
         await deps.store.touchToken(record.id, now)
       const token = tokenView(record)

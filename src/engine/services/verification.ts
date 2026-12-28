@@ -11,7 +11,7 @@
 import { createHmac } from 'node:crypto'
 import { removeCredentials, removedAnything } from '../core/credentials.ts'
 import { type AuthDeps, cookieName, emit, requireFeature, sendMail } from '../core/deps.ts'
-import { requireActive } from '../core/sessions.ts'
+import { epochOf, requireActive } from '../core/sessions.ts'
 import { safeEqual } from '../crypto/constant-time.ts'
 import { randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
@@ -172,11 +172,16 @@ export async function proveMailbox(
   }
   // Everything set up before the first mailbox proof may be someone else's: sessions, tokens,
   // links, remembered devices, passkeys and TOTP all go (core/credentials.ts), then the password.
-  const removed = await removeCredentials(deps, req, user, { secondFactors: true })
-  await deps.store.deleteUserOneTime(user.id, 'registration')
   const now = deps.clock.now()
   const hadPassword = user.passwordHash !== null
-  await deps.store.updateUser(user.id, { passwordHash: null, emailVerifiedAt: now })
+  const removed = await removeCredentials(deps, req, user, {
+    secondFactors: true,
+    userPatch: { passwordHash: null, emailVerifiedAt: now },
+  })
+  await deps.store.deleteUserOneTime(user.id, 'registration')
+  // This flow raised the credentials epoch itself: the session it may start next (an email-link
+  // sign-in) is issued under the new one.
+  const credentialsEpoch = epochOf((await deps.store.findUserById(user.id)) ?? user)
   await emit(deps, req, { type: 'email.verified', userId: user.id })
   const listed: RemovedCredentials = { ...removed, password: hadPassword }
   if (removedAnything(listed))
@@ -206,6 +211,7 @@ export async function proveMailbox(
       twoFactorSecret: null,
       twoFactorConfirmedAt: null,
       twoFactorLastStep: null,
+      credentialsEpoch,
     },
     setPasswordToken,
   }

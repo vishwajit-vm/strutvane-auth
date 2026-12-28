@@ -23,6 +23,7 @@ import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
 import {
   carriedMethod,
   endSession,
+  epochOf,
   IMPERSONATOR_ROLE,
   impersonationStillAllowed,
   readSession,
@@ -86,6 +87,8 @@ export function impersonationService(deps: AuthDeps): ImpersonationService {
         remember: false,
         impersonatorId: active.user.id,
         lifetimeMs: Math.min(IMPERSONATION_MS, deps.config.sessions.absoluteMs),
+        // The session is the target's: it lives only while the target's credentials do.
+        credentialsEpoch: epochOf(target),
       })
       await emit(deps, req, {
         type: 'impersonation.started',

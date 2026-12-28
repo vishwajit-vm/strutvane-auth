@@ -30,7 +30,15 @@ import type {
   TokenRecord,
   UserRecord,
 } from '../ports/store.ts'
-import { isMissingTokenTeamColumn, seqOf, teamIdOf } from './columns.ts'
+import {
+  EPOCH_COLUMN,
+  epochMissingWarning,
+  epochOf,
+  isMissingColumn,
+  isMissingTokenTeamColumn,
+  seqOf,
+  teamIdOf,
+} from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
 import {
@@ -86,6 +94,7 @@ const toUser = (r: Row): UserRecord => ({
   currentTeamId: strOrNull(r, 'current_team_id'),
   // Rows the app inserted without timestamps have none; the engine only displays it.
   createdAt: fromTimestamp(r['created_at'], 'created_at') ?? 0,
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const SESSION_STATES: readonly SessionRecord['state'][] = ['active', 'two-factor']
@@ -115,6 +124,7 @@ const toSession = (r: Row, methodOf: SessionMethodReader): SessionRecord => {
     impersonatorId: strOrNull(r, 'impersonator_id'),
     ip: strOrNull(r, 'ip_address'),
     userAgent: strOrNull(r, 'user_agent'),
+    credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
   }
 }
 
@@ -151,6 +161,7 @@ const toToken = (r: Row): TokenRecord => ({
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
   teamMemberSeq: seqOf(r['team_member_seq']),
+  credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
 
 const toTeam = (r: Row): TeamRecord => ({
@@ -205,6 +216,7 @@ function userPatch(patch: object): Record<string, unknown> {
 const SESSION_COLUMNS = {
   lastSeenAt: 'last_activity',
   passwordConfirmedAt: 'password_confirmed_at',
+  credentialsEpoch: 'credentials_epoch',
 } as const
 const PASSKEY_COLUMNS = {
   name: 'name',
@@ -250,6 +262,7 @@ export interface SqliteAuthStoreOptions {
  */
 export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOptions = {}): AuthStore {
   const methodOf = sessionMethodReader('sqlite', options.logger)
+  const warnEpochMissing = epochMissingWarning(options.logger)
   const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const get = (sql: string, ...params: SQLInputValue[]): Row | undefined =>
@@ -345,11 +358,32 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
           run('INSERT INTO user_roles (user_id, role) VALUES (?, ?)', key, role)
       })
     },
+    async listUserIdsWithRole(role) {
+      // Joined to users: a role row whose account is gone is never listed as an admin.
+      return all(
+        'SELECT r.user_id FROM user_roles r JOIN users u ON u.id = r.user_id WHERE r.role = ? ORDER BY r.user_id',
+        role,
+      ).map((r) => userIdFrom(r['user_id'], 'user_roles.user_id'))
+    },
+    async bumpCredentialsEpoch(userId) {
+      const key = userKey(userId)
+      if (key === undefined) return undefined
+      try {
+        // One statement: SQLite runs it under its write lock, so two bumps never read the same value.
+        const row = get(
+          'UPDATE users SET credentials_epoch = COALESCE(credentials_epoch, 0) + 1 WHERE id = ? RETURNING credentials_epoch',
+          key,
+        )
+        return row ? epochOf(row[EPOCH_COLUMN]) : undefined
+      } catch (error) {
+        if (!isMissingColumn(error, [EPOCH_COLUMN])) throw error
+        warnEpochMissing()
+        return undefined
+      }
+    },
 
     async createSession(s) {
-      run(
-        `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember,
-           password_confirmed_at, impersonator_id, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      const values: SQLInputValue[] = [
         s.digest,
         s.userId,
         s.state,
@@ -363,6 +397,15 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
         s.impersonatorId,
         s.ip,
         s.userAgent,
+      ]
+      // The epoch column only when it is not 0: before the 0.5.7 migration every epoch is 0.
+      const epoch = s.credentialsEpoch ?? 0
+      run(
+        `INSERT INTO auth_sessions (id, user_id, state, method, created_at, last_activity, expires_at, idle_ms, remember,
+           password_confirmed_at, impersonator_id, ip_address, user_agent${epoch > 0 ? ', credentials_epoch' : ''})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${epoch > 0 ? ', ?' : ''})`,
+        ...values,
+        ...(epoch > 0 ? [epoch] : []),
       )
     },
     async findSession(digest) {
@@ -513,7 +556,17 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
     },
 
     async addToken(t) {
-      const values = [
+      const columns = [
+        'id',
+        'user_id',
+        'name',
+        'token',
+        'abilities',
+        'created_at',
+        'last_used_at',
+        'expires_at',
+      ]
+      const values: SQLInputValue[] = [
         t.id,
         t.userId,
         t.name,
@@ -523,21 +576,20 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
         t.lastUsedAt,
         t.expiresAt,
       ]
-      // `team_id` only for a bound token: an app that has not migrated to 0.5.3 has no column.
-      if (t.teamId)
-        run(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at, team_id, team_member_seq)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...values,
-          t.teamId,
-          t.teamMemberSeq ?? null,
-        )
-      else
-        run(
-          `INSERT INTO personal_access_tokens (id, user_id, name, token, abilities, created_at, last_used_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...values,
-        )
+      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      if (t.teamId) {
+        columns.push('team_id', 'team_member_seq')
+        values.push(t.teamId, t.teamMemberSeq ?? null)
+      }
+      if ((t.credentialsEpoch ?? 0) > 0) {
+        columns.push(EPOCH_COLUMN)
+        values.push(t.credentialsEpoch ?? 0)
+      }
+      run(
+        `INSERT INTO personal_access_tokens (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+        ...values,
+      )
     },
     async findTokenByDigest(digest) {
       const row = get('SELECT * FROM personal_access_tokens WHERE token = ?', digest)
