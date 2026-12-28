@@ -29,6 +29,7 @@ import type {
 } from '@simplewebauthn/server'
 import type { PasskeyConfig } from '../config.ts'
 import { type AuthDeps, cookieName, emit, requireFeature } from '../core/deps.ts'
+import { keepEnrollment } from '../core/enrollment.ts'
 import { lazy } from '../core/lazy.ts'
 import {
   assertNotImpersonating,
@@ -278,6 +279,11 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         lastUsedAt: null,
       }
       await deps.store.addPasskey(record)
+      // A revocation (a second-factor reset) that ran while this ceremony did takes it back,
+      // before the event announces it.
+      await keepEnrollment(deps, active.session, async () => {
+        await deps.store.deletePasskey(active.user.id, record.id)
+      })
       await emit(deps, req, { type: 'passkey.added', userId: active.user.id, passkeyId: record.id })
       return view(record)
     },

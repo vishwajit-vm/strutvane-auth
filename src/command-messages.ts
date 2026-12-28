@@ -7,7 +7,8 @@
  * written inline (RFC-0003), so a later translation or the framework's catalogs can replace the
  * text without touching the code, and tests can match on the keys' text. Every message says what
  * happened and how to fix it, and none ever contains a password or a token: the only values filled
- * in are an email address, an environment variable's NAME, ids, names, lengths and counts.
+ * in are an email address, an environment variable's NAME, file names, ids, names, lengths and
+ * counts.
  *
  * @module
  */
@@ -99,8 +100,9 @@ export type PasswordCommandMessage =
   | 'recover_audit_failed'
   | 'recover_partial'
   | 'recover_not_notified'
-  | 'recover_root_refused'
-  | 'recover_root_allowed'
+  | 'root_refused'
+  | 'root_allowed'
+  | 'env_in_file'
   | 'stdin_truncated'
   | 'stdin_unreadable'
   | 'stdin_timeout'
@@ -232,10 +234,12 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
       '{email}: stopped part way ({reason}). Done before it stopped: {done}. Check the account and run the command again for the rest.',
     recover_not_notified:
       'The account owner was not mailed ({reason}). Tell them yourself if they should know.',
-    recover_root_refused:
-      'auth:recover is running as root. Files it writes (storage/logs/auth_audit.log, SQLite journal files) would belong to root, and the app could no longer write them. Run it as the user the app runs as (for example sudo -u <app-user> node strut auth:recover), or pass --allow-root if the app itself runs as root. Nothing was changed.',
-    recover_root_allowed:
-      'Running as root (--allow-root): files written now belong to root. Check the owner of storage/logs afterwards.',
+    root_refused:
+      '{command} is running as root. Files it writes (SQLite journal files, storage/logs) would belong to root, and the app could no longer write them. Run it as the user the app runs as (for example sudo -u <app-user> node strut {command}), or pass --allow-root if the app itself runs as root. Nothing was changed.',
+    root_allowed:
+      'Running as root (--allow-root): files written now belong to root. Check the owner of database/ and storage/ afterwards.',
+    env_in_file:
+      '{name} is also defined in {files}, so the password may come from that file instead of from this command. Pick a variable name that no .env file defines and set it only for this command (for example from a secret manager), or leave out --password-env to be asked in the terminal. Nothing was changed.',
     stdin_timeout:
       'No password arrived on the pipe within {seconds} seconds. Check the command that writes it (is it waiting for a login?). Nothing was changed.',
     stdin_truncated:

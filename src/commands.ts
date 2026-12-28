@@ -45,12 +45,14 @@ import {
 } from './admin.ts'
 import { passwordMessage } from './command-messages.ts'
 import {
+  ALLOW_ROOT_FLAG,
   type AuthCommand,
   type AuthCommandContext,
   guarded,
   newPassword,
   processTerminal,
   refuse,
+  refuseRoot,
   str,
   usage,
 } from './command-support.ts'
@@ -271,7 +273,7 @@ export function createUserCreateCommand(
     description:
       'Create an account (password asked in the terminal or read from an environment variable)',
     details:
-      'Creates an account with the sign-up password rules. --role gives it a role from config/auth.ts (repeat it for several); --verified marks the email as confirmed, so email verification does not hold its first sign-in. The password is never a flag: in a terminal you are asked for it twice (nothing is shown); in scripts pass --password-env with the NAME of an environment variable that holds it. Exit codes: 2 usage, 3 refused (weak password, unknown role), 4 the email already has an account, 5 database unreachable, 130 cancelled.',
+      'Creates an account with the sign-up password rules. --role gives it a role from config/auth.ts (repeat it for several); --verified marks the email as confirmed, so email verification does not hold its first sign-in. The password is never a flag: in a terminal you are asked for it twice (nothing is shown); in scripts pass --password-env with the NAME of an environment variable that holds it. A --password-env NAME that a .env file also defines is refused (the value could come from that file). As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (weak password, unknown role), 4 the email already has an account, 5 database unreachable, 130 cancelled.',
     flags: {
       email: { type: 'string', description: 'Email address' },
       name: { type: 'string', description: 'Display name (default: the part before the @)' },
@@ -289,12 +291,15 @@ export function createUserCreateCommand(
         description:
           'Name of the environment variable holding the password (never pass it as a flag)',
       },
+      ...ALLOW_ROOT_FLAG,
     },
     examples: [
       'node strut auth:user:create --email ada@example.com --role admin --verified',
       'node strut auth:user:create --email ci@example.com --name "CI bot" --password-env CI_PASSWORD',
     ],
     async run(ctx) {
+      const asRoot = refuseRoot(ctx, 'auth:user:create')
+      if (asRoot) return asRoot
       const email = str(ctx.flags['email'])
       if (!email) return usage(ctx, passwordMessage('create_usage'))
       const name = str(ctx.flags['name']) ?? defaultNameFor(email)
@@ -304,6 +309,7 @@ export function createUserCreateCommand(
         envName: str(ctx.flags['password-env']),
         interactive: ctx.globals?.interactive !== false,
         terminal,
+        projectRoot: () => ctx.requireProject().root,
       })
       if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
@@ -379,7 +385,7 @@ export function createUserPasswordCommand(
     description:
       'Set the password of an existing account (asked in the terminal, or from an environment variable)',
     details:
-      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. The app is booted for its mailer and event bus: the owner is mailed that the password changed, and the listeners of the app see the events (when the app has no mailer, the command says so). Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
+      'Sets the password of an account that already exists, for example the first admin whose one-time password was never shown. The password is never a flag: in a terminal you are asked for it twice (nothing is shown as you type); in scripts and CI pass --password-env with the NAME of an environment variable that holds it. It must pass the same rules as sign-up. Every session (remembered sign-ins too) and personal access token of the account is revoked, so other devices are signed out; passkeys and the authenticator app stay. The app is booted for its mailer and event bus: the owner is mailed that the password changed, and the listeners of the app see the events (when the app has no mailer, the command says so). A --password-env NAME that a .env file also defines is refused (the value could come from that file). As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (unknown email, weak password, the two entries differ), 5 database unreachable, 130 cancelled.',
     args: {
       email: { description: 'Email address of the account (or --email)' },
     },
@@ -393,18 +399,22 @@ export function createUserPasswordCommand(
         description:
           'Name of the environment variable holding the password (never pass the password itself as a flag)',
       },
+      ...ALLOW_ROOT_FLAG,
     },
     examples: [
       'node strut auth:user:password admin@example.com',
       'node strut auth:user:password admin@example.com --password-env ADMIN_PASSWORD',
     ],
     async run(ctx) {
+      const asRoot = refuseRoot(ctx, 'auth:user:password')
+      if (asRoot) return asRoot
       const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
       if (!email) return usage(ctx, passwordMessage('usage'))
       const source = await passwordSource({
         envName: str(ctx.flags['password-env']),
         interactive: ctx.globals?.interactive !== false,
         terminal,
+        projectRoot: () => ctx.requireProject().root,
       })
       if (source.kind === 'refused') return refuse(ctx, source, 2)
       return guarded(ctx, async () => {
@@ -468,7 +478,7 @@ export interface UserPasswordCommandOptions {
 
 /** What the team commands add to `node strut help <name>`. */
 const TEAMS_ONLY_DETAILS =
-  'Teams only: with teams off (features.teams in config/auth.ts and enabled in config/tenancy.ts) the command refuses to run, changes nothing, and says how to turn teams on. Listed by node strut list only in an app with teams on.'
+  'Teams only: with teams off (features.teams in config/auth.ts and enabled in config/tenancy.ts) the command refuses to run, changes nothing, and says how to turn teams on. Listed by node strut list only in an app with teams on. As root it refuses unless --allow-root (files it writes would belong to root).'
 
 /**
  * The project folder `node strut` runs in: the nearest folder (from the working directory up)
@@ -545,8 +555,11 @@ const tenantCreateCommand: AuthCommand = {
     name: { type: 'string', description: 'Tenant name' },
     slug: { type: 'string', description: 'URL-safe unique id, e.g. acme' },
     owner: { type: 'string', description: 'Email of the owner (must have an account)' },
+    ...ALLOW_ROOT_FLAG,
   },
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'tenant:create')
+    if (asRoot) return asRoot
     return guarded(ctx, async () => {
       const refused = await refuseWithoutTeams(ctx, 'tenant:create')
       if (refused) return refused
@@ -582,8 +595,11 @@ const memberAddCommand: AuthCommand = {
     tenant: { type: 'string', description: 'Tenant slug or id' },
     email: { type: 'string', description: 'Email of the account' },
     role: { type: 'string', description: 'A role from config/auth.ts, e.g. member or viewer' },
+    ...ALLOW_ROOT_FLAG,
   },
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'tenant:member:add')
+    if (asRoot) return asRoot
     return guarded(ctx, async () => {
       const refused = await refuseWithoutTeams(ctx, 'tenant:member:add')
       if (refused) return refused
@@ -627,7 +643,7 @@ const tokenCreateCommand: AuthCommand = {
   name: 'auth:token:create',
   description: 'Create an API token for an account (printed once)',
   details:
-    'Creates a personal access token for an existing account, with the same rules as creating one in the app: --ability (repeatable) must be a pattern config/auth.ts tokens.abilities allows (default: all of them), --expires-in-days at most tokens.maxExpiryDays (default 365). The token is printed once, on its own line (with --json: data.plainText); store it in a secret manager. In an app with teams a token reaches team data only when it is bound to one team with --team <slug|id> (the account must be a member; the token then acts in that team only, while the account stays a member); without --team it reaches no team. Exit codes: 2 usage, 3 refused (unknown email, API tokens off, invalid value, not a member of --team), 5 database unreachable.',
+    'Creates a personal access token for an existing account, with the same rules as creating one in the app: --ability (repeatable) must be a pattern config/auth.ts tokens.abilities allows (default: all of them), --expires-in-days at most tokens.maxExpiryDays (default 365). The token is printed once, on its own line (with --json: data.plainText); store it in a secret manager. In an app with teams a token reaches team data only when it is bound to one team with --team <slug|id> (the account must be a member; the token then acts in that team only, while the account stays a member); without --team it reaches no team. As root it refuses unless --allow-root (files it writes would belong to root). Exit codes: 2 usage, 3 refused (unknown email, API tokens off, invalid value, not a member of --team), 5 database unreachable.',
   args: { email: { description: 'Email address of the account (or --email)' } },
   flags: {
     email: {
@@ -646,6 +662,7 @@ const tokenCreateCommand: AuthCommand = {
       description:
         "Bind the token to one of the account's teams (slug or id): it reaches that team's data only",
     },
+    ...ALLOW_ROOT_FLAG,
   },
   examples: [
     'node strut auth:token:create ci@example.com --name "CI"',
@@ -653,6 +670,8 @@ const tokenCreateCommand: AuthCommand = {
     'node strut auth:token:create ci@example.com --name "Reports" --ability invoice.view --expires-in-days 30',
   ],
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:create')
+    if (asRoot) return asRoot
     const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
     const name = str(ctx.flags['name'])
     if (!email || !name) return usage(ctx, passwordMessage('token_usage'))
@@ -724,16 +743,19 @@ const tokenListCommand: AuthCommand = {
   name: 'auth:token:list',
   description: "List an account's API tokens (never the tokens themselves)",
   details:
-    "Shows each token's id, name, abilities, last use and expiry. A token itself is shown only once, when it is created. Revoke one with node strut auth:token:revoke <email> <id>.",
+    "Shows each token's id, name, abilities, last use and expiry. A token itself is shown only once, when it is created. Revoke one with node strut auth:token:revoke <email> <id>. As root it refuses unless --allow-root (files it writes would belong to root).",
   args: { email: { description: 'Email address of the account (or --email)' } },
   flags: {
     email: {
       type: 'string',
       description: 'Email address of the account (instead of the argument)',
     },
+    ...ALLOW_ROOT_FLAG,
   },
   examples: ['node strut auth:token:list ci@example.com'],
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:list')
+    if (asRoot) return asRoot
     const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
     if (!email) return usage(ctx, passwordMessage('token_list_usage'))
     return guarded(ctx, async () => {
@@ -758,7 +780,7 @@ const tokenRevokeCommand: AuthCommand = {
   name: 'auth:token:revoke',
   description: "Revoke one of an account's API tokens",
   details:
-    "Revokes the token with this id (see node strut auth:token:list). It stops working on the next request. An id that is not one of this account's tokens changes nothing (exit 3).",
+    "Revokes the token with this id (see node strut auth:token:list). It stops working on the next request. An id that is not one of this account's tokens changes nothing (exit 3). As root it refuses unless --allow-root (files it writes would belong to root).",
   args: {
     email: { description: 'Email address of the account (or --email)' },
     id: { description: 'The token id (or --id)' },
@@ -769,9 +791,12 @@ const tokenRevokeCommand: AuthCommand = {
       description: 'Email address of the account (instead of the argument)',
     },
     id: { type: 'string', description: 'The token id (instead of the argument)' },
+    ...ALLOW_ROOT_FLAG,
   },
   examples: ['node strut auth:token:revoke ci@example.com 0193b6d2-7c41-7a40-9d1e-5b8f2a6c0e11'],
   async run(ctx) {
+    const asRoot = refuseRoot(ctx, 'auth:token:revoke')
+    if (asRoot) return asRoot
     const email = str(ctx.args?.['email']) ?? str(ctx.flags['email'])
     const id = str(ctx.args?.['id']) ?? str(ctx.flags['id'])
     if (!email || !id) return usage(ctx, passwordMessage('token_revoke_usage'))

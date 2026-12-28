@@ -30,6 +30,11 @@
  * sign-in that checked the old password, a token minted from a session being revoked) is dead
  * once the epoch moves, whenever its row was written. The kept session is re-stamped.
  *
+ * Removing second factors also ends pending enrollments: a half-set-up TOTP secret is cleared
+ * and outstanding passkey registration challenges are deleted. An enrollment request already past
+ * those deletes is taken back by the enrollment itself (core/enrollment.ts), because its session
+ * was deleted first.
+ *
  * Every removed passkey emits `passkey.removed`, a cleared TOTP emits `two-factor.disabled`,
  * every token `token.revoked`. The caller mails the owner the returned list.
  *
@@ -123,6 +128,10 @@ export async function removeCredentials(
       twoFactorLastStep: null,
     })
     await deps.store.replaceRecoveryCodes(user.id, [])
+    // A passkey enrollment someone started (its registration challenge) ends here too. One that
+    // finishes after this point is taken back by the enrollment itself (core/enrollment.ts): its
+    // session was deleted above, before any second factor was touched.
+    await deps.store.deleteUserOneTime(user.id, 'webauthn-registration')
   }
   if (options.userPatch) await deps.store.updateUser(user.id, options.userPatch)
   await retireIssuedCredentials(deps, user.id, options.keepSession)

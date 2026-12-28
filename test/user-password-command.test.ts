@@ -197,10 +197,10 @@ async function stillThere(root: string, ids: { session: string; token: string })
 // Every case migrates a fresh SQLite app and hashes real passwords (scrypt), several times over;
 // on a loaded machine one case can pass the shared 30 s limit without anything being wrong.
 describe('auth:user:password', { timeout: 90_000 }, () => {
-  test('is contributed with an <email> argument, --email and --password-env, and no password flag', () => {
+  test('is contributed with an <email> argument, --email, --password-env and --allow-root, and no password flag', () => {
     const c = command('auth:user:password')
     expect(Object.keys(c.args ?? {})).toEqual(['email'])
-    expect(Object.keys(c.flags ?? {}).sort()).toEqual(['email', 'password-env'])
+    expect(Object.keys(c.flags ?? {}).sort()).toEqual(['allow-root', 'email', 'password-env'])
     expect(c.details).toMatch(/never a flag/)
     expect(c.examples).toContain('node strut auth:user:password admin@example.com')
   })

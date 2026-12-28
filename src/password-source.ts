@@ -6,7 +6,10 @@
  * - **Never a flag.** A password in argv is visible in process listings and shell history.
  * - `--password-env <NAME>` names an environment variable that holds it (scripts, CI). With
  *   `forgetEnv` the variable is deleted from this process once read, so nothing started later
- *   (a child process, a crash report) inherits it.
+ *   (a child process, a crash report) inherits it. With `projectRoot`, a NAME that one of the
+ *   project's `.env` files also defines is refused (`env_in_file`) before the value is used: the
+ *   CLI loads those files into the environment, so the password could be coming from a file next
+ *   to the app instead of from this run (env-file-names.ts).
  * - `--password-stdin` reads one line from piped input (`< secret.txt`, a secret manager's CLI).
  *   It refuses a terminal: a terminal in its normal mode would echo what is typed. It waits at
  *   most {@link STDIN_TIMEOUT_MS}: a pipe whose writer never writes or closes (a secret manager
@@ -21,7 +24,9 @@
  * @module
  */
 import type { PasswordCommandMessage } from './command-messages.ts'
+import { envFilesDefining } from './env-file-names.ts'
 import { canPromptHidden, type PromptTerminal, readHidden } from './hidden-prompt.ts'
+import { printable } from './printable.ts'
 
 /** The longest piped input read for `--password-stdin` (far above any password rule's maximum). */
 export const MAX_STDIN_BYTES = 4096
@@ -60,6 +65,11 @@ export interface PasswordSourceOptions {
   readonly stdinTimeoutMs?: number
   /** Delete the `--password-env` variable from `process.env` once read. */
   readonly forgetEnv?: boolean
+  /**
+   * The project root, looked up only with `envName`: a NAME that a `.env` file there defines is
+   * refused (`env_in_file`). Every command passes it; leaving it out skips the check.
+   */
+  readonly projectRoot?: () => string
 }
 
 /**
@@ -78,6 +88,16 @@ export async function passwordSource(options: PasswordSourceOptions): Promise<Pa
   if (options.envName !== undefined) {
     const password = process.env[options.envName]
     if (options.forgetEnv === true) delete process.env[options.envName]
+    const files = options.projectRoot
+      ? envFilesDefining(options.projectRoot(), options.envName)
+      : []
+    if (files.length > 0)
+      return {
+        kind: 'refused',
+        refused: 'env_in_file',
+        // File names come from the directory listing: shown through the terminal sanitiser.
+        values: { name: printable(options.envName), files: files.map(printable).join(', ') },
+      }
     if (!password)
       return { kind: 'refused', refused: 'env_empty', values: { name: options.envName } }
     return { kind: 'given', password }

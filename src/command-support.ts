@@ -148,3 +148,52 @@ export async function newPassword(
   const asked = await askNewPassword(source.io, question, passwordMessage('prompt_repeat'))
   return 'refused' in asked ? asked : asked.password
 }
+
+/** Whether this process runs as root (`process.getuid() === 0`; never on Windows). */
+export const runningAsRoot = (): boolean => process.getuid?.() === 0
+
+/**
+ * The `--allow-root` flag, defined once for every command that refuses root
+ * ({@link refuseRoot}).
+ */
+export const ALLOW_ROOT_FLAG: {
+  readonly 'allow-root': { readonly type: 'boolean'; readonly description: string }
+} = Object.freeze({
+  'allow-root': Object.freeze({
+    type: 'boolean',
+    description: 'Run even as root (only when the app itself runs as root)',
+  }),
+})
+
+/**
+ * Refuse to run as root, for every command that opens the app's database through the admin API
+ * (`auth:user:create`, `auth:user:password`, `auth:token:create`, `auth:token:list`,
+ * `auth:token:revoke`, `tenant:create`, `tenant:member:add`, `auth:recover`). One check, so the
+ * commands can't drift apart.
+ *
+ * Why: run as root, the files such a command creates (SQLite journal and WAL files next to the
+ * database, the app's log files in `storage/logs`) belong to root, and the app, running as its
+ * own user, can no longer write them: the next sign-in fails. (`install:auth` and
+ * `auth:migration` only write project source files, as a developer does, and keep no check.) With `--allow-root` (an app that itself runs
+ * as root) it goes on with a warning. Call it first, before anything is read or opened.
+ *
+ * @returns the outcome to return (exit 3) when refused; `undefined` to go on.
+ * @example
+ * ```ts
+ * const refused = refuseRoot(ctx, 'auth:user:password')
+ * if (refused) return refused
+ * ```
+ */
+export function refuseRoot(
+  ctx: AuthCommandContext,
+  command: string,
+  isRoot: () => boolean = runningAsRoot,
+): { readonly exitCode: number } | undefined {
+  if (!isRoot()) return undefined
+  if (ctx.flags['allow-root'] !== true) {
+    ctx.out.warn(passwordMessage('root_refused', { command }))
+    return { exitCode: 3 }
+  }
+  ctx.out.warn(passwordMessage('root_allowed'))
+  return undefined
+}

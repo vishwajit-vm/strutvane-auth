@@ -12,6 +12,12 @@
  * machine (`os.userInfo()`, not the environment, which anyone can set; plus `SUDO_USER`). Never an
  * email address, a secret or anything derived from a password.
  *
+ * Auth opens no file itself: `storage/logs/auth_audit.log` is written by the framework's `single`
+ * log driver (`manager.build({ driver: 'single' })` below), so how that file is opened (symlinks,
+ * non-regular files, permissions) is the framework's rule, the same for every log file of the app.
+ * The framework's shared safe-file guard (framework PR #74) covers it once released; auth then
+ * only raises its framework floor (follow-up for framework 0.5.9+), and copies none of that here.
+ *
  * A record that can't be written is an error the command reports AFTER the change (it is not
  * rolled back: locking someone out because a disk was full is worse), so the operator knows the
  * record is missing.

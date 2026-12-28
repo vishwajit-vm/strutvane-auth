@@ -17,6 +17,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
+import { keepEnrollment, sessionStillStands } from '../core/enrollment.ts'
 import {
   type ActiveSession,
   assertNotImpersonating,
@@ -101,6 +102,35 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
     return active
   }
 
+  /**
+   * Take back a TOTP enrollment that a revocation overtook: clear the secret, the confirmation and
+   * the recovery codes while the stored secret is still `ours` (or empty). When the owner has
+   * started enrolling again since (a new secret, under a new session), that secret stays; only a
+   * confirmation THIS request wrote (`confirmedAt`) is taken off it, with the codes nobody saw, so
+   * the owner confirms the new secret themselves.
+   */
+  const clearTotpIfStill = async (
+    userId: string,
+    ours: string | null,
+    confirmedAt?: number,
+  ): Promise<void> => {
+    const now = await deps.store.findUserById(userId)
+    if (!now) return
+    if (now.twoFactorSecret === null || now.twoFactorSecret === ours) {
+      await deps.store.updateUser(userId, {
+        twoFactorSecret: null,
+        twoFactorConfirmedAt: null,
+        twoFactorLastStep: null,
+      })
+      await deps.store.replaceRecoveryCodes(userId, [])
+      return
+    }
+    if (confirmedAt !== undefined && now.twoFactorConfirmedAt === confirmedAt) {
+      await deps.store.updateUser(userId, { twoFactorConfirmedAt: null, twoFactorLastStep: null })
+      await deps.store.replaceRecoveryCodes(userId, [])
+    }
+  }
+
   const newRecoveryCodes = async (userId: string): Promise<string[]> => {
     const codes = Array.from({ length: deps.config.twoFactor.recoveryCodes }, () => randomCode(10))
     await deps.store.replaceRecoveryCodes(
@@ -167,11 +197,14 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
       const { user } = active
       if (user.twoFactorConfirmedAt !== null) throw new AuthError('conflict')
       const secret = randomBytes(20)
+      const sealed = seal(secretKey(), secret.toString('base64url'), user.id)
       await deps.store.updateUser(user.id, {
-        twoFactorSecret: seal(secretKey(), secret.toString('base64url'), user.id),
+        twoFactorSecret: sealed,
         twoFactorConfirmedAt: null,
         twoFactorLastStep: null,
       })
+      // A revocation (a second-factor reset) that ran meanwhile takes the pending secret back.
+      await keepEnrollment(deps, active.session, () => clearTotpIfStill(user.id, sealed))
       return {
         secret: base32Encode(secret),
         otpauthUri: otpauthUri({
@@ -192,7 +225,13 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
       // Codes FIRST, the switch LAST: a storage failure in between must not turn 2FA on with no
       // recovery codes (a lost phone would then lock the user out). A retry replaces the codes.
       const recoveryCodes = await newRecoveryCodes(user.id)
-      await deps.store.updateUser(user.id, { twoFactorConfirmedAt: deps.clock.now() })
+      const confirmedAt = deps.clock.now()
+      await deps.store.updateUser(user.id, { twoFactorConfirmedAt: confirmedAt })
+      // Checked before the codes are shown or the event is sent: a confirmation that lands after
+      // a second-factor reset is taken back, codes included.
+      await keepEnrollment(deps, active.session, () =>
+        clearTotpIfStill(user.id, user.twoFactorSecret, confirmedAt),
+      )
       await rotateSession(deps, req, active.session)
       await emit(deps, req, { type: 'two-factor.enabled', userId: user.id })
       return { recoveryCodes }
@@ -218,7 +257,16 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
       const active = await settingsSession(req)
       requireRecentConfirmation(deps, active)
       if (active.user.twoFactorConfirmedAt === null) throw new AuthError('conflict')
+      // Checked before AND after: a session revoked meanwhile must not replace the owner's codes.
+      if (!(await sessionStillStands(deps, active.session))) throw new AuthError('unauthenticated')
       const recoveryCodes = await newRecoveryCodes(active.user.id)
+      // Never shown to a session revoked meanwhile. The new codes are removed only when 2FA is
+      // off by now (a reset ran); with 2FA still on they stay, unknown to anyone, and the owner
+      // regenerates them after signing in again (removing them could leave 2FA with no codes).
+      await keepEnrollment(deps, active.session, async () => {
+        const now = await deps.store.findUserById(active.user.id)
+        if (now?.twoFactorConfirmedAt === null) await deps.store.replaceRecoveryCodes(now.id, [])
+      })
       await emit(deps, req, { type: 'recovery-codes.regenerated', userId: active.user.id })
       return { recoveryCodes }
     },
