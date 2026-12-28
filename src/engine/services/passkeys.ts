@@ -281,9 +281,14 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
       await deps.store.addPasskey(record)
       // A revocation (a second-factor reset) that ran while this ceremony did takes it back,
       // before the event announces it.
-      await keepEnrollment(deps, active.session, async () => {
-        await deps.store.deletePasskey(active.user.id, record.id)
-      })
+      await keepEnrollment(
+        deps,
+        active.session,
+        async () => {
+          await deps.store.deletePasskey(active.user.id, record.id)
+        },
+        { signsIn: true },
+      )
       await emit(deps, req, { type: 'passkey.added', userId: active.user.id, passkeyId: record.id })
       return view(record)
     },

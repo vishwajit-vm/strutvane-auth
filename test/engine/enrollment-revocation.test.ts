@@ -9,10 +9,19 @@
  */
 import { describe, expect, it } from 'vitest'
 import { base32Decode } from '../../src/engine/crypto/random.ts'
+import { manualClock } from '../../src/engine/ports/clock.ts'
 import type { AuthStore } from '../../src/engine/ports/store.ts'
 import { totp } from '../../src/engine/totp/totp.ts'
 import { SoftAuthenticator } from './helpers/authenticator.ts'
-import { Browser, type Harness, harness, PASSWORD, rejectsWith, STORES } from './helpers/harness.ts'
+import {
+  Browser,
+  type Harness,
+  harness,
+  PASSWORD,
+  rejectsWith,
+  START,
+  STORES,
+} from './helpers/harness.ts'
 
 const ORIGIN = 'http://localhost:3000'
 const config = {
@@ -41,9 +50,9 @@ function holding(method: Held) {
   return { hold, wrap }
 }
 
-async function setUp(store: (typeof STORES)[number], method: Held) {
+async function setUp(store: (typeof STORES)[number], method: Held, start = START) {
   const { hold, wrap } = holding(method)
-  const h = harness({ store, config, wrapStore: wrap })
+  const h = harness({ store, config, wrapStore: wrap, clock: manualClock(start) })
   const ada = await h.user('ada@acme.test')
   const b = await h.signedIn(ada.email)
   await h.auth.passwords.confirm(b.req, { password: PASSWORD })
@@ -204,8 +213,41 @@ describe.each(STORES)('enrollments overtaken by a revocation (%s store)', (store
     expect(await h.store.listPasskeys(ada.id)).toHaveLength(0)
   })
 
+  it('a team switch racing a passkey registration fails it, but signs nobody out and keeps tokens', async () => {
+    const { hold, wrap } = holding('addPasskey')
+    const h = harness({
+      store,
+      config: {
+        ...config,
+        features: { ...config.features, teams: true, apiTokens: true, passwordConfirmation: false },
+      },
+      wrapStore: wrap,
+    })
+    const ada = await h.user('ada@acme.test')
+    const b = await h.signedIn(ada.email)
+    const other = await h.signedIn(ada.email, '192.0.2.60')
+    const { plainText } = await h.auth.tokens.create(b.req, { name: 'CI' })
+    const personal = await h.auth.teams.current(b.req)
+    const options = await h.auth.passkeys.registrationOptions(b.req)
+    // The user's own second tab switches team (rotating the session) while the ceremony runs.
+    hold.before = () => h.auth.teams.switch(b.req, { teamId: personal?.id })
+    await rejectsWith(
+      () =>
+        h.auth.passkeys.register(b.req, {
+          response: new SoftAuthenticator(ORIGIN).register(options),
+        }),
+      'unauthenticated',
+    )
+    expect(await h.store.listPasskeys(ada.id)).toHaveLength(0)
+    // Nothing was revoked: the rotated session, the other device and the token all still work.
+    expect(await h.auth.state(b.req)).not.toBeNull()
+    expect(await h.auth.state(other.req)).not.toBeNull()
+    expect(await h.auth.tokens.authenticate(`Bearer ${plainText}`)).toBeDefined()
+  })
+
   it('a stale confirmation never confirms a secret the owner started after the reset', async () => {
-    const { h, hold, ada, b } = await setUp(store, 'replaceRecoveryCodes')
+    // A clock with milliseconds: a store that dropped them would show here.
+    const { h, hold, ada, b } = await setUp(store, 'replaceRecoveryCodes', START + 123)
     const stale = await h.auth.twoFactor.enable(b.req)
     const staleSecret = base32Decode(stale.secret) ?? Buffer.alloc(0)
     let ownerSecret: string | null = null

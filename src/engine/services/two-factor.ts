@@ -17,7 +17,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { type AuthDeps, emit, requireFeature } from '../core/deps.ts'
-import { keepEnrollment, sessionStillStands } from '../core/enrollment.ts'
+import { keepEnrollment, sessionStanding } from '../core/enrollment.ts'
 import {
   type ActiveSession,
   assertNotImpersonating,
@@ -125,7 +125,15 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
       await deps.store.replaceRecoveryCodes(userId, [])
       return
     }
-    if (confirmedAt !== undefined && now.twoFactorConfirmedAt === confirmedAt) {
+    // "The confirmation this request wrote": within a second of it, not exactly equal, because a
+    // `timestamp` column without fractional seconds (MySQL's default precision) rounds the
+    // milliseconds away. A confirmation of the owner's own within that second would be taken off
+    // too; they confirm again (fail closed).
+    const ownConfirmation =
+      confirmedAt !== undefined &&
+      now.twoFactorConfirmedAt !== null &&
+      Math.abs(now.twoFactorConfirmedAt - confirmedAt) < 1000
+    if (ownConfirmation) {
       await deps.store.updateUser(userId, { twoFactorConfirmedAt: null, twoFactorLastStep: null })
       await deps.store.replaceRecoveryCodes(userId, [])
     }
@@ -258,7 +266,8 @@ export function twoFactorService(deps: AuthDeps): TwoFactorService {
       requireRecentConfirmation(deps, active)
       if (active.user.twoFactorConfirmedAt === null) throw new AuthError('conflict')
       // Checked before AND after: a session revoked meanwhile must not replace the owner's codes.
-      if (!(await sessionStillStands(deps, active.session))) throw new AuthError('unauthenticated')
+      if ((await sessionStanding(deps, active.session)) !== 'stands')
+        throw new AuthError('unauthenticated')
       const recoveryCodes = await newRecoveryCodes(active.user.id)
       // Never shown to a session revoked meanwhile. The new codes are removed only when 2FA is
       // off by now (a reset ran); with 2FA still on they stay, unknown to anyone, and the owner
