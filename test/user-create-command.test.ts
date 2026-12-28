@@ -180,9 +180,10 @@ async function noAccount(root: string): Promise<boolean> {
 
 // Each case migrates a fresh SQLite app and hashes real passwords (scrypt).
 describe('auth:user:create', { timeout: 90_000 }, () => {
-  test('flags: --email, --name, a repeatable --role, --verified, --password-env; no password flag; node strut in every usage line', () => {
+  test('flags: --email, --name, a repeatable --role, --verified, --password-env, --allow-root; no password flag; node strut in every usage line', () => {
     const c = command('auth:user:create')
     expect(Object.keys(c.flags ?? {}).sort()).toEqual([
+      'allow-root',
       'email',
       'name',
       'password-env',

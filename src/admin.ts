@@ -31,48 +31,27 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { IdentityAdminError } from './admin-error.ts'
 import { type PasswordCommandMessage, passwordMessage } from './command-messages.ts'
 import type { AuthConfig } from './config.ts'
 import { AuthError } from './engine/errors.ts'
+import type { AuthEventSink } from './engine/ports/events.ts'
+import type { AuthMailer } from './engine/ports/mailer.ts'
 import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
+import { appDatabaseSettings } from './identity/app-database.ts'
 import {
   type AppDatabaseSection,
   createAppIdentity,
   IdentitySetupError,
 } from './identity/app-identity.ts'
-import type {
-  IdentityEngine,
-  IdentityErrorCode,
-  IdentityResult,
-  IdentityUser,
-  TenantInfo,
-} from './identity/engine.ts'
-import { engineConfigFrom } from './identity/engine-config.ts'
+import type { IdentityEngine, IdentityResult, IdentityUser, TenantInfo } from './identity/engine.ts'
+import { engineConfigFrom, resolveFeatures } from './identity/engine-config.ts'
 import { partitionRoles } from './policy/roles.ts'
+import { createRecoveryAdmin, type RecoveryAdmin } from './recovery-admin.ts'
+import { tenancyOn, tenancySettings } from './tenancy-settings.ts'
 
+export { IdentityAdminError, type IdentityAdminIssue } from './admin-error.ts'
 export { IdentitySetupError } from './identity/app-identity.ts'
-
-/** One field problem of an {@link IdentityAdminError} (`{ field: 'password', code: 'too_short' }`). */
-export interface IdentityAdminIssue {
-  readonly field: string
-  readonly code: string
-}
-
-/** An engine refusal, with its stable code (and, for a refused password, the field issues). */
-export class IdentityAdminError extends Error {
-  override readonly name = 'IdentityAdminError'
-  readonly code: IdentityErrorCode
-  readonly issues: readonly IdentityAdminIssue[]
-  constructor(
-    code: IdentityErrorCode,
-    message: string,
-    issues: readonly IdentityAdminIssue[] = [],
-  ) {
-    super(`${message} (${code})`)
-    this.code = code
-    this.issues = Object.freeze([...issues])
-  }
-}
 
 /** What {@link IdentityAdmin.setPassword} did: counts only, never a secret. */
 export interface PasswordSetResult {
@@ -191,6 +170,21 @@ async function loadConfigFile(
   return built
 }
 
+/**
+ * One more `config/<name>.ts` of the project, built the way the app builds it (a plain object as
+ * it is, a `defineConfig` definition from the environment), with `.env` loaded first. Problems in
+ * the environment are left to the app to report; `undefined` when the file doesn't exist. Used by
+ * `auth:recover` for `config/logging.ts` (its audit record goes to the app's log channels).
+ *
+ * @example
+ * const logging = await loadAppConfig('/srv/acme', 'logging')
+ */
+export async function loadAppConfig(root: string, name: string): Promise<unknown> {
+  const envFile = join(root, '.env')
+  if (existsSync(envFile)) process.loadEnvFile(envFile)
+  return loadConfigFile(root, name, () => false)
+}
+
 const APP_KEYS_READ = new Set(['APP_URL', 'APP_ENV'])
 
 const text = (v: unknown): string | undefined =>
@@ -228,6 +222,14 @@ export interface IdentityAdminOptions {
   readonly root?: string
   /** Allow an in-memory engine (tests only: nothing outlives the process). */
   readonly allowMemory?: boolean
+  /**
+   * The app's mailer (`identityPorts` / `bootAppPorts` in `identity/app-ports.ts`). With it, a
+   * password set or a recovery here mails the owner as the app would; `close()` waits for the
+   * mail. Without it (a seeder), nobody is mailed.
+   */
+  readonly mailer?: AuthMailer
+  /** The app's event sink: the engine's events (revocations included) reach its listeners. */
+  readonly events?: AuthEventSink
 }
 
 /** What {@link openIdentityAdmin} returns. */
@@ -328,6 +330,19 @@ export interface IdentityAdmin {
    * await idp.revokeToken({ email: 'ci@acme.test', id: tokenId })
    */
   revokeToken(input: { readonly email: string; readonly id: string }): Promise<void>
+  /**
+   * The account-recovery operations (`node strut auth:recover`, RFC-0030 §5): list admins and
+   * team owners, look at an account, reset its second factors, sign it out everywhere. The
+   * database it changes is named in `target` (no secrets), for the operator to confirm. Native
+   * engine only.
+   *
+   * @example
+   * ```ts
+   * const recovery = await idp.recovery()
+   * const admins = await recovery.listAdmins()
+   * ```
+   */
+  recovery(): Promise<RecoveryAdmin>
   close(): Promise<void>
 }
 
@@ -391,6 +406,8 @@ export async function openIdentityAdmin(
       error: () => undefined,
     },
     deliverPasswordReset: async () => undefined,
+    ...(options.mailer ? { mailer: options.mailer } : {}),
+    ...(options.events ? { events: options.events } : {}),
   })
   if (identity.driver === 'memory' && options.allowMemory !== true) {
     await identity.close()
@@ -620,7 +637,26 @@ export async function openIdentityAdmin(
           passwordMessage('token_not_found', { email: user.email, id: input.id }),
         )
     },
-    close: () => identity.close(),
+    async recovery() {
+      const native = identity.native
+      if (!native) throw new IdentitySetupError(passwordMessage('recover_native_only'))
+      return createRecoveryAdmin(native, {
+        target: await describeTarget(project, identity.driver),
+        environment: project.environment ?? 'production',
+        // The admin engine has teams on for seeders; recovery follows the app's own switch, as
+        // the team commands do (N-17).
+        teams: resolveFeatures(project.auth, {
+          tenancy: tenancyOn(await tenancySettings(undefined, project.root)),
+        }).teams,
+        // The owner is mailed only when the caller handed over the app's mailer.
+        notifies: options.mailer !== undefined,
+      })
+    },
+    async close() {
+      // Mail goes out in the background: let it finish before the process may exit.
+      await identity.native?.auth.idle()
+      await identity.close()
+    },
   }
 
   /** The native engine and the account a token command is about (refused before any write). */
@@ -633,6 +669,30 @@ export async function openIdentityAdmin(
     if (!user)
       throw new IdentityAdminError('validation_failed', passwordMessage('not_found', { email }))
     return { native, user }
+  }
+}
+
+/**
+ * The database an admin operation changes, without secrets (the framework's `describeDatabase`:
+ * engine, user, host, port, database, TLS), so `auth:recover` can name it before it asks to
+ * confirm. A setting that can't be described says so instead of failing the command.
+ */
+async function describeTarget(
+  project: AuthProject,
+  driver: 'database' | 'memory',
+): Promise<string> {
+  if (driver === 'memory' || !project.database) return 'memory (nothing is kept)'
+  try {
+    const settings = await appDatabaseSettings(project.database, {
+      root: project.root,
+      environment: project.environment,
+    })
+    const { describeDatabase } = await import('@strutvane/framework/database')
+    // A query string or fragment can carry a password (`DB_URL=postgres://app@db/acme?password=…`,
+    // which drivers accept); this line is printed, so it never shows either.
+    return describeDatabase(settings).replace(/[?#]\S*/g, '')
+  } catch {
+    return 'the database in config/database.ts'
   }
 }
 

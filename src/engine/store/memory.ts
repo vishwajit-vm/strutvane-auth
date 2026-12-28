@@ -26,6 +26,7 @@ import type {
   UserRecord,
 } from '../ports/store.ts'
 import { sessionMethodReader } from './session-method.ts'
+import { byUserId } from './user-order.ts'
 
 /** Options for {@link memoryAuthStore}. */
 export interface MemoryAuthStoreOptions {
@@ -116,6 +117,19 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
     },
     async setUserRoles(userId, list) {
       roles.set(userId, [...new Set(list)])
+    },
+    async listUserIdsWithRole(role) {
+      return [...roles.entries()]
+        .filter(([userId, list]) => list.includes(role) && users.has(userId))
+        .map(([userId]) => userId)
+        .sort(byUserId)
+    },
+    async bumpCredentialsEpoch(userId) {
+      const u = users.get(userId)
+      if (!u) return undefined
+      const credentialsEpoch = (u.credentialsEpoch ?? 0) + 1
+      users.set(userId, { ...u, credentialsEpoch })
+      return credentialsEpoch
     },
 
     async createSession(session) {

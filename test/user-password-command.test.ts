@@ -20,8 +20,11 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { openIdentityAdmin } from '../src/admin.ts'
 import { PASSWORD_COMMAND_MESSAGES } from '../src/command-messages.ts'
 import commands, { type AuthCommandContext, createUserPasswordCommand } from '../src/commands.ts'
+import type { AuthEvent } from '../src/engine/ports/events.ts'
+import type { AuthMail } from '../src/engine/ports/mailer.ts'
 import { sqliteAuthStore } from '../src/engine/store/sqlite.ts'
 import type { PromptTerminal } from '../src/hidden-prompt.ts'
+import type { CommandPorts } from '../src/identity/app-ports.ts'
 import { browserRequest } from '../src/testing/helpers.ts'
 import { sqliteWithAuthSchema } from './support/auth-schema.ts'
 import { writeSkeletonConfig } from './support/skeleton-config.ts'
@@ -194,10 +197,10 @@ async function stillThere(root: string, ids: { session: string; token: string })
 // Every case migrates a fresh SQLite app and hashes real passwords (scrypt), several times over;
 // on a loaded machine one case can pass the shared 30 s limit without anything being wrong.
 describe('auth:user:password', { timeout: 90_000 }, () => {
-  test('is contributed with an <email> argument, --email and --password-env, and no password flag', () => {
+  test('is contributed with an <email> argument, --email, --password-env and --allow-root, and no password flag', () => {
     const c = command('auth:user:password')
     expect(Object.keys(c.args ?? {})).toEqual(['email'])
-    expect(Object.keys(c.flags ?? {}).sort()).toEqual(['email', 'password-env'])
+    expect(Object.keys(c.flags ?? {}).sort()).toEqual(['allow-root', 'email', 'password-env'])
     expect(c.details).toMatch(/never a flag/)
     expect(c.examples).toContain('node strut auth:user:password admin@example.com')
   })
@@ -218,6 +221,45 @@ describe('auth:user:password', { timeout: 90_000 }, () => {
     expect(await signsIn(root, OLD_PASSWORD)).toBe(false)
     // Never printed, never returned.
     expect(JSON.stringify({ lines, data: result?.data })).not.toContain(NEW_PASSWORD)
+  })
+
+  test("with the app's mailer: the owner is mailed, the events are published, the app shut down", async () => {
+    const root = await app()
+    await seedSessionAndToken(root)
+    process.env['SV_PW_NEW'] = NEW_PASSWORD
+    const sent: AuthMail[] = []
+    const events: AuthEvent[] = []
+    let closed = 0
+    const appPorts = async (): Promise<CommandPorts> => ({
+      ports: {
+        mailer: { send: async (mail) => void sent.push(mail) },
+        events: { emit: (event) => void events.push(event) },
+        mails: true,
+      },
+      close: async () => {
+        closed++
+      },
+    })
+    const { ctx, lines } = cli(root, { 'password-env': 'SV_PW_NEW' }, { args: { email: EMAIL } })
+    const result = await createUserPasswordCommand(undefined, { appPorts }).run(ctx)
+    expect(result?.exitCode, lines.join('\n')).toBeUndefined()
+    expect(sent.map((m) => [m.kind, m.to])).toEqual([['password-changed', EMAIL]])
+    expect(events.map((e) => e.type)).toEqual(
+      expect.arrayContaining(['session.revoked', 'token.revoked', 'password.changed']),
+    )
+    expect(lines.join('\n')).not.toContain('was not mailed')
+    expect(closed).toBe(1)
+  })
+
+  test('an app that does not boot: the password is still set, and the command says nobody was mailed', async () => {
+    const root = await app()
+    process.env['SV_PW_NEW'] = NEW_PASSWORD
+    // The real default: this folder has no bootstrap/app.ts, so the app cannot boot.
+    const { ctx, lines } = cli(root, { 'password-env': 'SV_PW_NEW' }, { args: { email: EMAIL } })
+    const result = await command('auth:user:password').run(ctx)
+    expect(result?.exitCode, lines.join('\n')).toBeUndefined()
+    expect(lines.join('\n')).toMatch(/was not mailed \(the app did not boot: /)
+    expect(await signsIn(root, NEW_PASSWORD)).toBe(true)
   })
 
   test('--email works instead of the argument', async () => {

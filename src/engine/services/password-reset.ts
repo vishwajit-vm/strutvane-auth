@@ -127,16 +127,15 @@ export function passwordResetService(deps: AuthDeps): PasswordResetService {
       // part-way the account is left with the old password and fewer credentials (fail closed),
       // never with the new password while someone else's sessions, tokens or second factors
       // survive. A reset proves only the mailbox, so passkeys and TOTP go too (core/credentials.ts).
-      const removed = await removeCredentials(deps, req, user, { secondFactors: true })
       // A reset proves the mailbox AND sets an owner-chosen password, after revoking everything:
       // exactly the #114 remedy, so it also verifies a never-verified address.
       const verifies = deps.config.features.emailVerification && user.emailVerifiedAt === null
-      await deps.store.updateUser(
-        user.id,
-        verifies
+      const removed = await removeCredentials(deps, req, user, {
+        secondFactors: true,
+        userPatch: verifies
           ? { passwordHash: hash, emailVerifiedAt: deps.clock.now() }
           : { passwordHash: hash },
-      )
+      })
       // A reset proves control of the mailbox: lift a password lockout on this account.
       await deps.lockout.succeed(`login:${accountKey(deps, user.email)}`)
       if (verifies) await emit(deps, req, { type: 'email.verified', userId: user.id })

@@ -29,9 +29,11 @@ import type {
 } from '@simplewebauthn/server'
 import type { PasskeyConfig } from '../config.ts'
 import { type AuthDeps, cookieName, emit, requireFeature } from '../core/deps.ts'
+import { keepEnrollment } from '../core/enrollment.ts'
 import { lazy } from '../core/lazy.ts'
 import {
   assertNotImpersonating,
+  epochOf,
   readSession,
   requireActive,
   requireRecentConfirmation,
@@ -48,7 +50,7 @@ import { newId, randomSecret } from '../crypto/random.ts'
 import { AuthError } from '../errors.ts'
 import { rateLimitSubject } from '../limits/ip.ts'
 import type { AuthRequest } from '../ports/cookies.ts'
-import type { OneTimePurpose, PasskeyRecord } from '../ports/store.ts'
+import type { OneTimePurpose, PasskeyRecord, UserRecord } from '../ports/store.ts'
 import { parseSecret } from '../tokens/formats.ts'
 
 /** How an authentication ceremony will be used. */
@@ -277,6 +279,16 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         lastUsedAt: null,
       }
       await deps.store.addPasskey(record)
+      // A revocation (a second-factor reset) that ran while this ceremony did takes it back,
+      // before the event announces it.
+      await keepEnrollment(
+        deps,
+        active.session,
+        async () => {
+          await deps.store.deletePasskey(active.user.id, record.id)
+        },
+        { signsIn: true },
+      )
       await emit(deps, req, { type: 'passkey.added', userId: active.user.id, passkeyId: record.id })
       return view(record)
     },
@@ -351,6 +363,11 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
       }
       if (!verified.verified) throw new AuthError('invalid_code')
       const now = deps.clock.now()
+      // The user row (its credentials epoch) is read BEFORE the counter's compare-and-set, which
+      // fails if the passkey was deleted meanwhile: a passkey removed by a revocation either fails
+      // here, or the session it starts carries the epoch the revocation then retires.
+      const user = await deps.store.findUserById(passkey.userId)
+      if (!user) throw new AuthError('invalid_code')
       // Compare-and-set on the counter the verification used: of two concurrent sign-ins with the
       // same counter (a clone racing the original), only one may record it (CONSISTENCY #117).
       const advanced = await deps.store.advancePasskeyCounter(passkey.id, passkey.counter, {
@@ -359,8 +376,6 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
         backedUp: verified.authenticationInfo.credentialBackedUp,
       })
       if (!advanced) throw new AuthError('invalid_code')
-      const user = await deps.store.findUserById(passkey.userId)
-      if (!user) throw new AuthError('invalid_code')
 
       if (mode === 'confirm') {
         const active = await settings(req)
@@ -378,7 +393,7 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
       // TOTP gate, but do record that a 2FA user signed in with a strong factor.
       const remember = input.remember === true
       if (hasTwoFactor(deps, user)) {
-        await completeSecondFactorDirect(deps, req, user.id, remember)
+        await completeSecondFactorDirect(deps, req, user, remember)
         return { status: 'signed-in' }
       }
       return completeFirstFactor(deps, req, user, 'passkey', remember)
@@ -419,9 +434,20 @@ export function passkeyService(deps: AuthDeps): PasskeyService {
 async function completeSecondFactorDirect(
   deps: AuthDeps,
   req: AuthRequest,
-  userId: string,
+  user: UserRecord,
   remember: boolean,
 ): Promise<void> {
-  await startSession(deps, req, { userId, state: 'active', method: 'passkey', remember })
-  await emit(deps, req, { type: 'login', userId, method: 'passkey', secondFactor: 'passkey' })
+  await startSession(deps, req, {
+    userId: user.id,
+    state: 'active',
+    method: 'passkey',
+    remember,
+    credentialsEpoch: epochOf(user),
+  })
+  await emit(deps, req, {
+    type: 'login',
+    userId: user.id,
+    method: 'passkey',
+    secondFactor: 'passkey',
+  })
 }
