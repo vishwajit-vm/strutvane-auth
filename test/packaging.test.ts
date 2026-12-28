@@ -58,7 +58,7 @@ describe('packaging: one kernel', () => {
     // The dev copy we test against is the framework new apps get (npm `latest`), so tests see
     // what apps run (the 2026-11-30 skeleton regression passed here on an older copy); the compat
     // range matches the peer.
-    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.5.6')
+    expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.5.8')
     expect(pkg.strutvane?.compat).toBe('^0.5.6')
   })
 
