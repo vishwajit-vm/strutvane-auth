@@ -554,6 +554,52 @@ describe('provider hardening (attack classes)', () => {
     )
   })
 
+  // acceptance A-05 (framework#127): the refusal was a bare 403 `forbidden`; now it says why and
+  // how to fix it, without trusting any origin it did not trust before.
+  test('an untrusted origin is a 403 origin_not_trusted problem that names APP_URL', async () => {
+    const { send } = await boot()
+    const cases: Record<string, string>[] = [
+      // A page on the loopback alias calling APP_URL's address (http://localhost:3000) is cross-origin.
+      { origin: 'http://127.0.0.1:3000' },
+      { origin: 'http://localhost:3100' },
+      { origin: 'https://evil.example' },
+      { origin: 'null' },
+      { 'sec-fetch-site': 'cross-site' },
+    ]
+    for (const headers of cases) {
+      const { response } = await send('POST', '/api/auth/sign-in', {
+        body: signIn(ADMIN_PASSWORD),
+        headers,
+      })
+      expect(response?.status).toBe(403)
+      expect(response?.headers.get('content-type')).toBe('application/problem+json')
+      const problem = (await response?.json()) as Record<string, unknown>
+      expect(problem['code']).toBe('origin_not_trusted')
+      expect(problem['title']).toBe('This address is not trusted for this request')
+      expect(problem['detail']).toContain('http://localhost:3000')
+      expect(problem['detail']).toContain('APP_URL')
+      expect(problem['detail']).toContain('trustedOrigins')
+      // The request's own Origin is never echoed back.
+      expect(String(problem['detail'])).not.toContain('evil.example')
+      expect(String(problem['detail'])).not.toContain('127.0.0.1')
+    }
+    const same = await send('POST', '/api/auth/sign-in', {
+      body: signIn(ADMIN_PASSWORD),
+      headers: { origin: 'http://localhost:3000' },
+    })
+    expect(same.response?.status).toBe(200)
+    // A page and API on one address pass whatever the spelling: the request's own origin.
+    const { raw } = await boot()
+    const own = await raw(
+      new Request('http://127.0.0.1:3000/api/auth/sign-in', {
+        method: 'POST',
+        headers: { origin: 'http://127.0.0.1:3000', 'content-type': 'application/json' },
+        body: signIn(ADMIN_PASSWORD),
+      }),
+    )
+    expect(own.response?.status).toBe(200)
+  })
+
   test('JSON endpoints require application/json (no text/plain form posts)', async () => {
     const { raw } = await boot()
     const form = await raw(

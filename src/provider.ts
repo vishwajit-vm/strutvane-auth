@@ -265,14 +265,23 @@ const originOf = (url: string): string | undefined => {
  * Refuse cross-site calls to state-changing endpoints (defence in depth, on top of `SameSite=Lax`
  * cookies and the JSON content type). Requests without `Origin` and `Sec-Fetch-Site` (non-browser
  * clients) pass: they carry no ambient browser credentials.
+ *
+ * The refusal is 403 `origin_not_trusted` whose detail names `APP_URL`'s origin (`appOrigin`,
+ * the app's own public address) and the two fixes, never the request's `Origin` (framework#127,
+ * acceptance A-05: a bare `forbidden` left people guessing). Exactly the same origins pass as
+ * before: `APP_URL`'s, the request's own (the address the browser posted to, so a page and API on
+ * one address always work) and `trustedOrigins`. A page on one address calling the API at another
+ * spelling (`http://127.0.0.1:3000` → `http://localhost:3000`) is cross-origin to the browser and
+ * stays refused: no loopback alias is trusted implicitly (list it in `trustedOrigins` to use it).
  */
-function assertSameSite(request: Request, trusted: ReadonlySet<string>): void {
-  if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site')
-    throw new StrutvaneError('forbidden', { status: 403 })
+function assertSameSite(request: Request, trusted: ReadonlySet<string>, appOrigin: string): void {
+  const refuse = () =>
+    new StrutvaneError('origin_not_trusted', { status: 403, params: { appOrigin } })
+  if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') throw refuse()
   const origin = request.headers.get('origin')
   if (origin === null) return
   if (origin === originOf(request.url) || trusted.has(origin)) return
-  throw new StrutvaneError('forbidden', { status: 403 })
+  throw refuse()
 }
 
 const json = (body: unknown, status: number, headers: Headers): Response => {
@@ -504,6 +513,11 @@ export function createAuthProvider(): Provider {
       const testing = section<{ env?: string }>(app, 'app')?.env === 'testing'
       // The same mailer and event sink the operator commands use (identity/app-ports.ts).
       const { mailer, events } = identityPorts(app, logger)
+      // APP_URL's origin, named in the origin refusal's public detail (its fix). Never the raw
+      // setting: an unparseable APP_URL (perhaps holding a credential) stops the boot instead.
+      const appOrigin = originOf(appUrl)
+      if (appOrigin === undefined)
+        throw new TypeError('Invalid APP_URL: it must be an absolute http(s) URL')
       const trustedOrigins = new Set<string>()
       for (const o of [appUrl, ...(cfg.trustedOrigins ?? [])]) {
         const origin = originOf(o)
@@ -723,7 +737,7 @@ export function createAuthProvider(): Provider {
             try {
               const route = `${p.request.method} ${url.pathname.slice(base.length)}`
               if (p.request.method !== 'GET' && p.request.method !== 'HEAD')
-                assertSameSite(p.request, trustedOrigins)
+                assertSameSite(p.request, trustedOrigins, appOrigin)
               const members =
                 tenancy?.enabled === true ? MEMBERS.exec(url.pathname.slice(base.length)) : null
               if (members)

@@ -20,6 +20,7 @@
 import {
   type ErrorRegistry,
   fieldErrorsFrom,
+  formatMessage,
   type Messages,
   negotiateLocale,
   renderIssues,
@@ -27,6 +28,7 @@ import {
   toProblem,
 } from '@strutvane/framework/core'
 import { AuthError } from '../engine/errors.ts'
+import { AUTH_ERROR_DETAILS } from '../errors.ts'
 
 /** What a rendered answer is made from. */
 export interface ProblemContext {
@@ -113,6 +115,12 @@ export function createProblemRenderer(options: {
         ...(context.requestId !== undefined ? { traceId: context.requestId } : {}),
         ...(instance !== undefined ? { instance } : {}),
       }),
+    }
+    // Auth's own English detail when no catalog gave one (the app's catalog always wins).
+    if (problem['detail'] === undefined && Object.hasOwn(AUTH_ERROR_DETAILS, base.code)) {
+      const template = AUTH_ERROR_DETAILS[base.code]
+      if (template !== undefined)
+        problem = { ...problem, detail: formatMessage(template, base.params).text }
     }
     if (isAuthError(error) && error.issues.length > 0) {
       const lookup = locale !== undefined ? { locale } : {}
