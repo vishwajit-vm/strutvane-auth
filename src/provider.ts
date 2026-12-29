@@ -265,14 +265,21 @@ const originOf = (url: string): string | undefined => {
  * Refuse cross-site calls to state-changing endpoints (defence in depth, on top of `SameSite=Lax`
  * cookies and the JSON content type). Requests without `Origin` and `Sec-Fetch-Site` (non-browser
  * clients) pass: they carry no ambient browser credentials.
+ *
+ * The refusal is 403 `origin_not_trusted` whose detail names `APP_URL`'s origin (`appOrigin`,
+ * the app's own public address) and the two fixes, never the request's `Origin` (framework#127,
+ * acceptance A-05: a bare `forbidden` left people on `http://127.0.0.1:3000` guessing). Exactly the
+ * same origins pass as before: the loopback spellings of `APP_URL` are distinct origins to the
+ * browser, so they are not trusted implicitly (list one in `trustedOrigins` to use it).
  */
-function assertSameSite(request: Request, trusted: ReadonlySet<string>): void {
-  if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site')
-    throw new StrutvaneError('forbidden', { status: 403 })
+function assertSameSite(request: Request, trusted: ReadonlySet<string>, appOrigin: string): void {
+  const refuse = () =>
+    new StrutvaneError('origin_not_trusted', { status: 403, params: { appOrigin } })
+  if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') throw refuse()
   const origin = request.headers.get('origin')
   if (origin === null) return
   if (origin === originOf(request.url) || trusted.has(origin)) return
-  throw new StrutvaneError('forbidden', { status: 403 })
+  throw refuse()
 }
 
 const json = (body: unknown, status: number, headers: Headers): Response => {
@@ -504,6 +511,8 @@ export function createAuthProvider(): Provider {
       const testing = section<{ env?: string }>(app, 'app')?.env === 'testing'
       // The same mailer and event sink the operator commands use (identity/app-ports.ts).
       const { mailer, events } = identityPorts(app, logger)
+      // APP_URL's origin, named in the origin refusal's detail (its fix); checked like the others.
+      const appOrigin = originOf(appUrl) ?? appUrl
       const trustedOrigins = new Set<string>()
       for (const o of [appUrl, ...(cfg.trustedOrigins ?? [])]) {
         const origin = originOf(o)
@@ -723,7 +732,7 @@ export function createAuthProvider(): Provider {
             try {
               const route = `${p.request.method} ${url.pathname.slice(base.length)}`
               if (p.request.method !== 'GET' && p.request.method !== 'HEAD')
-                assertSameSite(p.request, trustedOrigins)
+                assertSameSite(p.request, trustedOrigins, appOrigin)
               const members =
                 tenancy?.enabled === true ? MEMBERS.exec(url.pathname.slice(base.length)) : null
               if (members)

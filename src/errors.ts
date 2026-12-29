@@ -55,11 +55,31 @@ export const AUTH_ERRORS: readonly ErrorDefinition[] = Object.freeze(
       ['password_confirmation_required', 423, 'Confirm your password to continue'],
       ['last_admin', 409, 'A team needs at least one owner'],
       ['last_sign_in_method', 409, 'Add another way to sign in before removing this one'],
+      // A cookie-carrying write from a page at another address (framework#127, acceptance A-05).
+      ['origin_not_trusted', 403, 'This address is not trusted for this request'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/auth' }),
   ),
 )
+
+/**
+ * Auth's English `detail` for its own codes: the catalog fallback that says how to fix the
+ * problem (RFC-0003). The app's catalog wins: an `errors.<code>.detail` key there (any locale) is
+ * rendered by the framework instead, so these can be translated or reworded without code. Params
+ * are the error's own (`{appOrigin}`); a template never contains request input.
+ *
+ * Why `origin_not_trusted` needs one: the refusal used to be a bare `forbidden` ("You don't have
+ * permission to do this."), and people who opened `http://127.0.0.1:3000` for an app whose
+ * `APP_URL` is `http://localhost:3000` had no way to tell that the address was the cause.
+ *
+ * @example
+ * AUTH_ERROR_DETAILS['origin_not_trusted'] // 'This request came from a page at another address …'
+ */
+export const AUTH_ERROR_DETAILS: Readonly<Record<string, string>> = Object.freeze({
+  origin_not_trusted:
+    'This request came from a page at another address than this app, so it was refused (cross-site request protection). Open the app at {appOrigin} (APP_URL) and try again. To use another address, set APP_URL in .env to it, or add it to trustedOrigins in config/auth.ts.',
+})
 
 /**
  * A filter failed the shared validation gate (unknown field, wrong value type, ordering on a

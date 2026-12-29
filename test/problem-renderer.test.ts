@@ -48,6 +48,39 @@ describe('createProblemRenderer', () => {
     expect(body['type']).not.toBe('about:blank')
   })
 
+  test("origin_not_trusted: auth's English detail with its params; the app catalog wins (A-05)", async () => {
+    const error = () =>
+      new StrutvaneError('origin_not_trusted', {
+        status: 403,
+        params: { appOrigin: 'http://localhost:3000' },
+      })
+    const fallback = createProblemRenderer({ registry: registry() })
+    const body = (await fallback(error(), { request: request('/api/auth/sign-in') }).json()) as {
+      detail?: string
+    }
+    expect(body.detail).toContain('Open the app at http://localhost:3000 (APP_URL)')
+    expect(body.detail).not.toContain('{appOrigin}')
+    // A bare core app (no registry, no catalogs) still gets the detail.
+    const bare = (await createProblemRenderer({})(error(), { request: request() }).json()) as {
+      detail?: string
+    }
+    expect(bare.detail).toContain('http://localhost:3000')
+    // The app's own catalog replaces it (RFC-0003 layering), in any wording or language.
+    const messages = createMessages({
+      app: [
+        defineMessages('en', { 'errors.origin_not_trusted.detail': 'Use {appOrigin} instead.' }),
+      ],
+    })
+    const own = createProblemRenderer({ registry: registry(), messages })
+    const overridden = (await own(error(), { request: request() }).json()) as { detail?: string }
+    expect(overridden.detail).toBe('Use http://localhost:3000 instead.')
+    // Codes without an auth detail keep having none.
+    const plain = (await fallback(new AuthError('last_admin'), { request: request() }).json()) as {
+      detail?: string
+    }
+    expect(plain.detail).toBeUndefined()
+  })
+
   test('every engine code auth answers with has a registered title of its own', () => {
     const r = registry()
     for (const code of [
