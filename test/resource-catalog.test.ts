@@ -389,6 +389,39 @@ describe('createPermissionProvider with a catalog', () => {
     expect((await provider.can(inTeam(['owner']), 'invoice.view')).allowed).toBe(false)
   })
 
+  // strutvane-auth#51 (acceptance A-09): team roles read shared reference tables (`{ global: true }`
+  // categories, tags) through EXACT grants, the deliberate opt-in the wildcard bound leaves open.
+  // Reading only: writes to shared data stay with platform roles, and other tables stay closed.
+  it('exact read grants let team roles read a global table, list and record, and nothing more', async () => {
+    const shared = createPermissionProvider([], {
+      roles: {
+        roles: {
+          owner: { scope: 'tenant', permissions: ['*', 'setting.viewAny', 'setting.view'] },
+          member: {
+            scope: 'tenant',
+            permissions: ['*.viewAny', '*.view', 'setting.viewAny', 'setting.view'],
+          },
+        },
+      },
+      catalog: catalogOf(PROJECT, SETTING, { ...SETTING, type: 'country', table: 'countries' }),
+    })
+    const record = { type: 'setting', id: '1', record: { id: 1, key: 'currency' } }
+    for (const roles of [['owner'], ['member']]) {
+      const who = inTeam(roles)
+      expect((await shared.can(who, 'setting.viewAny')).allowed, String(roles)).toBe(true)
+      expect((await shared.can(who, 'setting.view', record)).allowed, String(roles)).toBe(true)
+      expect(await shared.filterFor(who, 'setting.view', 'setting')).toEqual({ op: 'true' })
+      // No write reaches shared data through the read grants or the tenant wildcard.
+      for (const ability of ['create', 'update', 'delete'])
+        expect((await shared.can(who, `setting.${ability}`, record)).allowed, ability).toBe(false)
+      // Another global table without its own exact grant stays closed (the bound still holds).
+      expect((await shared.can(who, 'country.viewAny')).allowed).toBe(false)
+      expect(await shared.filterFor(who, 'country.view', 'country')).toEqual({ op: 'false' })
+    }
+    // Tenant-scoped grants never leave the team: the same user outside a team gets nothing.
+    expect((await shared.can(actor(['member']), 'setting.viewAny')).allowed).toBe(false)
+  })
+
   it('a tenant column that the description does not list (or of another type) never counts', async () => {
     const bogus = providerWith(
       catalogOf(

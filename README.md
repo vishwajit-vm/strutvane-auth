@@ -115,6 +115,18 @@ In an app, write `config/auth.ts` with `defineAuthConfig` (typed, unknown keys a
 
 Where nothing is bound under the token (the framework's v1 runtime), nothing changes: such resources have no known columns, so tenant wildcards and `own` grants on them fail closed.
 
+**Shared tables in a teams app (`{ global: true }`, #51).** Categories, tags or countries every team reads have no tenant column, so they are platform-wide and no team-role wildcard reaches them: with only `'*'` / `'*.viewAny'` / `'*.view'`, a team member gets 403 on `GET /api/categories`, on `?include=category`, and 422 "The selected Category id does not exist." when creating a product that references one. That is deliberate: anyone can create a team and become its `owner`, so a wildcard must never open shared data, which every team sees, to writes. Grant reading by exact name instead, per shared table, to the team roles that need it:
+
+```ts
+// config/auth.ts (teams app, generatedResources: 'role-map')
+roles: {
+  owner: { scope: 'tenant', permissions: ['*', 'category.viewAny', 'category.view', 'tag.viewAny', 'tag.view'] },
+  member: { scope: 'tenant', permissions: ['*.viewAny', '*.view', 'category.viewAny', 'category.view', 'tag.viewAny', 'tag.view'] },
+},
+```
+
+The exact grants count inside the team only, never outside it, and give reading only: creating, changing or deleting shared rows stays with platform roles (`admin`). A policy file is the other way: `node strut make:policy Category` writes one where every signed-in user may read and only admins write (the shared table keeps the `default` template in a teams app). `node strut permissions` shows what each role gets.
+
 ## Tenancy with row-level security
 
 ```ts
