@@ -49,7 +49,7 @@ their team: a behaviour change for existing apps, see "Decisions to confirm").
   duplicate not swallowed, un-migrated fallback for putMember/createTeam.
 - `test/integration/mysql-identity.test.ts` (MySQL 8.4 + MariaDB 11.4): forced collision, same-seq
   re-creation, parallel ensure on 6 connections, parallel first inserts.
-- `test/integration/postgres-store.test.ts` (real PostgreSQL 18): parallel ensure on 4 instances,
+- `test/integration/postgres-store.test.ts` (real PostgreSQL 18): parallel ensure on 2 instances (8 connections),
   parallel first inserts of one member (one row, one id, kept by role changes).
 - Security review (security-reviewer agent, 2026-12-29, on the uncommitted diff): no critical,
   high or medium. Fixed: real-Postgres race tests (L1), MySQL `createTeam` reports a repeated
