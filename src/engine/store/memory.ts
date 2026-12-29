@@ -27,6 +27,7 @@ import type {
   WaysIn,
 } from '../ports/store.ts'
 import { wayIn } from './impact.ts'
+import { newMembershipId } from './membership-id.ts'
 import { sessionMethodReader } from './session-method.ts'
 import { byUserId } from './user-order.ts'
 
@@ -64,12 +65,32 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
   const tokens = new Map<string, TokenRecord>()
   const teams = new Map<string, TeamRecord>()
   const members = new Map<string, MemberRecord>()
-  // `team_members.seq`: a new row gets the next number; a role change keeps it (as in SQL).
+  // `team_members.seq` and `membership_id` (auth#32), as in SQL: a new row gets the next number and
+  // a new random id; a role change keeps both. A made id that repeats another row's is refused
+  // like the SQL unique index refuses it, and nothing is written.
   let memberSeq = 0
-  const withSeq = (m: MemberRecord): MemberRecord => {
+  const withIds = (m: MemberRecord): MemberRecord => {
     const existing = members.get(mKey(m.teamId, m.userId))
     memberSeq++
-    return { ...m, seq: existing?.seq ?? memberSeq }
+    if (existing && typeof existing.membershipId === 'string')
+      return {
+        teamId: m.teamId,
+        userId: m.userId,
+        role: m.role,
+        seq: existing.seq,
+        membershipId: existing.membershipId,
+      }
+    const membershipId = newMembershipId()
+    for (const other of members.values())
+      if (other.membershipId === membershipId)
+        throw new Error('duplicate membership id (team_members.membership_id is unique)')
+    return {
+      teamId: m.teamId,
+      userId: m.userId,
+      role: m.role,
+      seq: existing?.seq ?? memberSeq,
+      membershipId,
+    }
   }
   const invitations = new Map<string, InvitationRecord>()
   /** The last-owner guarded role change; synchronous between the check and the write. */
@@ -231,7 +252,9 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
     },
 
     async addToken(token) {
-      tokens.set(token.id, token)
+      // As the SQL stores: the legacy row-key binding is never written (auth#32).
+      const { teamMemberSeq: _legacy, ...row } = token
+      tokens.set(token.id, row)
     },
     async findTokenByDigest(digest) {
       for (const t of tokens.values()) if (t.digest === digest) return t
@@ -302,8 +325,10 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
 
     async createTeam(team, owner) {
       if (team.slug !== null && [...teams.values()].some((t) => t.slug === team.slug)) return false
+      // The owner row first: a refused id writes neither (one transaction in SQL).
+      const row = withIds(owner)
       teams.set(team.id, team)
-      members.set(mKey(owner.teamId, owner.userId), withSeq(owner))
+      members.set(mKey(owner.teamId, owner.userId), row)
       return true
     },
     async findTeam(id) {
@@ -322,7 +347,15 @@ export function memoryAuthStore(options: MemoryAuthStoreOptions = {}): AuthStore
       return [...members.values()].filter((m) => m.userId === userId)
     },
     async putMember(member) {
-      members.set(mKey(member.teamId, member.userId), withSeq(member))
+      members.set(mKey(member.teamId, member.userId), withIds(member))
+    },
+    async ensureMembershipId(teamId, userId) {
+      const m = members.get(mKey(teamId, userId))
+      if (!m) return undefined
+      if (typeof m.membershipId === 'string') return m.membershipId
+      const row = withIds(m)
+      members.set(mKey(teamId, userId), row)
+      return typeof row.membershipId === 'string' ? row.membershipId : undefined
     },
     async removeMember(teamId, userId) {
       members.delete(mKey(teamId, userId))

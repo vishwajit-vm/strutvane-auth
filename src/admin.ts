@@ -39,6 +39,7 @@ import type { AuthEventSink } from './engine/ports/events.ts'
 import type { AuthMailer } from './engine/ports/mailer.ts'
 import type { CredentialImpact, WaysIn } from './engine/ports/store.ts'
 import { isMissingTokenTeamColumn } from './engine/store/columns.ts'
+import { isMissingMembershipColumn } from './engine/store/membership-id.ts'
 import { appDatabaseSettings } from './identity/app-database.ts'
 import {
   type AppDatabaseSection,
@@ -643,7 +644,7 @@ export async function openIdentityAdmin(
           team: team === null ? null : Object.freeze(team),
         })
       } catch (error) {
-        if (team !== null && isMissingTokenTeamColumn(error))
+        if (team !== null && (isMissingTokenTeamColumn(error) || isMissingMembershipColumn(error)))
           throw new IdentityAdminError('validation_failed', passwordMessage('token_team_migration'))
         throw refusedToken(error, config, { email: user.email, team: input.team ?? '' })
       }
@@ -754,16 +755,18 @@ function refusedToken(
   const issues = error.issues.map((i) => ({ field: i.field, code: i.code }))
   const field = issues[0]?.field
   const message =
-    field === 'team'
-      ? passwordMessage('token_team_not_member', about)
-      : field === 'name'
-        ? passwordMessage('token_invalid_name')
-        : field === 'expiresInDays'
-          ? passwordMessage('token_invalid_expiry', {
-              max: Math.floor(config.tokens.maxExpiryMs / 86_400_000),
-            })
-          : passwordMessage('token_invalid_abilities', {
-              allowed: config.tokens.abilities.join(', '),
-            })
+    field === 'team' && issues[0]?.code === 'membership_id_missing'
+      ? passwordMessage('token_team_migration')
+      : field === 'team'
+        ? passwordMessage('token_team_not_member', about)
+        : field === 'name'
+          ? passwordMessage('token_invalid_name')
+          : field === 'expiresInDays'
+            ? passwordMessage('token_invalid_expiry', {
+                max: Math.floor(config.tokens.maxExpiryMs / 86_400_000),
+              })
+            : passwordMessage('token_invalid_abilities', {
+                allowed: config.tokens.abilities.join(', '),
+              })
   return new IdentityAdminError('validation_failed', message, issues)
 }

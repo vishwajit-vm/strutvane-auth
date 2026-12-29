@@ -147,6 +147,34 @@ const CASES: readonly Case[] = [
     result: true,
   },
   {
+    name: 'putMember (auth#32): a new member is looked up and inserted again, from the start',
+    call: (s) => s.putMember({ teamId: 't1', userId: 'u2', role: 'member' }),
+    fail: 'INSERT INTO `team_members`',
+    reply: (q) => (q.startsWith('SELECT') ? { rows: [] } : { rowsAffected: 1 }),
+    statements: [
+      '1: SELECT `seq` FROM',
+      '1: INSERT INTO `team_members`',
+      '2: SELECT `seq` FROM',
+      '2: INSERT INTO `team_members`',
+    ],
+    result: undefined,
+  },
+  {
+    name: 'putMember (auth#32): a role change decides again from the row it locks',
+    call: (s) => s.putMember({ teamId: 't1', userId: 'u2', role: 'viewer' }),
+    fail: 'UPDATE `team_members` SET',
+    // Attempt 1 found the row; by attempt 2 the other writer had removed it: insert instead.
+    reply: (q, n) =>
+      q.startsWith('SELECT') ? { rows: n === 1 ? [{ seq: 4 }] : [] } : { rowsAffected: 1 },
+    statements: [
+      '1: SELECT `seq` FROM',
+      '1: UPDATE `team_members` SET',
+      '2: SELECT `seq` FROM',
+      '2: INSERT INTO `team_members`',
+    ],
+    result: undefined,
+  },
+  {
     name: 'renameTeamRole: both renames run again and only the second attempt is counted',
     call: (s) => s.renameTeamRole('editor', 'writer'),
     fail: 'UPDATE `team_invitations` SET',
@@ -241,6 +269,65 @@ describe('auth#40: the MySQL store retries every transaction a deadlock rolls ba
     })
     await expect(mysqlAuthStore(db).setUserRoles('7', ['admin'])).rejects.toBe(timeout)
     expect(attempts()).toBe(1)
+  })
+
+  it('putMember (auth#32): a duplicate key (another first insert won) runs once more and updates', async () => {
+    const statements: string[] = []
+    const { db, attempts } = scripted((q, n) => {
+      statements.push(q)
+      if (q.startsWith('SELECT')) return { rows: n === 1 ? [] : [{ seq: 9 }] }
+      if (q.startsWith('INSERT INTO `team_members`')) throw duplicate()
+      return { rowsAffected: 1 }
+    })
+    await mysqlAuthStore(db).putMember({ teamId: 't1', userId: 'u2', role: 'member' })
+    expect(attempts()).toBe(2)
+    // The update keeps a stored id and fills only a missing one, and touches the (team, user)
+    // row only: never ON DUPLICATE KEY UPDATE, which would update the row of ANY repeated key.
+    const update = statements.find((q) => q.startsWith('UPDATE')) ?? ''
+    expect(update).toContain('COALESCE(`membership_id`,')
+    expect(update).toContain('`team_id` =')
+    expect(update).toContain('`user_id` =')
+    expect(statements.some((q) => q.includes('ON DUPLICATE KEY'))).toBe(false)
+  })
+
+  it('putMember (auth#32): a second duplicate key is not swallowed (fail closed)', async () => {
+    const { db, attempts } = scripted((q) => {
+      if (q.startsWith('SELECT')) return { rows: [] }
+      if (q.startsWith('INSERT')) throw duplicate()
+      return { rowsAffected: 1 }
+    })
+    await expect(
+      mysqlAuthStore(db).putMember({ teamId: 't1', userId: 'u2', role: 'member' }),
+    ).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' })
+    expect(attempts()).toBe(2)
+  })
+
+  it('putMember / createTeam (auth#32): without the membership_id column, written again without it', async () => {
+    const missing = () =>
+      Object.assign(new Error("Unknown column 'membership_id' in 'field list'"), {
+        code: 'ER_BAD_FIELD_ERROR',
+        errno: 1054,
+      })
+    const inserts: string[] = []
+    const warnings: string[] = []
+    const { db } = scripted((q) => {
+      if (q.startsWith('SELECT')) return { rows: [] }
+      if (q.startsWith('INSERT INTO `team_members`')) {
+        inserts.push(q)
+        if (q.includes('membership_id')) throw missing()
+      }
+      return { rowsAffected: 1 }
+    })
+    const store = mysqlAuthStore(db, { logger: { warn: (m) => warnings.push(m) } })
+    await store.putMember({ teamId: 't1', userId: 'u2', role: 'member' })
+    expect(
+      await store.createTeam(
+        { id: 't2', name: 'T', slug: null, personal: false, createdAt: 1 },
+        { teamId: 't2', userId: 'u1', role: 'owner' },
+      ),
+    ).toBe(true)
+    expect(inserts.map((q) => q.includes('membership_id'))).toEqual([true, false, true, false])
+    expect(warnings).toHaveLength(1)
   })
 
   it('createTeam: a retry that finds the id taken (the other writer won) answers false', async () => {

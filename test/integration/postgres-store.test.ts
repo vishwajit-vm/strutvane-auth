@@ -482,3 +482,50 @@ describe('test pools (helpers): nothing of ours is open when a database is dropp
     )
   })
 })
+
+describe('PostgreSQL store on a real server: membership ids (auth#32)', () => {
+  const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+  it('parallel ensureMembershipId on four instances: one id stored, every caller answers it', async () => {
+    const teamId = 'mid-ensure'
+    expect(
+      await store.createTeam(
+        { id: teamId, name: teamId, slug: null, personal: false, createdAt: START },
+        { teamId, userId: 'mid-a', role: 'owner' },
+      ),
+    ).toBe(true)
+    await store.putMember({ teamId, userId: 'mid-b', role: 'member' })
+    // A membership made before the migration: no id yet.
+    await db.admin.query(
+      'UPDATE team_members SET membership_id = NULL WHERE team_id = $1 AND user_id = $2',
+      [teamId, 'mid-b'],
+    )
+    const stores = [instance(), instance(), instance(), instance()]
+    const ids = await Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        stores[i % stores.length]?.ensureMembershipId?.(teamId, 'mid-b'),
+      ),
+    )
+    const stored = (await store.findMember(teamId, 'mid-b'))?.membershipId
+    expect(stored).toMatch(UUID_V4)
+    expect(new Set(ids)).toEqual(new Set([stored]))
+  })
+
+  it('parallel first inserts of one member on four instances: one row, one id, kept by role changes', async () => {
+    const teamId = 'mid-put'
+    expect(
+      await store.createTeam(
+        { id: teamId, name: teamId, slug: null, personal: false, createdAt: START },
+        { teamId, userId: 'mid-a', role: 'owner' },
+      ),
+    ).toBe(true)
+    const stores = [instance(), instance(), instance(), instance()]
+    await Promise.all(stores.map((s, i) => s.putMember({ teamId, userId: 'mid-b', role: `r${i}` })))
+    const rows = (await store.listMembers(teamId)).filter((m) => m.userId === 'mid-b')
+    expect(rows).toHaveLength(1)
+    const first = rows[0]?.membershipId
+    expect(first).toMatch(UUID_V4)
+    await Promise.all(stores.map((s, i) => s.putMember({ teamId, userId: 'mid-b', role: `x${i}` })))
+    expect((await store.findMember(teamId, 'mid-b'))?.membershipId).toBe(first)
+  })
+})

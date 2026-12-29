@@ -65,6 +65,14 @@ import {
 } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
+import {
+  MEMBERSHIP_ID_COLUMN,
+  membershipIdMissingWarning,
+  membershipIdOf,
+  newMembershipId,
+  TOKEN_MEMBERSHIP_COLUMN,
+  withMembershipColumn,
+} from './membership-id.ts'
 import { retryOnConflict } from './retry.ts'
 import {
   methodToStore,
@@ -335,6 +343,7 @@ const toToken = (r: PostgresRow): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMembershipId: membershipIdOf(r[TOKEN_MEMBERSHIP_COLUMN]),
   teamMemberSeq: seqOf(r['team_member_seq']),
   credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
@@ -351,6 +360,7 @@ const toMember = (r: PostgresRow): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  membershipId: membershipIdOf(r[MEMBERSHIP_ID_COLUMN]),
   seq: seqOf(r['seq']) ?? undefined,
 })
 
@@ -441,6 +451,7 @@ export function postgresAuthStore(
 ): AuthStore {
   const methodOf = sessionMethodReader('postgres', options.logger)
   const warnEpochMissing = epochMissingWarning(options.logger)
+  const warnMembershipMissing = membershipIdMissingWarning(options.logger)
   const toSessionRow = (r: PostgresRow): SessionRecord => toSession(r, methodOf)
   const one = async (sql: string, values: readonly unknown[]): Promise<PostgresRow | undefined> =>
     (await db.query(sql, values)).rows[0]
@@ -824,11 +835,12 @@ export function postgresAuthStore(
         t.lastUsedAt,
         t.expiresAt,
       ]
-      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
-      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      // The team columns only for a bound token (an app that has not migrated has no columns),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration). A bound token
+      // records its membership id (auth#32), never the row key.
       if (t.teamId) {
-        columns.push('team_id', 'team_member_seq')
-        values.push(t.teamId, t.teamMemberSeq ?? null)
+        columns.push('team_id', TOKEN_MEMBERSHIP_COLUMN)
+        values.push(t.teamId, t.teamMembershipId ?? null)
       }
       if ((t.credentialsEpoch ?? 0) > 0) {
         columns.push(EPOCH_COLUMN)
@@ -893,20 +905,31 @@ export function postgresAuthStore(
     },
 
     async createTeam(team, owner) {
-      return db.transaction(async (tx) => {
-        const inserted = await tx.query(
-          `INSERT INTO teams (id, name, slug, personal, created_at) VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT DO NOTHING RETURNING 1`,
-          [team.id, team.name, team.slug, team.personal, team.createdAt],
-        )
-        if (inserted.rows.length !== 1) return false
-        await tx.query('INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)', [
-          owner.teamId,
-          owner.userId,
-          owner.role,
-        ])
-        return true
-      })
+      // Without the auth#32 column the first attempt's transaction rolls back as a whole and the
+      // second one writes the owner row without a membership id.
+      return withMembershipColumn(
+        (withId) =>
+          db.transaction(async (tx) => {
+            const inserted = await tx.query(
+              `INSERT INTO teams (id, name, slug, personal, created_at) VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT DO NOTHING RETURNING 1`,
+              [team.id, team.name, team.slug, team.personal, team.createdAt],
+            )
+            if (inserted.rows.length !== 1) return false
+            if (withId)
+              await tx.query(
+                'INSERT INTO team_members (team_id, user_id, role, membership_id) VALUES ($1, $2, $3, $4)',
+                [owner.teamId, owner.userId, owner.role, newMembershipId()],
+              )
+            else
+              await tx.query(
+                'INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)',
+                [owner.teamId, owner.userId, owner.role],
+              )
+            return true
+          }),
+        warnMembershipMissing,
+      )
     },
     async findTeam(id) {
       const row = await one('SELECT * FROM teams WHERE id = $1', [id])
@@ -934,11 +957,35 @@ export function postgresAuthStore(
       ).map(toMember)
     },
     async putMember(m) {
-      await db.query(
-        `INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)
-         ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
-        [m.teamId, m.userId, m.role],
+      await withMembershipColumn(async (withId) => {
+        if (!withId) {
+          await db.query(
+            `INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)
+             ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+            [m.teamId, m.userId, m.role],
+          )
+          return
+        }
+        // The conflict target is the (team, user) key only: a repeated membership id is a unique
+        // violation (an error), never an update of another row. An existing row keeps its id, or
+        // gets this one if it had none.
+        await db.query(
+          `INSERT INTO team_members (team_id, user_id, role, membership_id) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role,
+             membership_id = COALESCE(team_members.membership_id, EXCLUDED.membership_id)`,
+          [m.teamId, m.userId, m.role, newMembershipId()],
+        )
+      }, warnMembershipMissing)
+    },
+    async ensureMembershipId(teamId, userId) {
+      // One statement: the row lock makes a concurrent caller wait, then re-read the row, so
+      // every caller answers the id stored first.
+      const row = await one(
+        `UPDATE team_members SET membership_id = COALESCE(membership_id, $3)
+         WHERE team_id = $1 AND user_id = $2 RETURNING membership_id`,
+        [teamId, userId, newMembershipId()],
       )
+      return row ? (membershipIdOf(row[MEMBERSHIP_ID_COLUMN]) ?? undefined) : undefined
     },
     async removeMember(teamId, userId) {
       await db.query('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [

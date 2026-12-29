@@ -11,6 +11,7 @@ import { sessionMethodReader } from '../../src/engine/store/session-method.ts'
 import { sqliteAuthStore, sqliteCounterStore } from '../../src/engine/store/sqlite.ts'
 import { sqliteWithAuthSchema } from '../support/auth-schema.ts'
 import {
+  MEMBERSHIP_A,
   removeKeeping,
   session,
   storeContract,
@@ -57,7 +58,7 @@ describe('B-19: removing a member and its team-bound tokens is one transaction (
     lastUsedAt: null,
     expiresAt: null,
     teamId: UUID_1,
-    teamMemberSeq: 1,
+    teamMembershipId: MEMBERSHIP_A,
   }
   /** A team owned by u1, u2 a member holding one token bound to it. */
   const seed = async (s: AuthStore) => {

@@ -21,6 +21,11 @@ import { START } from '../engine/helpers/harness.ts'
 
 /** A user id proposal (the SQL stores use their own integer key instead). */
 export const UUID_1 = '00000000-0000-4000-8000-000000000001'
+/** A membership id as a store makes one (a lowercase version 4 UUID), for token rows (auth#32). */
+export const MEMBERSHIP_A: string = '6f1c3a52-8d0e-4b7a-9c21-5e4f3a2b1c0d'
+/** What every membership id a store makes looks like. */
+export const UUID_V4: RegExp =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 /** A user row with nothing set. */
 export const user = (id: string, email: string): UserRecord => ({
@@ -293,9 +298,13 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
       id: 't-team',
       digest: 'd-team',
       teamId: UUID_1,
+      teamMembershipId: MEMBERSHIP_A,
+      // Legacy (0.5.3 to 0.5.7): never written any more, so it reads back as nothing.
       teamMemberSeq: 42,
     })
-    expect((await s.findTokenByDigest('d-team'))?.teamMemberSeq).toBe(42)
+    expect((await s.findTokenByDigest('d-team'))?.teamMembershipId).toBe(MEMBERSHIP_A)
+    expect((await s.findTokenByDigest('d-team'))?.teamMemberSeq ?? null).toBeNull()
+    expect((await s.findTokenByDigest('d-free'))?.teamMembershipId ?? null).toBeNull()
     expect((await s.findTokenByDigest('d-free'))?.teamMemberSeq ?? null).toBeNull()
     expect((await s.findTokenByDigest('d-free'))?.teamId ?? null).toBeNull()
     expect((await s.findTokenByDigest('d-null'))?.teamId ?? null).toBeNull()
@@ -325,7 +334,7 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
       createdAt: 1,
       lastUsedAt: null,
       expiresAt: null,
-      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+      ...(teamId ? { teamId, teamMembershipId: MEMBERSHIP_A } : {}),
     })
     await s.addToken(token('a', 'u2', UUID_1))
     await s.addToken(token('b', 'u2', OTHER_TEAM))
@@ -357,7 +366,7 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
       createdAt: 1,
       lastUsedAt: null,
       expiresAt: null,
-      ...(teamId ? { teamId, teamMemberSeq: 1 } : {}),
+      ...(teamId ? { teamId, teamMembershipId: MEMBERSHIP_A } : {}),
     })
     const OTHER_TEAM = '00000000-0000-4000-8000-000000000002'
     await s.addToken(token('a', 'u1', UUID_1))
@@ -370,24 +379,58 @@ export function storeContract(make: () => AuthStore | Promise<AuthStore>): void 
     expect((await s.listTokens('u2')).map((t) => t.id)).toEqual(['d'])
   })
 
-  it('B-19: a membership keeps its seq through role changes; removed and added back, it gets a new one', async () => {
+  it('auth#32: a membership keeps its random id through role changes; removed and added back, it gets a new one', async () => {
     const s = await make()
     const team = { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 }
     await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
     await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
-    const first = (await s.findMember(UUID_1, 'u2'))?.seq
-    expect(typeof first).toBe('number')
-    expect((await s.findMember(UUID_1, 'u1'))?.seq).not.toBe(first)
+    const owner = (await s.findMember(UUID_1, 'u1'))?.membershipId
+    const first = (await s.findMember(UUID_1, 'u2'))?.membershipId
+    expect(owner).toMatch(UUID_V4)
+    expect(first).toMatch(UUID_V4)
+    expect(owner).not.toBe(first)
+    // Every way a role changes keeps the id.
     await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'viewer' })
     expect(await s.changeMemberRole(UUID_1, 'u2', 'owner')).toBe('ok')
-    expect((await s.findMember(UUID_1, 'u2'))?.seq).toBe(first)
-    expect((await s.listMembers(UUID_1)).find((m) => m.userId === 'u2')?.seq).toBe(first)
-    expect((await s.listUserTeams('u2'))[0]?.seq).toBe(first)
+    expect(await s.renameTeamRole('owner', 'admin')).toBeGreaterThan(0)
+    expect((await s.findMember(UUID_1, 'u2'))?.membershipId).toBe(first)
+    expect((await s.listMembers(UUID_1)).find((m) => m.userId === 'u2')?.membershipId).toBe(first)
+    expect((await s.listUserTeams('u2'))[0]?.membershipId).toBe(first)
+    expect((await s.findMember(UUID_1, 'u1'))?.membershipId).toBe(owner)
+    // A caller can never choose the id: the store makes it.
+    await s.putMember({ teamId: UUID_1, userId: 'u3', role: 'member', membershipId: first })
+    const third = (await s.findMember(UUID_1, 'u3'))?.membershipId
+    expect(third).toMatch(UUID_V4)
+    expect(third).not.toBe(first)
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member', membershipId: third })
+    expect((await s.findMember(UUID_1, 'u2'))?.membershipId).toBe(first)
+    // Removed (either way) and added back: a new id, never one seen before.
+    const seen = new Set([owner, first, third])
     await s.removeMember(UUID_1, 'u2')
     await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
-    const again = (await s.findMember(UUID_1, 'u2'))?.seq
-    expect(typeof again).toBe('number')
-    expect(again).not.toBe(first)
+    const again = (await s.findMember(UUID_1, 'u2'))?.membershipId
+    expect(again).toMatch(UUID_V4)
+    expect(seen.has(again)).toBe(false)
+    seen.add(again)
+    expect(await s.removeMemberWithTokens(UUID_1, 'u2')).toBe('ok')
+    await s.putMember({ teamId: UUID_1, userId: 'u2', role: 'member' })
+    const fourth = (await s.findMember(UUID_1, 'u2'))?.membershipId
+    expect(fourth).toMatch(UUID_V4)
+    expect(seen.has(fourth)).toBe(false)
+  })
+
+  it('auth#32: ensureMembershipId answers the stored id, and nothing for a non-member', async () => {
+    const s = await make()
+    const team = { id: UUID_1, name: 'Acme', slug: 'acme', personal: false, createdAt: 1 }
+    await s.createTeam(team, { teamId: UUID_1, userId: 'u1', role: 'owner' })
+    const stored = (await s.findMember(UUID_1, 'u1'))?.membershipId
+    expect(await s.ensureMembershipId?.(UUID_1, 'u1')).toBe(stored)
+    expect(await s.ensureMembershipId?.(UUID_1, 'u1')).toBe(stored)
+    expect(await s.ensureMembershipId?.(UUID_1, 'nobody')).toBeUndefined()
+    expect(
+      await s.ensureMembershipId?.('00000000-0000-4000-8000-000000000009', 'u1'),
+    ).toBeUndefined()
+    expect(await s.findMember(UUID_1, 'nobody')).toBeUndefined()
   })
 
   it('team slugs are unique: a taken slug creates nothing and resolves false', async () => {
