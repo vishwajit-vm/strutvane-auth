@@ -11,6 +11,8 @@
 
 </div>
 
+**npm:** [`@strutvane/auth`](https://www.npmjs.com/package/@strutvane/auth) · **Changelog:** [CHANGELOG.md](CHANGELOG.md) · **Docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
+
 > [!NOTE]
 > **Status: released on npm in plain 0.x versions (0.5.0, 0.5.1, …), on the 0.5 core train with `@strutvane/framework` 0.5; the API can still change before 1.0. The native identity engine ([ADR-0023](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0023-native-identity-engine-default.md)), authorization, tenancy and audit are implemented, tested and on npm.** It follows [ADR-0007](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0007-tenancy-rls-enforcement-rules.md) (tenancy) and [ADR-0008](https://github.com/vishwajit-vm/strutvane/blob/main/docs/adr/0008-policy-predicates-two-valued-semantics.md) (policy semantics). Coming from v1? See [Migrating from v1](#migrating-from-v1-better-auth--native).
 
