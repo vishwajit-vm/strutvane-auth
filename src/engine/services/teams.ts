@@ -390,7 +390,13 @@ export function teamService(deps: AuthDeps): TeamService {
     async members(req, input) {
       const active = await signedIn(req)
       const { team } = await membership(active, input.teamId)
-      return deps.store.listMembers(team.id)
+      // Team, user and role only: the row key and the membership id (what tokens are bound to,
+      // auth#32) are the store's bookkeeping and never leave the server.
+      return (await deps.store.listMembers(team.id)).map(({ teamId, userId, role }) => ({
+        teamId,
+        userId,
+        role,
+      }))
     },
 
     async changeRole(req, input) {

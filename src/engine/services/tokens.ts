@@ -45,11 +45,11 @@ export interface TokenView {
   readonly teamId: string | null
 }
 
-/** The team a new token is bound to, and the membership row (`team_members.seq`) it holds. */
+/** The team a new token is bound to, and the membership (its random membership id) it holds. */
 export interface TokenTeamBinding {
   readonly teamId: string
-  /** `null` when the store reports no row key: such a token never acts in the team. */
-  readonly memberSeq: number | null
+  /** `team_members.membership_id` of the membership the token is bound through (auth#32). */
+  readonly membershipId: string
 }
 
 /** A request authenticated by a bearer token. */
@@ -57,8 +57,15 @@ export interface TokenAuthentication {
   readonly user: UserRecord
   readonly token: TokenView
   /**
-   * The membership row the token was bound through (`team_members.seq`), or `null`. The token acts
-   * in its team only while that same row exists (a removed and re-added member has a new one).
+   * The membership id the token was bound through (`team_members.membership_id`, auth#32), or
+   * `null` (unbound, or bound before the auth#32 migration: such a token acts in no team). The
+   * token acts in its team only while the member's current row has this id (a removed and
+   * re-added member has a new one).
+   */
+  readonly teamMembershipId: string | null
+  /**
+   * @deprecated Since auth#32 nothing compares it (see {@link teamMembershipId}): the legacy
+   * `team_members.seq` binding of a token made by 0.5.3 to 0.5.7, or `null`.
    */
   readonly teamMemberSeq: number | null
   /** Does the token carry `ability`? (The policy must ALSO allow it.) */
@@ -223,7 +230,7 @@ export async function mintToken(
     createdAt: now,
     lastUsedAt: null,
     expiresAt: now + lifetime,
-    ...(team !== null ? { teamId: team.teamId, teamMemberSeq: team.memberSeq } : {}),
+    ...(team !== null ? { teamId: team.teamId, teamMembershipId: team.membershipId } : {}),
     credentialsEpoch,
   }
   await deps.store.addToken(record)
@@ -305,6 +312,7 @@ export function tokenService(deps: AuthDeps): TokenService {
       return Object.freeze({
         user,
         token,
+        teamMembershipId: record.teamMembershipId ?? null,
         teamMemberSeq: record.teamMemberSeq ?? null,
         can,
         effective,

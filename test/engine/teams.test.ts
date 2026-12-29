@@ -173,6 +173,10 @@ describe.each(STORES)('teams (%s store)', (store) => {
     expect(
       (await h.auth.teams.members(vic.req, { teamId: team.id })).map((m) => m.role).sort(),
     ).toEqual(['manager', 'owner'])
+    // auth#32: the roster carries team, user and role only; the row key and the membership id
+    // (what tokens are bound to) never leave the server.
+    for (const m of await h.auth.teams.members(vic.req, { teamId: team.id }))
+      expect(Object.keys(m).sort()).toEqual(['role', 'teamId', 'userId'])
   })
 
   it('a team always keeps an owner; removal drops the current team immediately', async () => {

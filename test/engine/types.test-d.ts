@@ -21,6 +21,7 @@ import type {
 import type { PasskeyMode } from '../../src/engine/services/passkeys.ts'
 import type { SessionView } from '../../src/engine/services/sessions.ts'
 import type { SystemService } from '../../src/engine/services/system.ts'
+import type { TokenAuthentication, TokenTeamBinding } from '../../src/engine/services/tokens.ts'
 
 function configTypes(): void {
   defineAuthConfig({
@@ -171,6 +172,20 @@ async function passkeyRemoval(store: AuthStore, system: SystemService): Promise<
   void outcome
 }
 
+async function membershipIds(store: AuthStore, auth: TokenAuthentication): Promise<void> {
+  // auth#32: the membership id is text (a UUID), never the numeric row key.
+  const id: string | undefined = await store.ensureMembershipId?.('t', 'u')
+  const bound: string | null = auth.teamMembershipId
+  // @ts-expect-error the membership id is a string, never the row key number
+  const wrong: number | null = auth.teamMembershipId
+  const binding: TokenTeamBinding = { teamId: 't', membershipId: 'm' }
+  // @ts-expect-error a binding holds the membership id; the row key is not accepted any more
+  const legacy: TokenTeamBinding = { teamId: 't', memberSeq: 1 }
+  // @ts-expect-error a binding always has a membership id: binding to nothing does not compile
+  const empty: TokenTeamBinding = { teamId: 't', membershipId: null }
+  void [id, bound, wrong, binding, legacy, empty]
+}
+
 describe('engine: misuse that must not compile', () => {
   it('every check above is a compile-time check (an unused @ts-expect-error fails the typecheck)', () => {
     for (const check of [
@@ -183,6 +198,7 @@ describe('engine: misuse that must not compile', () => {
       stateIsReadonly,
       sessionMethods,
       passkeyRemoval,
+      membershipIds,
     ])
       expectTypeOf(check).toBeFunction()
   })

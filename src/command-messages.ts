@@ -181,7 +181,7 @@ export const PASSWORD_COMMAND_MESSAGES: Readonly<Record<PasswordCommandMessage, 
     token_team_not_member:
       '{email} is not a member of a team "{team}". Add the account first (node strut tenant:member:add --tenant {team} --email {email} --role <role>), or check the slug. Nothing was changed.',
     token_team_migration:
-      "Binding a token to a team needs auth's 0.5.3 migration. Run node strut auth:migration, then node strut migrate, and try again. Nothing was changed.",
+      "Binding a token to a team needs auth's migrations for team tokens (personal_access_tokens.team_id, team_members.membership_id). Run node strut auth:migration, then node strut migrate, and try again. Nothing was changed.",
     token_none: '{email} has no API tokens.',
     token_not_found: '{email} has no token with the id {id}. Nothing was changed.',
     token_revoked: 'Revoked token {id} of {email}. It stops working at once.',

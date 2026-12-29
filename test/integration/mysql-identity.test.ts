@@ -32,7 +32,7 @@ import {
   sql,
 } from '@strutvane/framework/database'
 import mysql from 'mysql2/promise'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { manualClock } from '../../src/engine/ports/clock.ts'
 import {
   type MysqlConnectionLike,
@@ -49,6 +49,14 @@ import {
   storeContract,
   userWithPasskeys,
 } from '../support/store-contract.ts'
+
+/** auth#32: lets a test force the next membership ids (a repeat that randomUUID never makes). */
+const forced = vi.hoisted(() => ({ id: undefined as string | undefined }))
+
+vi.mock('../../src/engine/store/membership-id.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/engine/store/membership-id.ts')>()
+  return { ...actual, newMembershipId: () => forced.id ?? actual.newMembershipId() }
+})
 
 const APP_KEY = `base64:${Buffer.alloc(32, 5).toString('base64')}`
 
@@ -214,6 +222,99 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     storeContract(async () => {
       await wipe()
       return mysqlAuthStore(db)
+    })
+  })
+
+  describe('auth#32: membership ids on the real server', () => {
+    const TEAM = '00000000-0000-4000-8000-0000000000b1'
+    const OTHER = '00000000-0000-4000-8000-0000000000b2'
+    const team = (id: string) => ({ id, name: id, slug: null, personal: false, createdAt: 1 })
+    const idOf = async (store: ReturnType<typeof mysqlAuthStore>, userId: string) =>
+      (await store.findMember(TEAM, userId))?.membershipId
+
+    test('a repeated id is refused (never ON DUPLICATE KEY on another row); other rows untouched', async () => {
+      await wipe()
+      const store = mysqlAuthStore(db)
+      await store.createTeam(team(TEAM), { teamId: TEAM, userId: 'u1', role: 'owner' })
+      await store.putMember({ teamId: TEAM, userId: 'u2', role: 'member' })
+      const taken = (await idOf(store, 'u2')) ?? ''
+      expect(taken).toMatch(/^[0-9a-f-]{36}$/)
+      forced.id = taken
+      try {
+        await expect(
+          store.putMember({ teamId: TEAM, userId: 'u3', role: 'owner' }),
+        ).rejects.toThrow()
+        // Not "id or slug taken" (false): a repeated membership id is an error, as on every store.
+        await expect(
+          store.createTeam(team(OTHER), { teamId: OTHER, userId: 'u4', role: 'owner' }),
+        ).rejects.toThrow(/membership_id/)
+        // A role change needs no new id: it works.
+        await store.putMember({ teamId: TEAM, userId: 'u2', role: 'viewer' })
+      } finally {
+        forced.id = undefined
+      }
+      expect(await store.findMember(TEAM, 'u3')).toBeUndefined()
+      expect(await store.findTeam(OTHER)).toBeUndefined()
+      expect(await store.findMember(TEAM, 'u2')).toMatchObject({
+        role: 'viewer',
+        membershipId: taken,
+      })
+      expect((await store.findMember(TEAM, 'u1'))?.role).toBe('owner')
+    })
+
+    test('the same row key re-created for the same pair still gets a new id (a reused counter binds nothing)', async () => {
+      await wipe()
+      const store = mysqlAuthStore(db)
+      await store.createTeam(team(TEAM), { teamId: TEAM, userId: 'u1', role: 'owner' })
+      await store.putMember({ teamId: TEAM, userId: 'u2', role: 'member' })
+      const before = await store.findMember(TEAM, 'u2')
+      await db.run(sql`DELETE FROM ${sql.id('team_members')} WHERE ${sql.id('user_id')} = ${'u2'}`)
+      await db.run(
+        sql`INSERT INTO ${sql.id('team_members')} (${sql.id('seq')}, ${sql.id('team_id')}, ${sql.id('user_id')}, ${sql.id('role')})
+            VALUES (${before?.seq ?? 0}, ${TEAM}, ${'u2'}, ${'member'})`,
+      )
+      const after = await store.findMember(TEAM, 'u2')
+      expect(after?.seq).toBe(before?.seq)
+      expect(after?.membershipId).toBeNull()
+      const given = await store.ensureMembershipId?.(TEAM, 'u2')
+      expect(given).toMatch(/^[0-9a-f-]{36}$/)
+      expect(given).not.toBe(before?.membershipId)
+    })
+
+    test('parallel ensureMembershipId on six connections all answer the one id stored', async () => {
+      await wipe()
+      const store = mysqlAuthStore(db)
+      await store.createTeam(team(TEAM), { teamId: TEAM, userId: 'u1', role: 'owner' })
+      await store.putMember({ teamId: TEAM, userId: 'u2', role: 'member' })
+      await db.run(
+        sql`UPDATE ${sql.id('team_members')} SET ${sql.id('membership_id')} = NULL WHERE ${sql.id('user_id')} = ${'u2'}`,
+      )
+      const stores = (await Promise.all(Array.from({ length: 6 }, () => open()))).map((c) =>
+        mysqlAuthStore(c),
+      )
+      const ids = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          stores[i % stores.length]?.ensureMembershipId?.(TEAM, 'u2'),
+        ),
+      )
+      const stored = await idOf(store, 'u2')
+      expect(stored).toMatch(/^[0-9a-f-]{36}$/)
+      expect(new Set(ids)).toEqual(new Set([stored]))
+    })
+
+    test('parallel first inserts of one member on six connections leave one row with one id', async () => {
+      await wipe()
+      const store = mysqlAuthStore(db)
+      await store.createTeam(team(TEAM), { teamId: TEAM, userId: 'u1', role: 'owner' })
+      const stores = (await Promise.all(Array.from({ length: 6 }, () => open()))).map((c) =>
+        mysqlAuthStore(c),
+      )
+      await Promise.all(
+        stores.map((s, i) => s.putMember({ teamId: TEAM, userId: 'u2', role: `r${i}` })),
+      )
+      const rows = (await store.listMembers(TEAM)).filter((m) => m.userId === 'u2')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.membershipId).toMatch(/^[0-9a-f-]{36}$/)
     })
   })
 

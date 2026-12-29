@@ -434,20 +434,24 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
 
   /**
    * The team a token request may act in: only the team the token is bound to, only through the
-   * SAME membership row it was bound through (re-read on every request: a removed member's token
-   * loses the team at once, and adding the member back, even with another role, never revives
-   * it), only with teams on. `undefined` for anything else: an unbound token (every token made
-   * before 0.5.3), a header naming another team, or a membership that is gone or newer.
+   * SAME membership it was bound through, compared by the membership's random id (auth#32; re-read
+   * on every request: a removed member's token loses the team at once, and adding the member back,
+   * even with another role, gives a new id and never revives it), only with teams on. `undefined`
+   * for anything else: an unbound token (every token made before 0.5.3), a header naming another
+   * team, a token bound before the auth#32 migration (no membership id), or a membership that is
+   * gone, newer or has no id.
    */
   const tokenTeam = async (
     requested: string | undefined,
     bound: string | null,
-    memberSeq: number | null,
+    membershipId: string | null,
     userId: string,
   ): Promise<{ readonly id: string; readonly role: string } | undefined> => {
     if (!config.features.teams || requested === undefined || requested !== bound) return undefined
+    if (membershipId === null) return undefined
     const member = await store.findMember(requested, userId)
-    if (!member || memberSeq === null || member.seq !== memberSeq) return undefined
+    if (!member || typeof member.membershipId !== 'string' || member.membershipId !== membershipId)
+      return undefined
     if (!(await store.findTeam(requested))) return undefined
     return { id: requested, role: member.role }
   }
@@ -471,7 +475,7 @@ export function createNativeEngine(options: NativeEngineOptions): NativeIdentity
     if (!token) return null
     const bound = config.features.teams ? token.token.teamId : null
     const requested = config.features.teams ? requestedTeam(request, bound) : undefined
-    const team = await tokenTeam(requested, bound, token.teamMemberSeq, token.user.id)
+    const team = await tokenTeam(requested, bound, token.teamMembershipId, token.user.id)
     // Inside a team only a tenant role of this app counts (a stale row grants nothing); a team
     // asked for but refused gets no role at all (fail closed). A team-bound token in an app whose
     // teams are now off gets no role either: it was made for a team, never for platform access.

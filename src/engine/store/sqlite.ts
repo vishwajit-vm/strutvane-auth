@@ -42,6 +42,14 @@ import {
 import { credentialKey } from './credential-key.ts'
 import { credentialImpactFrom, credentialImpactSql } from './impact.ts'
 import {
+  MEMBERSHIP_ID_COLUMN,
+  membershipIdMissingWarning,
+  membershipIdOf,
+  newMembershipId,
+  TOKEN_MEMBERSHIP_COLUMN,
+  withMembershipColumn,
+} from './membership-id.ts'
+import {
   methodToStore,
   type SessionMethodReader,
   sessionMethodFields,
@@ -160,6 +168,7 @@ const toToken = (r: Row): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMembershipId: membershipIdOf(r[TOKEN_MEMBERSHIP_COLUMN]),
   teamMemberSeq: seqOf(r['team_member_seq']),
   credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
@@ -176,6 +185,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  membershipId: membershipIdOf(r[MEMBERSHIP_ID_COLUMN]),
   seq: seqOf(r['seq']) ?? undefined,
 })
 
@@ -263,6 +273,7 @@ export interface SqliteAuthStoreOptions {
 export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOptions = {}): AuthStore {
   const methodOf = sessionMethodReader('sqlite', options.logger)
   const warnEpochMissing = epochMissingWarning(options.logger)
+  const warnMembershipMissing = membershipIdMissingWarning(options.logger)
   const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const get = (sql: string, ...params: SQLInputValue[]): Row | undefined =>
@@ -275,6 +286,24 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
   // database write lock, so two connections demoting each other cannot both pass it.
   const keepsAdmin = `(role <> '${TEAM_OWNER_ROLE}' OR EXISTS (SELECT 1 FROM team_members o
     WHERE o.team_id = team_members.team_id AND o.user_id <> team_members.user_id AND o.role = '${TEAM_OWNER_ROLE}'))`
+  /** Insert a NEW membership row, with a new membership id unless the column is missing. */
+  const insertMember = (m: MemberRecord, withId: boolean): void => {
+    if (withId)
+      run(
+        'INSERT INTO team_members (team_id, user_id, role, membership_id) VALUES (?, ?, ?, ?)',
+        m.teamId,
+        m.userId,
+        m.role,
+        newMembershipId(),
+      )
+    else
+      run(
+        'INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?)',
+        m.teamId,
+        m.userId,
+        m.role,
+      )
+  }
   const tx = <T>(fn: () => T): T => {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -576,11 +605,12 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
         t.lastUsedAt,
         t.expiresAt,
       ]
-      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
-      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      // The team columns only for a bound token (an app that has not migrated has no columns),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration). A bound token
+      // records its membership id (auth#32), never the row key.
       if (t.teamId) {
-        columns.push('team_id', 'team_member_seq')
-        values.push(t.teamId, t.teamMemberSeq ?? null)
+        columns.push('team_id', TOKEN_MEMBERSHIP_COLUMN)
+        values.push(t.teamId, t.teamMembershipId ?? null)
       }
       if ((t.credentialsEpoch ?? 0) > 0) {
         columns.push(EPOCH_COLUMN)
@@ -639,26 +669,22 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
     },
 
     async createTeam(team, owner) {
-      let created = false
-      tx(() => {
-        created =
-          run(
-            'INSERT INTO teams (id, name, slug, personal, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
-            team.id,
-            team.name,
-            team.slug,
-            team.personal ? 1 : 0,
-            team.createdAt,
-          ) === 1
-        if (created)
-          run(
-            'INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?)',
-            owner.teamId,
-            owner.userId,
-            owner.role,
-          )
-      })
-      return created
+      return withMembershipColumn(async (withId) => {
+        let created = false
+        tx(() => {
+          created =
+            run(
+              'INSERT INTO teams (id, name, slug, personal, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+              team.id,
+              team.name,
+              team.slug,
+              team.personal ? 1 : 0,
+              team.createdAt,
+            ) === 1
+          if (created) insertMember(owner, withId)
+        })
+        return created
+      }, warnMembershipMissing)
     },
     async findTeam(id) {
       const row = get('SELECT * FROM teams WHERE id = ?', id)
@@ -687,12 +713,38 @@ export function sqliteAuthStore(db: DatabaseSync, options: SqliteAuthStoreOption
       )
     },
     async putMember(m) {
-      run(
-        'INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?) ON conflict(team_id, user_id) DO UPDATE SET role = excluded.role',
-        m.teamId,
-        m.userId,
-        m.role,
+      await withMembershipColumn(async (withId) => {
+        if (!withId)
+          return run(
+            'INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?) ON conflict(team_id, user_id) DO UPDATE SET role = excluded.role',
+            m.teamId,
+            m.userId,
+            m.role,
+          )
+        // The conflict target is the (team, user) key only: a repeated membership id is a
+        // unique violation (an error), never an update of another row. An existing row keeps
+        // its id, or gets this one if it had none.
+        return run(
+          `INSERT INTO team_members (team_id, user_id, role, membership_id) VALUES (?, ?, ?, ?)
+           ON conflict(team_id, user_id) DO UPDATE SET role = excluded.role,
+             membership_id = COALESCE(team_members.membership_id, excluded.membership_id)`,
+          m.teamId,
+          m.userId,
+          m.role,
+          newMembershipId(),
+        )
+      }, warnMembershipMissing)
+    },
+    async ensureMembershipId(teamId, userId) {
+      // One statement under SQLite's write lock: concurrent callers all read the id stored first.
+      const row = get(
+        `UPDATE team_members SET membership_id = COALESCE(membership_id, ?)
+         WHERE team_id = ? AND user_id = ? RETURNING membership_id`,
+        newMembershipId(),
+        teamId,
+        userId,
       )
+      return row ? (membershipIdOf(row[MEMBERSHIP_ID_COLUMN]) ?? undefined) : undefined
     },
     async removeMember(teamId, userId) {
       run('DELETE FROM team_members WHERE team_id = ? AND user_id = ?', teamId, userId)

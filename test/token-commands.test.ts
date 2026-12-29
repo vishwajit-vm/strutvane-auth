@@ -377,6 +377,35 @@ describe('B-16: auth:token:create', () => {
   })
 })
 
+describe('auth#32: --team before the membership id migration', () => {
+  test('refused with the migration to run; unbound tokens still work', async () => {
+    const root = await app({ teams: true })
+    await team(root, 'acme', CI)
+    const db = new DatabaseSync(join(root, 'database', 'database.sqlite'))
+    try {
+      const indexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'team_members' AND sql LIKE '%membership_id%'",
+        )
+        .all() as { name: string }[]
+      for (const { name } of indexes) db.exec(`DROP INDEX "${name}"`)
+      db.exec('ALTER TABLE team_members DROP COLUMN membership_id')
+      db.exec('ALTER TABLE personal_access_tokens DROP COLUMN team_membership_id')
+    } finally {
+      db.close()
+    }
+    const bound = await create(root, CI, { team: 'acme' })
+    expect(bound.result.exitCode).toBe(3)
+    expect(bound.lines.join('\n')).toContain(
+      'Run node strut auth:migration, then node strut migrate',
+    )
+    expect(bound.lines.join('\n')).toContain('Nothing was changed')
+    const free = await create(root, CI)
+    expect(free.result.exitCode).toBeUndefined()
+    expect(await whoIs(root, free.result.data?.plainText ?? '')).toBe(await userId(root, CI))
+  })
+})
+
 describe('B-16: auth:token:list and auth:token:revoke', () => {
   test('list shows ids, names and abilities, never a secret; revoke stops the token at once', async () => {
     const root = await app()

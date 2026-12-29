@@ -25,7 +25,13 @@
  *   and their passkey rows (locking reads, which always see the latest commit), so two removals
  *   of one user's passkeys are serialised;
  * - counters: `INSERT … ON DUPLICATE KEY UPDATE`, then a read of the row it just locked;
- * - the credentials epoch: an `UPDATE` (+1), then a read of the row it just locked.
+ * - the credentials epoch: an `UPDATE` (+1), then a read of the row it just locked;
+ * - a membership upsert (`putMember`): a transaction that locks the (team, user) row, then
+ *   updates it or inserts a new one. Not `INSERT … ON DUPLICATE KEY UPDATE`: that updates the row
+ *   of ANY unique key the insert repeats, and `team_members.membership_id` is unique too (auth#32),
+ *   so a repeated id must fail, never change another member's row;
+ * - a missing membership id (`ensureMembershipId`): a transaction with a conditional `UPDATE`
+ *   (fills only a NULL), then a read.
  *
  * **Every transaction here runs in {@link transactionWithRetry}** (the guards since auth#38, the
  * rest since auth#40): when InnoDB picks it as a deadlock victim (`ER_LOCK_DEADLOCK`, 1213: the
@@ -80,6 +86,14 @@ import {
 } from './columns.ts'
 import { credentialKey } from './credential-key.ts'
 import { credentialImpactFrom, wayIn } from './impact.ts'
+import {
+  MEMBERSHIP_ID_COLUMN,
+  membershipIdMissingWarning,
+  membershipIdOf,
+  newMembershipId,
+  TOKEN_MEMBERSHIP_COLUMN,
+  withMembershipColumn,
+} from './membership-id.ts'
 import { transactionWithRetry } from './retry.ts'
 import {
   methodToStore,
@@ -218,6 +232,7 @@ const toToken = (r: Row): TokenRecord => ({
   lastUsedAt: numOrNull(r, 'last_used_at'),
   expiresAt: numOrNull(r, 'expires_at'),
   teamId: teamIdOf(r['team_id']),
+  teamMembershipId: membershipIdOf(r[TOKEN_MEMBERSHIP_COLUMN]),
   teamMemberSeq: seqOf(r['team_member_seq']),
   credentialsEpoch: epochOf(r[EPOCH_COLUMN]),
 })
@@ -234,6 +249,7 @@ const toMember = (r: Row): MemberRecord => ({
   teamId: str(r, 'team_id'),
   userId: str(r, 'user_id'),
   role: str(r, 'role'),
+  membershipId: membershipIdOf(r[MEMBERSHIP_ID_COLUMN]),
   seq: seqOf(r['seq']) ?? undefined,
 })
 
@@ -328,6 +344,18 @@ function isDuplicate(db: MysqlConnectionLike, error: unknown): boolean {
   return false
 }
 
+/**
+ * Did a unique violation name the `team_members.membership_id` index (auth#32)? mysql2 puts the
+ * key name in the message (`Duplicate entry '…' for key 'team_members.team_members_membership_id_unique'`).
+ */
+function namesMembershipIndex(error: unknown): boolean {
+  for (let e: unknown = error, depth = 0; e instanceof Error && depth < 5; depth++) {
+    if (/for key '[^']*membership_id[^']*'/.test(e.message)) return true
+    e = (e as { cause?: unknown }).cause
+  }
+  return false
+}
+
 /** Options for {@link mysqlAuthStore}. */
 export interface MysqlAuthStoreOptions {
   /**
@@ -352,6 +380,7 @@ export function mysqlAuthStore(
 ): AuthStore {
   const methodOf = sessionMethodReader('mysql', options.logger)
   const warnEpochMissing = epochMissingWarning(options.logger)
+  const warnMembershipMissing = membershipIdMissingWarning(options.logger)
   const toSessionRow = (r: Row): SessionRecord => toSession(r, methodOf)
   const rows = async (fragment: SqlFragment): Promise<readonly Row[]> =>
     (await db.run(fragment)).rows
@@ -359,6 +388,14 @@ export function mysqlAuthStore(
   const run = async (fragment: SqlFragment): Promise<number> =>
     (await db.run(fragment)).rowsAffected
   const id = sql.id
+
+  /** The INSERT of a NEW membership row, with a new membership id unless the column is missing. */
+  const insertMember = (m: MemberRecord, withId: boolean): SqlFragment =>
+    withId
+      ? sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')}, ${id(MEMBERSHIP_ID_COLUMN)})
+          VALUES (${m.teamId}, ${m.userId}, ${m.role}, ${newMembershipId()})`
+      : sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')})
+          VALUES (${m.teamId}, ${m.userId}, ${m.role})`
 
   /**
    * Lock the row matching `where` in `table`, delete it and hand it back (single use). A deadlock
@@ -699,11 +736,12 @@ export function mysqlAuthStore(
     },
 
     async addToken(t) {
-      // `team_id` only for a bound token (an app that has not migrated to 0.5.3 has no column),
-      // the epoch only when it is not 0 (likewise before the 0.5.7 migration).
+      // The team columns only for a bound token (an app that has not migrated has no columns),
+      // the epoch only when it is not 0 (likewise before the 0.5.7 migration). A bound token
+      // records its membership id (auth#32), never the row key.
       const epoch = t.credentialsEpoch ?? 0
-      const teamColumns = t.teamId ? sql`, ${id('team_id')}, ${id('team_member_seq')}` : sql``
-      const teamValues = t.teamId ? sql`, ${t.teamId}, ${t.teamMemberSeq ?? null}` : sql``
+      const teamColumns = t.teamId ? sql`, ${id('team_id')}, ${id(TOKEN_MEMBERSHIP_COLUMN)}` : sql``
+      const teamValues = t.teamId ? sql`, ${t.teamId}, ${t.teamMembershipId ?? null}` : sql``
       const epochColumn = epoch > 0 ? sql`, ${id(EPOCH_COLUMN)}` : sql``
       const epochValue = epoch > 0 ? sql`, ${epoch}` : sql``
       await run(
@@ -784,22 +822,25 @@ export function mysqlAuthStore(
       // A taken id or slug makes the whole transaction roll back: nothing is created. A deadlock
       // victim is retried as a whole (auth#40); a retry that then finds the id or slug taken (by
       // the writer that won) answers `false`, like any taken id.
-      try {
-        await transactionWithRetry(db, async () => {
-          await run(
-            sql`INSERT INTO ${id('teams')} (${id('id')}, ${id('name')}, ${id('slug')}, ${id('personal')}, ${id('created_at')})
-                VALUES (${team.id}, ${team.name}, ${team.slug}, ${team.personal ? 1 : 0}, ${team.createdAt})`,
-          )
-          await run(
-            sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')})
-                VALUES (${owner.teamId}, ${owner.userId}, ${owner.role})`,
-          )
-        })
-        return true
-      } catch (error) {
-        if (isDuplicate(db, error)) return false
-        throw error
-      }
+      // Without the auth#32 column the first attempt rolls back as a whole and the second one
+      // writes the owner row without a membership id.
+      return withMembershipColumn(async (withId) => {
+        try {
+          await transactionWithRetry(db, async () => {
+            await run(
+              sql`INSERT INTO ${id('teams')} (${id('id')}, ${id('name')}, ${id('slug')}, ${id('personal')}, ${id('created_at')})
+                  VALUES (${team.id}, ${team.name}, ${team.slug}, ${team.personal ? 1 : 0}, ${team.createdAt})`,
+            )
+            await run(insertMember(owner, withId))
+          })
+          return true
+        } catch (error) {
+          // A taken team id or slug answers false; a repeated membership id (which
+          // randomUUID never makes) is an error, as on the other stores.
+          if (isDuplicate(db, error) && !namesMembershipIndex(error)) return false
+          throw error
+        }
+      }, warnMembershipMissing)
     },
     async findTeam(teamId) {
       const row = await first(sql`SELECT * FROM ${id('teams')} WHERE ${exact('id', teamId)}`)
@@ -828,10 +869,52 @@ export function mysqlAuthStore(
       return found.map(toMember).sort((a, b) => (a.teamId < b.teamId ? -1 : 1))
     },
     async putMember(m) {
-      await run(
-        sql`INSERT INTO ${id('team_members')} (${id('team_id')}, ${id('user_id')}, ${id('role')}) VALUES (${m.teamId}, ${m.userId}, ${m.role})
-            ON DUPLICATE KEY UPDATE ${id('role')} = ${m.role}`,
-      )
+      const where = all(exact('team_id', m.teamId), exact('user_id', m.userId))
+      // Lock the (team, user) row, then update it or insert a new one (see the module notes for
+      // why not ON DUPLICATE KEY UPDATE). Two first inserts of one member race: the loser is a
+      // deadlock victim (retried by the helper) or, under READ COMMITTED, a duplicate key; that
+      // one runs once more and then finds the row. A repeated membership id fails the insert the
+      // same way, and the second run makes a new id.
+      const attempt = (withId: boolean): Promise<void> =>
+        transactionWithRetry(db, async () => {
+          const found = await first(
+            sql`SELECT ${id('seq')} FROM ${id('team_members')} WHERE ${where} FOR UPDATE`,
+          )
+          if (found === undefined) {
+            await run(insertMember(m, withId))
+            return
+          }
+          await run(
+            withId
+              ? sql`UPDATE ${id('team_members')} SET ${id('role')} = ${m.role},
+                  ${id(MEMBERSHIP_ID_COLUMN)} = COALESCE(${id(MEMBERSHIP_ID_COLUMN)}, ${newMembershipId()}) WHERE ${where}`
+              : sql`UPDATE ${id('team_members')} SET ${id('role')} = ${m.role} WHERE ${where}`,
+          )
+        })
+      await withMembershipColumn(async (withId) => {
+        try {
+          await attempt(withId)
+        } catch (error) {
+          if (!isDuplicate(db, error)) throw error
+          await attempt(withId)
+        }
+      }, warnMembershipMissing)
+    },
+    async ensureMembershipId(teamId, userId) {
+      const where = all(exact('team_id', teamId), exact('user_id', userId))
+      // Fills only a NULL (row-locked): a concurrent caller's UPDATE then matches nothing, and
+      // both read the id stored first. In the retry helper like every other write here: a
+      // deadlock victim runs again from the start (it decides only from the row it reads).
+      const row = await transactionWithRetry(db, async () => {
+        await run(
+          sql`UPDATE ${id('team_members')} SET ${id(MEMBERSHIP_ID_COLUMN)} = ${newMembershipId()}
+              WHERE ${where} AND ${id(MEMBERSHIP_ID_COLUMN)} IS NULL`,
+        )
+        return first(
+          sql`SELECT ${id(MEMBERSHIP_ID_COLUMN)} FROM ${id('team_members')} WHERE ${where}`,
+        )
+      })
+      return row ? (membershipIdOf(row[MEMBERSHIP_ID_COLUMN]) ?? undefined) : undefined
     },
     async removeMember(teamId, userId) {
       await run(

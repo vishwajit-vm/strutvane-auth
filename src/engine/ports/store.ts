@@ -217,9 +217,16 @@ export interface TokenRecord {
    */
   readonly teamId?: string | null
   /**
-   * The `team_members.seq` of the membership the token was bound through. The token acts in its
-   * team only while that SAME membership row exists: a member removed and added back gets a new
-   * row (a new seq), so a token bound before the removal never comes back to life.
+   * The membership id (`team_members.membership_id`) the token was bound through
+   * (`personal_access_tokens.team_membership_id`, auth#32). The token acts in its team only while
+   * the member's current row carries this SAME id: a member removed and added back gets a new
+   * random id, so a token bound before the removal never comes back to life. `null`/absent on a
+   * bound token (one bound before the migration) means the token acts in no team (fail closed).
+   */
+  readonly teamMembershipId?: string | null
+  /**
+   * @deprecated Since auth#32 never written and never compared: the `team_members.seq` that
+   * 0.5.3 to 0.5.7 bound tokens to. Stores may still read it from old rows; nothing decides on it.
    */
   readonly teamMemberSeq?: number | null
   /** The user's credentials epoch when this token was issued (see {@link UserRecord}); absent = 0. */
@@ -245,9 +252,17 @@ export interface MemberRecord {
   readonly userId: string
   readonly role: string
   /**
-   * The row's key (`team_members.seq`), set by the store when it reads a membership; a role change
-   * keeps it, a removal and re-add gives a new one. Token team bindings compare it (B-19). A store
-   * that leaves it out makes every team-bound token refuse (fail closed).
+   * The membership's own random id (`team_members.membership_id`, auth#32), set by the store when
+   * it inserts the row and read back with it: a role change keeps it, a removal and re-add gives a
+   * new one, and no two rows ever share one (unique index). Token team bindings compare it (B-19).
+   * The engine never sets it: a store makes it (see `putMember`). `null`/absent (a row made
+   * before the migration) binds nothing until {@link AuthStore.ensureMembershipId} gives it one.
+   */
+  readonly membershipId?: string | null | undefined
+  /**
+   * The row's key (`team_members.seq`), when the store reads it.
+   *
+   * @deprecated Since auth#32 nothing compares it: token bindings use {@link membershipId}.
    */
   readonly seq?: number | undefined
 }
@@ -454,7 +469,8 @@ export interface AuthStore {
   // Teams
   /**
    * Create a team and its first member in one transaction. Resolves `false` (and writes nothing)
-   * when the slug is already taken (unique index).
+   * when the slug is already taken (unique index). The owner's row gets a new membership id
+   * exactly as in `putMember`.
    */
   createTeam(team: TeamRecord, owner: MemberRecord): Promise<boolean>
   findTeam(id: string): Promise<TeamRecord | undefined>
@@ -463,8 +479,24 @@ export interface AuthStore {
   findMember(teamId: string, userId: string): Promise<MemberRecord | undefined>
   listMembers(teamId: string): Promise<readonly MemberRecord[]>
   listUserTeams(userId: string): Promise<readonly MemberRecord[]>
-  /** Insert or update a membership. */
+  /**
+   * Insert or update a membership. A NEW row gets a new random membership id made by the store
+   * (`membership-id.ts`; `member.membershipId` is ignored); an existing row keeps its id (a role
+   * change) and gets one if it had none. A write must never touch another (team, user) row, even
+   * if a made id were to repeat one: the unique index refuses it instead. Before the auth#32
+   * migration (no column) memberships are written without an id.
+   */
   putMember(member: MemberRecord): Promise<void>
+  /**
+   * Give the membership of `userId` in `teamId` a membership id if its row has none (rows made
+   * before the auth#32 migration), atomically: concurrent calls all answer the one id that was
+   * stored. Resolves the row's id, or `undefined` when there is no such membership. Rejects with
+   * the database's error when the column is missing (not migrated).
+   *
+   * Optional in 0.x so a custom store written for an earlier version still compiles: without it a
+   * membership with no id cannot have a token bound to it (refused, fail closed).
+   */
+  ensureMembershipId?(teamId: string, userId: string): Promise<string | undefined>
   removeMember(teamId: string, userId: string): Promise<void>
   /**
    * Change a member's role (`null` removes them), atomically refusing when it would leave the team

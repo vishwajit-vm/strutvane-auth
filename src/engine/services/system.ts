@@ -616,11 +616,28 @@ export function systemService(deps: AuthDeps): SystemService {
           deps.config.features.teams && TEAM_ID.test(id)
             ? await deps.store.findMember(id, user.id)
             : undefined
-        if (!member || !(await deps.store.findTeam(id)))
+        const notMember = () =>
+          new AuthError('validation_failed', { issues: [{ field: 'team', code: 'not_member' }] })
+        if (!member || !(await deps.store.findTeam(id))) throw notMember()
+        // The token holds the membership's random id (auth#32). A row made before the migration
+        // has none yet: the store gives it one now (atomically; a store without the column
+        // rejects, which the admin API turns into "run the migration"). A store that cannot give
+        // one leaves the token unbindable (fail closed), never bound to nothing.
+        const membershipId =
+          member.membershipId ?? (await deps.store.ensureMembershipId?.(id, user.id))
+        // `undefined` from the store: the membership went away meanwhile (not a member), or its
+        // row holds no usable id (say a hand-imported value): unbindable, never "not a member".
+        if (
+          membershipId === undefined &&
+          deps.store.ensureMembershipId !== undefined &&
+          !(await deps.store.findMember(id, user.id))
+        )
+          throw notMember()
+        if (typeof membershipId !== 'string' || membershipId === '')
           throw new AuthError('validation_failed', {
-            issues: [{ field: 'team', code: 'not_member' }],
+            issues: [{ field: 'team', code: 'membership_id_missing' }],
           })
-        team = { teamId: id, memberSeq: member.seq ?? null }
+        team = { teamId: id, membershipId }
       }
       return mintToken(deps, undefined, user.id, input, team, epochOf(user))
     },
