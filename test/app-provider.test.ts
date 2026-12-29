@@ -559,7 +559,7 @@ describe('provider hardening (attack classes)', () => {
   test('an untrusted origin is a 403 origin_not_trusted problem that names APP_URL', async () => {
     const { send } = await boot()
     const cases: Record<string, string>[] = [
-      // The loopback alias of APP_URL (http://localhost:3000) is still another origin.
+      // A page on the loopback alias calling APP_URL's address (http://localhost:3000) is cross-origin.
       { origin: 'http://127.0.0.1:3000' },
       { origin: 'http://localhost:3100' },
       { origin: 'https://evil.example' },
@@ -588,6 +588,16 @@ describe('provider hardening (attack classes)', () => {
       headers: { origin: 'http://localhost:3000' },
     })
     expect(same.response?.status).toBe(200)
+    // A page and API on one address pass whatever the spelling: the request's own origin.
+    const { raw } = await boot()
+    const own = await raw(
+      new Request('http://127.0.0.1:3000/api/auth/sign-in', {
+        method: 'POST',
+        headers: { origin: 'http://127.0.0.1:3000', 'content-type': 'application/json' },
+        body: signIn(ADMIN_PASSWORD),
+      }),
+    )
+    expect(own.response?.status).toBe(200)
   })
 
   test('JSON endpoints require application/json (no text/plain form posts)', async () => {
