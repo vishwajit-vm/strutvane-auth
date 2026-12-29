@@ -62,7 +62,15 @@ their team: a behaviour change for existing apps, see "Decisions to confirm").
 
 ## Results
 
-See the PR body (gate runs and CI are recorded there and below when done).
+- Local gate `npm run ci` at c986931 (lane-b lock, capped), 3× in a row, all exit 0
+  (2026-12-30 02:06–02:29 IST): 94 files, **1,700 passed / 2 skipped** each run; coverage
+  94.81 / 90.07 / 96.26 / 96.3. *(agent-reported)*
+- Integration (Docker, 2026-12-29 23:26 IST, at the first commit's tree): full suite **204/204**.
+  At c986931 the changed `postgres-store.test.ts` alone: 35/35. *(agent-reported)*
+- PR #54 CI at c986931: integration, package-check, repeat 3×, security, verify ubuntu/windows
+  (Node 24 and 26) pass; macOS (Node 24, 26) queued for lack of GitHub runners at 02:30 IST.
+- CI failure fixed on the way: the first run's real-Postgres race test opened 4 new pools per
+  test and hit PostgreSQL's connection limit (53300); now two shared pools (c986931).
 
 ## Next / how to verify
 
