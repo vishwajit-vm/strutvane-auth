@@ -115,6 +115,25 @@ In an app, write `config/auth.ts` with `defineAuthConfig` (typed, unknown keys a
 
 Where nothing is bound under the token (the framework's v1 runtime), nothing changes: such resources have no known columns, so tenant wildcards and `own` grants on them fail closed.
 
+**Add-on permissions inside a team (#29).** A tenant role's `*` is bounded on purpose, and this is the intended behaviour, not a gap: anyone who signs up can create a team and hold its `owner` role, so inside a team a resource wildcard only reaches data auth knows belongs to one team. What that means for the permissions add-ons check:
+
+| Permission (checked by) | Does a team role's `'*'` cover it? | Grant it with |
+|---|---|---|
+| `dashboards.<name>` (@strutvane/dashboards) | No. `dashboards` is a permission name, not team data, and auth can't see what a dashboard shows | `'dashboards.*'` (every dashboard) or `'dashboards.<name>'` |
+| `<model>.viewAny` on a model with a policy whose schema has `tenantId` | Yes | nothing extra |
+| `<model>.viewAny` on a generated model without a policy | Only with `generatedResources: 'role-map'` and a tenant column on the table (see above) | that opt-in, or `'<model>.viewAny'` |
+| `<model>.viewAny` on a platform-wide model (no tenant column) | No: its numbers cover every team | `'<model>.viewAny'`, only if every team may see them |
+| a name that is no model's resource name (for example a table name such as `invoices` where the model is `invoice`) | No: auth knows no columns for it | `'<name>.viewAny'` |
+
+`'dashboards.*'` names one resource and covers every action on it: it never matches `dashboard.sales`, `dashboardsx.sales` or any other resource, and in a tenant role it never counts outside a team. A platform role's `'*'` (for example `admin`) covers all of these outside teams. `node strut install:dashboards`, `make:dashboard` and `install:charts` print the exact grants to add.
+
+```ts
+roles: {
+  owner: { scope: 'tenant', permissions: ['*', 'dashboards.*'] },
+  member: { scope: 'tenant', permissions: ['*.viewAny', '*.view', 'dashboards.sales'] },
+},
+```
+
 ## Tenancy with row-level security
 
 ```ts
