@@ -39,6 +39,11 @@
  *   - for an actor inside a tenant they only match resources whose schema has a `tenantId`
  *     column. A tenant role (anyone can create a tenant and become its `owner`) must never reach
  *     platform-wide data through a wildcard; exact grants still can.
+ *   - one exception, reading only: a table the framework's resource catalog marks `global: true`
+ *     (created with `{ global: true }`: every tenant may see all of it) is reached by a tenant
+ *     role's wildcard for `viewAny` and `view`, never for any other action (strutvane-auth#51).
+ *     A table without a tenant column that is not marked stays platform-wide, an `'any'` role
+ *     still reaches only tenant data, and `wildcardExclude` still keeps a table out.
  * - **Policies keep the last word:** `allowed = (policy allows OR role grants) AND NOT policy
  *   denies`. An explicit `deny` in a policy always wins over the role map.
  * - **No roles configured → no grants:** behaviour is exactly the policies alone (deny by default).
@@ -58,6 +63,7 @@
 import type { Actor, QueryFilter } from '@strutvane/framework/contracts'
 import { PolicyDefinitionError } from '../errors.ts'
 import { ACTOR_ID_TYPES } from './bind.ts'
+import { isSharedSchema } from './catalog.ts'
 import { FALSE } from './filter.ts'
 import type { ExtraGrant, RoleScope } from './policy.ts'
 import type { ModelSchema } from './schema.ts'
@@ -246,6 +252,13 @@ function parsePattern(where: string, pattern: unknown): readonly [string, string
   )
 }
 
+/**
+ * The actions a tenant role's resource wildcard may use on a table every tenant shares (the catalog
+ * marks it `global: true`; strutvane-auth#51): reading only. Writes to shared data stay with platform
+ * roles and exact grants.
+ */
+const SHARED_READ_ACTIONS: ReadonlySet<string> = new Set(['viewAny', 'view'])
+
 const hasColumn = (schema: ModelSchema | undefined, name: string, types?: ReadonlySet<string>) => {
   if (schema === undefined || !Object.hasOwn(schema.columns, name)) return false
   const column = schema.columns[name]
@@ -365,7 +378,13 @@ export function compileRoleMap(config: RoleMapConfig = {}): RoleLayer {
     // Evaluated lazily: most calls never reach a resource wildcard.
     let wildcardOk: boolean | undefined
     const wildcardReaches = (): boolean => {
-      wildcardOk ??= !excluded.has(resource) && (!inTenant || hasColumn(schema, 'tenantId'))
+      wildcardOk ??=
+        !excluded.has(resource) &&
+        (!inTenant ||
+          hasColumn(schema, 'tenantId') ||
+          // A shared (explicitly global) table: every tenant may read it, so a tenant role's
+          // read wildcards reach it (`viewAny`, `view`), never a write (#51).
+          (SHARED_READ_ACTIONS.has(action) && isSharedSchema(schema)))
       return wildcardOk
     }
     // Inside a tenant, an `any` grant (a role deliberately held in both places) reaches only
