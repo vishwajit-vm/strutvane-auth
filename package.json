@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/auth",
-  "version": "0.5.8",
+  "version": "0.6.0",
   "description": "Enterprise authentication and authorization for TypeScript apps: policies compiled to SQL, multi-tenancy with Postgres RLS, hardened identity adapters, audit events and framework-agnostic middleware.",
   "keywords": [
     "strutvane",
@@ -113,7 +113,7 @@
     "test:perf": "vitest run --config vitest.perf.config.ts"
   },
   "peerDependencies": {
-    "@strutvane/framework": "^0.5.6",
+    "@strutvane/framework": "^0.6.0",
     "better-auth": "1.7.23",
     "hono": "^4.13.0",
     "pg": "^8.23.0",
@@ -158,7 +158,7 @@
   },
   "strutvane": {
     "commands": "./dist/commands.mjs",
-    "compat": "^0.5.6",
+    "compat": "^0.6.0",
     "migrations": "./migrations"
   },
   "dependencies": {

@@ -50,16 +50,16 @@ describe('packaging: one kernel', () => {
   it('peer-depends on the merged framework and never bundles or pins its own copy', () => {
     expect(pkg.dependencies?.[FRAMEWORK]).toBeUndefined()
     const range = pkg.peerDependencies?.[FRAMEWORK]
-    // CONSISTENCY #128/#137: the 0.5 core train, plain 0.x (0.2 brought lowercase error codes #123
+    // CONSISTENCY #128/#137: the 0.6 core train, plain 0.x (0.2 brought lowercase error codes #123
     // and the `field` member on validation issues #69, which this package relies on). Each 0.x
     // minor is a new line: the CLI refuses an add-on whose compat range doesn't accept it (exit 7).
-    // 0.5.6 is the floor since auth 0.5.4: the role map reads its ResourceCatalogToken (B-02).
-    expect(range).toBe('^0.5.6')
+    // Auth moves with the train (auth 0.6 goes with framework 0.6), as auth 0.5.0 did.
+    expect(range).toBe('^0.6.0')
     // The dev copy we test against is the framework new apps get (npm `latest`), so tests see
     // what apps run (the 2026-11-30 skeleton regression passed here on an older copy); the compat
     // range matches the peer.
     expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.5.6')
-    expect(pkg.strutvane?.compat).toBe('^0.5.6')
+    expect(pkg.strutvane?.compat).toBe('^0.6.0')
   })
 
   it('depends on no other product package', () => {
