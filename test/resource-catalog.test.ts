@@ -389,6 +389,120 @@ describe('createPermissionProvider with a catalog', () => {
     expect((await provider.can(inTeam(['owner']), 'invoice.view')).allowed).toBe(false)
   })
 
+  // strutvane-auth#51 (acceptance A-09): team roles read shared reference tables (`{ global: true }`
+  // categories, tags) through EXACT grants, the deliberate opt-in the wildcard bound leaves open.
+  // Reading only: writes to shared data stay with platform roles, and other tables stay closed.
+  it('exact read grants let team roles read a global table, list and record, and nothing more', async () => {
+    const shared = createPermissionProvider([], {
+      roles: {
+        roles: {
+          owner: { scope: 'tenant', permissions: ['*', 'setting.viewAny', 'setting.view'] },
+          member: {
+            scope: 'tenant',
+            permissions: ['*.viewAny', '*.view', 'setting.viewAny', 'setting.view'],
+          },
+        },
+      },
+      catalog: catalogOf(PROJECT, SETTING, { ...SETTING, type: 'country', table: 'countries' }),
+    })
+    const record = { type: 'setting', id: '1', record: { id: 1, key: 'currency' } }
+    for (const roles of [['owner'], ['member']]) {
+      const who = inTeam(roles)
+      expect((await shared.can(who, 'setting.viewAny')).allowed, String(roles)).toBe(true)
+      expect((await shared.can(who, 'setting.view', record)).allowed, String(roles)).toBe(true)
+      expect(await shared.filterFor(who, 'setting.view', 'setting')).toEqual({ op: 'true' })
+      // No write reaches shared data through the read grants or the tenant wildcard.
+      for (const ability of ['create', 'update', 'delete'])
+        expect((await shared.can(who, `setting.${ability}`, record)).allowed, ability).toBe(false)
+      // Another global table without its own exact grant stays closed (the bound still holds).
+      expect((await shared.can(who, 'country.viewAny')).allowed).toBe(false)
+      expect(await shared.filterFor(who, 'country.view', 'country')).toEqual({ op: 'false' })
+    }
+    // Tenant-scoped grants never leave the team: the same user outside a team gets nothing.
+    expect((await shared.can(actor(['member']), 'setting.viewAny')).allowed).toBe(false)
+  })
+
+  // strutvane-auth#51: a table the catalog marks `global: true` (created with `{ global: true }`,
+  // "every team may see all of it", RFC-0027 §A3.2) is read by a tenant role's read wildcards.
+  // Only `viewAny` and `view`; never a write, never an `any` role, never an excluded resource,
+  // and never a table without the explicit mark (a legacy table without a tenant column).
+  describe('explicitly global (shared) tables', () => {
+    const CATEGORY = Object.freeze({
+      type: 'category',
+      table: 'categories',
+      global: true,
+      columns: Object.freeze([
+        { name: 'id', type: 'integer' },
+        { name: 'name', type: 'text' },
+      ]),
+    }) as unknown as ResourceDescription
+    const record = { type: 'category', id: '1', record: { id: 1, name: 'Books' } }
+
+    it('tenant read wildcards (`*`, `*.viewAny`, `*.view`) read it: list and record', async () => {
+      const shared = providerWith(catalogOf(PROJECT, SETTING, CATEGORY))
+      for (const roles of [['owner'], ['member']]) {
+        const who = inTeam(roles)
+        expect((await shared.can(who, 'category.viewAny')).allowed, String(roles)).toBe(true)
+        expect((await shared.can(who, 'category.view', record)).allowed, String(roles)).toBe(true)
+        expect(await shared.filterFor(who, 'category.view', 'category')).toEqual({ op: 'true' })
+        // Writes stay closed, even for the owner's `*` and the member's own-update grant.
+        for (const ability of ['create', 'update', 'delete', 'forceDelete', 'restore'])
+          expect((await shared.can(who, `category.${ability}`, record)).allowed, ability).toBe(
+            false,
+          )
+        // A table without the explicit mark stays closed (the bound still holds for it).
+        expect((await shared.can(who, 'setting.viewAny')).allowed).toBe(false)
+      }
+      // An `any` role inside a team still reaches only tenant data.
+      expect((await shared.can(inTeam(['viewer']), 'category.view', record)).allowed).toBe(false)
+      // Tenant roles count only inside a team.
+      expect((await shared.can(actor(['member']), 'category.viewAny')).allowed).toBe(false)
+    })
+
+    it('wildcardExclude keeps a shared table closed to wildcards', async () => {
+      const excluded = createPermissionProvider([], {
+        roles: { roles: ROLES, wildcardExclude: ['category'] },
+        catalog: catalogOf(CATEGORY),
+      })
+      expect((await excluded.can(inTeam(['owner']), 'category.viewAny')).allowed).toBe(false)
+      expect((await excluded.can(inTeam(['member']), 'category.view', record)).allowed).toBe(false)
+    })
+
+    it('only an own `global: true` counts as the mark (fail closed)', async () => {
+      const proto = Object.assign(Object.create({ global: true }) as object, {
+        ...CATEGORY,
+        global: undefined,
+        type: 'tag',
+        table: 'tags',
+      })
+      const lookalikes = [
+        { ...CATEGORY, global: 'true' },
+        { ...CATEGORY, global: 1 },
+        { ...CATEGORY, global: false },
+        proto,
+      ] as unknown as ResourceDescription[]
+      for (const description of lookalikes) {
+        const p = providerWith(catalogOf(description))
+        expect((await p.can(inTeam(['owner']), `${description.type}.viewAny`)).allowed).toBe(false)
+      }
+      // An identity table stays out of reach, marked or not.
+      const users = { ...CATEGORY, type: 'user', table: 'users' } as ResourceDescription
+      expect(
+        (await providerWith(catalogOf(users)).can(inTeam(['owner']), 'user.viewAny')).allowed,
+      ).toBe(false)
+    })
+
+    it('follows the mark when the catalog changes it', async () => {
+      let current: ResourceDescription = { ...CATEGORY, global: undefined } as ResourceDescription
+      const p = providerWith(() => ({
+        describe: (type) => (type === 'category' ? current : undefined),
+      }))
+      expect((await p.can(inTeam(['member']), 'category.viewAny')).allowed).toBe(false)
+      current = CATEGORY
+      expect((await p.can(inTeam(['member']), 'category.viewAny')).allowed).toBe(true)
+    })
+  })
+
   it('a tenant column that the description does not list (or of another type) never counts', async () => {
     const bogus = providerWith(
       catalogOf(

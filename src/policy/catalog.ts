@@ -23,6 +23,8 @@
  *   resource counts as platform-wide (no tenant wildcard reaches it inside a tenant);
  * - `ownerColumn` must be a listed `text`, `uuid` or `integer` column, else `{ own: true }` never
  *   matches;
+ * - `global` counts only as an own `true` on a description without a tenant column (a shared
+ *   table, #51); anything else leaves the table platform-wide. See {@link isSharedSchema}.
  * - `integer` maps to auth's 32-bit `int4`. The catalog's integers also cover 64-bit columns: an id
  *   past 2^31-1 (actor or row) never matches an `own` grant, and such a row value is compared as
  *   unknown (`null`), never truncated or rounded. That narrows, never widens.
@@ -59,6 +61,9 @@ const TYPES: Readonly<Record<ResourceColumnType, ColumnType>> = Object.freeze({
   float: 'float8',
   boolean: 'bool',
 })
+
+/** Schemas built from a description the catalog marks `global: true` (see {@link isSharedSchema}). */
+const SHARED = new WeakSet<ModelSchema>()
 
 const TENANT_TYPES: ReadonlySet<ColumnType> = new Set(['text', 'uuid'])
 const OWNER_TYPES: ReadonlySet<ColumnType> = new Set(['text', 'uuid', 'int4'])
@@ -123,7 +128,29 @@ export function schemaFromDescription(type: string, description: unknown): Model
   const owner = alias('ownerColumn', OWNER_TYPES)
   if (tenant !== undefined) columns[TENANT_FIELD] = tenant
   if (owner !== undefined) columns[OWNER_FIELD] = owner
-  return Object.freeze({ table, columns: Object.freeze({ ...columns }) })
+  const schema: ModelSchema = Object.freeze({ table, columns: Object.freeze({ ...columns }) })
+  // The explicit mark only, as an own `true`: a table without a tenant column that is not marked
+  // (a legacy table) stays platform-wide. A tenant column wins over the mark.
+  if (tenant === undefined && own(description, 'global') === true) SHARED.add(schema)
+  return schema
+}
+
+/**
+ * Whether `schema` describes a table every tenant shares: the catalog marked it `global: true`
+ * (created with `{ global: true }`, RFC-0027 §A3.2: "every team may see all of it") and it has no
+ * tenant column. Only schemas built by {@link schemaFromDescription} can be shared; a policy's own
+ * schema or a `schemas` entry never is.
+ *
+ * Why: inside a tenant, resource wildcards reach only tenant data, so a team role could never read
+ * shared reference tables (categories, tags) and records that reference them couldn't be created
+ * (strutvane-auth#51). The role map lets a tenant role's read wildcards (`viewAny`, `view`) reach a
+ * shared table, and nothing more (see roles.ts).
+ *
+ * @example
+ * isSharedSchema(schemaFromDescription('category', { type: 'category', table: 'categories', global: true, columns: [] })) // true
+ */
+export function isSharedSchema(schema: ModelSchema | undefined): boolean {
+  return schema !== undefined && SHARED.has(schema)
 }
 
 /**
@@ -235,7 +262,8 @@ export function catalogSchemas(catalog: () => ResourceCatalog | undefined): Cata
     }
     // Keyed by content as well, so a catalog that builds a fresh object per call keeps one schema
     // (and one compiled role-only policy) for as long as the content is unchanged.
-    const key = JSON.stringify(schema)
+    // The shared mark is part of the key: a table marked global later gets a new schema.
+    const key = `${isSharedSchema(schema) ? 'global:' : ''}${JSON.stringify(schema)}`
     if (cached !== undefined && cached.key === key) {
       remember(cache, type, { ...cached, description })
       return cached.schema
