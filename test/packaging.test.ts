@@ -55,12 +55,13 @@ describe('packaging: one kernel', () => {
     // minor is a new line: the CLI refuses an add-on whose compat range doesn't accept it (exit 7).
     // 0.5.6 is the floor since auth 0.5.4: the role map reads its ResourceCatalogToken (B-02).
     // ^0.6.0 too since auth 0.5.9: framework 0.6.0 is npm `latest`; the lockstep 0.6.0 train follows.
-    expect(range).toBe('^0.5.6 || ^0.6.0')
+    // ^0.7.0 ahead of its release, tested locally against the framework 0.7.0 tarball.
+    expect(range).toBe('^0.5.6 || ^0.6.0 || ^0.7.0')
     // The dev copy we test against is the framework new apps get (npm `latest`), so tests see
     // what apps run (the 2026-11-30 skeleton regression passed here on an older copy); the compat
     // range matches the peer.
     expect(pkg.devDependencies?.[FRAMEWORK]).toBe('0.6.0')
-    expect(pkg.strutvane?.compat).toBe('^0.5.6 || ^0.6.0')
+    expect(pkg.strutvane?.compat).toBe('^0.5.6 || ^0.6.0 || ^0.7.0')
   })
 
   it('depends on no other product package', () => {
