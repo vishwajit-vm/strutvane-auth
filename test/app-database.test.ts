@@ -8,6 +8,7 @@
 // default-export the framework's `defineConfig((env) => ({ … }))`, a `{ build }` definition, and
 // keep the password out of the config tree (DB_PASSWORD is read from the environment). Auth read
 // them as plain objects, so it saw no engine and fell back to memory.
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { type AddressInfo, connect, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -579,6 +580,40 @@ describe('N-02: auth connects with the environment the framework booted with', (
     )
     expect(missing).toEqual([])
     expect(read.has('DB_PASSWORD')).toBe(true)
+  })
+
+  // Framework 0.6 (RFC-0007 amendment 1): a MySQL 8 sign-in without TLS needs the server's RSA
+  // public key, which mysql2 3.26+ fetches only when the app says so. Auth opens MySQL through the
+  // framework's `openDatabase(settings)`, so the keys must reach `databaseSettings` from the app's
+  // environment, or auth's connection would be refused where the app's own one signs in.
+  test('MySQL public-key keys from the app environment reach the settings auth connects with', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sv-auth-pubkey-'))
+    dirs.push(root)
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    writeFileSync(join(root, 'mysql-public.pem'), pem)
+    const section = { default: 'mysql', host: '127.0.0.1', database: 'app', username: 'app' }
+    const env = { DB_SERVER_PUBLIC_KEY: 'mysql-public.pem', DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true' }
+    expect(process.env['DB_SERVER_PUBLIC_KEY']).toBeUndefined()
+    const settings = await appDatabaseSettings(section, { root, environment: 'local', env })
+    // The file resolves against the project root, exactly as the framework resolves it.
+    expect(settings.serverPublicKey).toBe(pem)
+    expect(settings.allowPublicKeyRetrieval).toBe(true)
+    // Neither key is set: nothing is pinned and mysql2 keeps retrieval off.
+    const plain = await appDatabaseSettings(section, { root, environment: 'local', env: {} })
+    expect(plain).not.toHaveProperty('serverPublicKey')
+    expect(plain).not.toHaveProperty('allowPublicKeyRetrieval')
+    // A private key in the file fails closed, naming the key and never echoing the file's text.
+    const secret = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    writeFileSync(join(root, 'wrong.pem'), secret)
+    const wrong = appDatabaseSettings(section, {
+      root,
+      environment: 'local',
+      env: { DB_SERVER_PUBLIC_KEY: 'wrong.pem' },
+    })
+    await expect(wrong).rejects.toBeInstanceOf(IdentitySetupError)
+    await expect(wrong).rejects.toThrow(/DB_SERVER_PUBLIC_KEY/)
+    await expect(wrong).rejects.not.toThrow(/PRIVATE KEY-----\n[A-Za-z0-9+/]/)
   })
 
   test('a framework Application whose DB_* values are only in .env: auth reads them there', async () => {

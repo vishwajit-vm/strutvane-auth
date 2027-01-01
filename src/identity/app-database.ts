@@ -49,9 +49,10 @@ const CONFIG_KEYS: readonly (readonly [string, string])[] = [
 
 /**
  * Every environment key the framework's `databaseSettings` reads for the default connection
- * (framework 0.5.x), plus `APP_ENV` and `APP_KEY`. The provider copies these from the framework's
- * loaded environment (`app.env(name)`: process environment + `.env`), so auth connects with exactly
- * the values the app does; `test/app-database.test.ts` checks the list against the framework.
+ * (framework 0.5.x and 0.6.x), plus `APP_ENV` and `APP_KEY`. The provider copies these from the
+ * framework's loaded environment (`app.env(name)`: process environment + `.env`), so auth connects
+ * with exactly the values the app does; `test/app-database.test.ts` checks the list against the
+ * framework. A key an older framework of the peer range doesn't read is copied and never used.
  */
 export const DATABASE_ENV_KEYS: readonly string[] = [
   'APP_ENV',
@@ -75,6 +76,14 @@ export const DATABASE_ENV_KEYS: readonly string[] = [
   // whose statement outlived its caller is held before release.
   'DB_CLIENT_CHECK_INTERVAL_MS',
   'DB_RELEASE_CEILING_MS',
+  // Framework 0.6.0+ (RFC-0007 amendment 1), MySQL/MariaDB only: how a `caching_sha2_password`
+  // sign-in without TLS gets the server's RSA public key, which mysql2 3.26+ no longer fetches
+  // over plaintext by default. `DB_SERVER_PUBLIC_KEY` names a PEM file (pinned key, resolved
+  // against the project root); `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true` lets mysql2 ask the server.
+  // Without them, an app that signs in this way would boot but auth's own connection (when it
+  // opens one) would be refused. TLS (`DB_SSLMODE`) avoids both.
+  'DB_SERVER_PUBLIC_KEY',
+  'DB_ALLOW_PUBLIC_KEY_RETRIEVAL',
   'DB_MIGRATION_URL',
   'DB_MIGRATION_USERNAME',
   'DB_MIGRATION_PASSWORD',
