@@ -49,6 +49,7 @@ import {
   storeContract,
   userWithPasskeys,
 } from '../support/store-contract.ts'
+import { containerMysql } from './mysql-tls.ts'
 
 const APP_KEY = `base64:${Buffer.alloc(32, 5).toString('base64')}`
 
@@ -79,7 +80,7 @@ async function waitForServer(uri: string, timeoutMs: number): Promise<void> {
   let last: unknown
   while (Date.now() < deadline) {
     try {
-      const c = await mysql.createConnection({ uri })
+      const c = await mysql.createConnection(containerMysql(uri))
       await c.query('SELECT 1')
       await c.end()
       return
@@ -143,20 +144,26 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
     untrack()
   }
   const open = async (): Promise<Connection> => {
-    const c = new Connection(await connectMysqlFamily({ uri: server.uri }))
+    const c = new Connection(await connectMysqlFamily(containerMysql(server.uri)))
     connections.push(c)
     return c
   }
   const wipe = async (): Promise<void> => {
     for (const table of TABLES) await db.run(sql`DELETE FROM ${sql.id(table)}`)
   }
-  /** The skeleton's flat config/database.ts as the framework builds it: no password in it. */
+  /**
+   * The skeleton's flat config/database.ts as the framework builds it: no password in it.
+   * `sslmode: 'require'` (DB_SSLMODE) as an app on MySQL 8.4 sets it: without TLS, mysql2 3.26+
+   * refuses the `caching_sha2_password` sign-in (see ./mysql-tls.ts). This also proves auth's own
+   * connection honours the app's DB_SSLMODE through the framework.
+   */
   const section = (database = 'app') => ({
     default: engine.connection,
     host: '127.0.0.1',
     port: server.port,
     database,
     username: 'root',
+    sslmode: 'require',
   })
   const base = {
     appUrl: 'http://localhost:3000',
@@ -299,7 +306,7 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
    * guard needs next and then asks for a row the guard already holds. `other` has written rows
    * first, so it is the heavier transaction and InnoDB rolls the guard back (1213).
    */
-  const rawConnection = () => mysql.createConnection({ uri: server.uri })
+  const rawConnection = () => mysql.createConnection(containerMysql(server.uri))
   const heavyTransaction = async (other: mysql.Connection, tag: string): Promise<void> => {
     await other.query('START TRANSACTION')
     for (let i = 0; i < 40; i++)
@@ -331,7 +338,9 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
   }
   /** A pool of ONE connection: an attempt that kept its connection would make the retry hang. */
   const openSingle = async (): Promise<Connection> => {
-    const c = new Connection(await connectMysqlFamily({ uri: server.uri, connectionLimit: 1 }))
+    const c = new Connection(
+      await connectMysqlFamily(containerMysql(server.uri, { connectionLimit: 1 })),
+    )
     connections.push(c)
     return c
   }
@@ -866,7 +875,7 @@ describe.each(ENGINES)('persistent sign-in on $label', (engine) => {
   })
 
   test('never in memory: missing tables or a wrong password stop the boot with the fix', async () => {
-    const admin = await mysql.createConnection({ uri: server.uri })
+    const admin = await mysql.createConnection(containerMysql(server.uri))
     try {
       await admin.query('CREATE DATABASE IF NOT EXISTS empty_app')
     } finally {

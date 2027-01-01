@@ -25,6 +25,7 @@ import { createScryptHasher } from '../../src/engine/password/hasher.ts'
 import { createFirstAdmin, FirstAdminError } from '../../src/first-admin.ts'
 import { appMigrationsFolder } from '../support/compile-auth-schema.ts'
 import { containerLabels, removeContainerSync, trackContainer } from '../support/docker-hygiene.ts'
+import { containerMysql } from './mysql-tls.ts'
 
 const hasher = createScryptHasher({ params: { logN: 14, r: 8, p: 1 } })
 const RUNS = 8
@@ -46,7 +47,7 @@ async function waitForServer(uri: string, timeoutMs: number): Promise<void> {
   let last: unknown
   while (Date.now() < deadline) {
     try {
-      const c = await mysql.createConnection({ uri })
+      const c = await mysql.createConnection(containerMysql(uri))
       await c.query('SELECT 1')
       await c.end()
       return
@@ -106,7 +107,7 @@ describe.each(ENGINES)('createFirstAdmin on $label (real parallel connections)',
       await waitForServer(server.uri, 150_000)
       // The schema as an app gets it: the skeleton's users migration, then auth's migrations.
       const dir = appMigrationsFolder()
-      const connection = new Connection(await connectMysqlFamily({ uri: server.uri }))
+      const connection = new Connection(await connectMysqlFamily(containerMysql(server.uri)))
       try {
         const replay = await replayInSandbox(dir, { timeoutMs: 120_000 })
         await runMigrations(connection, replay)
@@ -124,7 +125,7 @@ describe.each(ENGINES)('createFirstAdmin on $label (real parallel connections)',
 
   for (const isolation of ['REPEATABLE READ', 'READ COMMITTED'] as const) {
     test(`${isolation}: of ${RUNS} parallel runs exactly one creates the admin`, async () => {
-      const admin = await mysql.createConnection({ uri: server.uri })
+      const admin = await mysql.createConnection(containerMysql(server.uri))
       const role = `ops${isolation === 'READ COMMITTED' ? 'rc' : 'rr'}`
       try {
         // New connections take the global level, so every run below uses it.
@@ -132,7 +133,7 @@ describe.each(ENGINES)('createFirstAdmin on $label (real parallel connections)',
         const connections = await Promise.all(
           Array.from(
             { length: RUNS },
-            async () => new Connection(await connectMysqlFamily({ uri: server.uri })),
+            async () => new Connection(await connectMysqlFamily(containerMysql(server.uri))),
           ),
         )
         try {
@@ -166,8 +167,8 @@ describe.each(ENGINES)('createFirstAdmin on $label (real parallel connections)',
   }
 
   test('the guard row is created once and survives; a re-run is refused and changes nothing', async () => {
-    const connection = new Connection(await connectMysqlFamily({ uri: server.uri }))
-    const admin = await mysql.createConnection({ uri: server.uri })
+    const connection = new Connection(await connectMysqlFamily(containerMysql(server.uri)))
+    const admin = await mysql.createConnection(containerMysql(server.uri))
     try {
       await createFirstAdmin(connection, { email: 'boss@app.test' }, { hasher })
       await expect(
