@@ -1,5 +1,11 @@
 # @strutvane/auth
 
+## 0.5.12
+
+### Patch Changes
+
+- d0f9746: The npm package now includes CHANGELOG.md, so the upgrade steps for each version can be read in `node_modules` and on npmjs.com (strutvane-tooling#25).
+
 ## 0.5.11
 
 ### Patch Changes
