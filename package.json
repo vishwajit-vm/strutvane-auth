@@ -85,6 +85,7 @@
     "dist",
     "README.md",
     "LICENSE",
+    "CHANGELOG.md",
     "migrations",
     "migrations-better-auth"
   ],
